@@ -152,7 +152,7 @@ def giuliani(mpol: int, ntor: int, ns: int, order: int):
     vmec_input.lasym = False
     vmec_input.nfp = nfp
     vmec_input.mpol, vmec_input.ntor = mpol, ntor
-    vmec_input.ntheta, vmec_input.nzeta = 0, 4 * ntor
+    vmec_input.ntheta, vmec_input.nzeta = 0, 8 * ntor
     vmec_input.ns_array = np.array([ns])
     vmec_input.ftol_array = np.array([1.0e-12])
     vmec_input.niter_array = np.array([20000])
