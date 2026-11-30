@@ -6,9 +6,12 @@ critical eigenvalue of equilibria computed away from the end."""
 
 from __future__ import annotations
 
+import multiprocessing
+import os
 from pathlib import Path
 
 import numpy as np
+from scipy.sparse import csc_array
 from scipy.sparse.linalg import LinearOperator, eigs
 
 import vmecpp
@@ -84,8 +87,9 @@ def odd_n(model) -> np.ndarray:
     return n % 2 == 1
 
 
-def preconditioner_factor(model, x: np.ndarray, free: np.ndarray) -> np.ndarray:
-    """The Cholesky factor of the preconditioner at x on the free coefficients."""
+def preconditioner_factor(model, x: np.ndarray, free: np.ndarray) -> csc_array:
+    """The Cholesky factor of the preconditioner at x on the free coefficients, sparse
+    because the preconditioner couples few of them."""
     model.set_state(x)
     model.evaluate(2, 2, True)
     columns = []
@@ -95,7 +99,7 @@ def preconditioner_factor(model, x: np.ndarray, free: np.ndarray) -> np.ndarray:
         # apply_preconditioner returns -M^-1 v
         columns.append(-np.asarray(model.apply_preconditioner(unit))[free])
     inverse_metric = np.array(columns).T
-    return np.linalg.cholesky(0.5 * (inverse_metric + inverse_metric.T))
+    return csc_array(np.linalg.cholesky(0.5 * (inverse_metric + inverse_metric.T)))
 
 
 def smallest_eigenvalue(model, x: np.ndarray, free: np.ndarray, coordinates=None):
@@ -187,9 +191,14 @@ def fold_case():
 
 
 def main():
+    # the two branches and the stability limit, each in a process of its own
+    with multiprocessing.get_context("spawn").Pool(min(3, os.cpu_count() or 1)) as pool:
+        branches = [pool.apply_async(case) for case in (pitchfork_case, fold_case)]
+        limit = pool.apply_async(axisymmetric_stability_limit, ([2.6e4, 2.5e4],))
+        pitchfork, fold, limit = (task.get() for task in (*branches, limit))
     for name, (pres_scales, eigenvalues) in (
-        ("without ripple", pitchfork_case()),
-        ("with ripple", fold_case()),
+        ("without ripple", pitchfork),
+        ("with ripple", fold),
     ):
         mu_end, b = fit_branch_end(pres_scales, eigenvalues)
         kind = "pitchfork" if b > 0.75 else "fold"
@@ -201,7 +210,6 @@ def main():
         print(
             f"  the branch ends at pres_scale {mu_end:.4e} with b = {b:.2f}: a {kind}"
         )
-    limit = axisymmetric_stability_limit([2.6e4, 2.5e4])
     print(f"the axisymmetric equilibrium loses its stability at pres_scale {limit:.4e}")
 
 
