@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: 2024-present Proxima Fusion GmbH <info@proximafusion.com>
 #
 # SPDX-License-Identifier: MIT
-"""The example examples/displacement_control.py on a low-resolution spherical
-tokamak."""
+"""The example examples/displacement_control.py on its spherical tokamak."""
 
 import sys
 from pathlib import Path
@@ -17,7 +16,7 @@ import displacement_control as example  # type: ignore # noqa: E402
 
 pytestmark = pytest.mark.slow
 
-CASE = example.SPHERICAL_TOKAMAK._replace(resolution=(4, 4, 17))
+CASE = example.SPHERICAL_TOKAMAK
 NS = CASE.resolution[2]
 # the two minima at this field and pressure, below the fold at eps 5.4e-3
 PRESSURE, EPS = 5.35e4, 2.0e-3

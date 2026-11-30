@@ -56,7 +56,7 @@ SPHERICAL_TOKAMAK = Case(
     ).model_copy(
         update={"ftol_array": np.array([1.0e-20]), "niter_array": np.array([200000])}
     ),
-    (6, 4, 25),
+    (4, 4, 17),
     0.3,
     (0.8, 0.97),
 )
@@ -388,7 +388,7 @@ def main():
     if args.resolution:
         case = case._replace(resolution=tuple(args.resolution))
     pressures = args.pressures or (
-        (0.0522, 0.0525, 0.0529) if args.reactor else (2.555e4, 2.565e4, 2.58e4)
+        (0.0522, 0.0525, 0.0529) if args.reactor else (5.263e4, 5.284e4, 5.314e4)
     )
 
     # the stability limit and each pressure in a process of its own
