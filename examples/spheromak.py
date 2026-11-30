@@ -84,15 +84,16 @@ def boundary(mpol, kappa=KAPPA, samples=1 << 15):
     return rbc, zbs, shift
 
 
-def spheromak_input(profiles, mpol=24, ns_array=(17, 33)):
-    """The fixed-boundary input of the spheromak."""
+def spheromak_input(profiles, mpol=24, ns_array=(17, 33), first_ftol=1e-10):
+    """The fixed-boundary input of the spheromak, with the force tolerance
+    ``first_ftol`` on its first grid."""
     _, phi_edge, _, _, iota = profiles
     rbc, zbs, _ = boundary(mpol)
     return vmecpp.VmecInput(
         mpol=mpol,
         ntor=0,
         ns_array=np.asarray(ns_array),
-        ftol_array=np.asarray([1e-10] + [1e-14] * (len(ns_array) - 1)),
+        ftol_array=np.asarray([first_ftol] + [1e-14] * (len(ns_array) - 1)),
         niter_array=np.asarray([30000] + [100000] * (len(ns_array) - 1)),
         phiedge=phi_edge,
         aphi=APHI,
@@ -144,15 +145,18 @@ def main():
         f"{np.polynomial.polynomial.polyval(0.0, iota):.4f} on the axis to "
         f"{np.polynomial.polynomial.polyval(1.0, iota):.4f} at the boundary"
     )
-    for ns_array in ((17, 33), (17, 33, 65)):
-        wout = vmecpp.run(
-            spheromak_input(profiles, ns_array=ns_array), max_threads=1, verbose=False
-        ).wout
+    coarse = vmecpp.run(spheromak_input(profiles), max_threads=1, verbose=False)
+    # the run on 65 surfaces starts from the equilibrium on 33 and adds its iterations
+    finer = spheromak_input(profiles, ns_array=(33, 65), first_ftol=1e-14)
+    fine = vmecpp.run(finer, max_threads=1, verbose=False, restart_from=coarse)
+    iterations = 0
+    for wout in (coarse.wout, fine.wout):
+        iterations += wout.itfsq
         d = deviations(wout, profiles)
         quarter = (wout.ns - 1) // 4
         interior = (d["s_half"] > 0.1) & (d["s_half"] < 0.9)
         print(
-            f"ns = {wout.ns}: {wout.itfsq} iterations, axis {d['axis']:+.1e}, psi "
+            f"ns = {wout.ns}: {iterations} iterations, axis {d['axis']:+.1e}, psi "
             f"{d['psi'][quarter]:.1e}, {d['psi'][2 * quarter]:.1e}, "
             f"{d['psi'][3 * quarter]:.1e} at rho = 1/4, 1/2, 3/4 and at most "
             f"{d['psi'].max():.1e}, enclosed current within "
