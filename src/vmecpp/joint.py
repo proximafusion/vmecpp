@@ -405,11 +405,6 @@ class JointProblem:
             )
         )
 
-    def solved(self, model) -> geometry.Geometry:
-        """The geometry of the state the model holds, as the residuals take it."""
-        owner = self if self.parent is None else self.parent
-        return owner._geometry(jnp.asarray(self._flat_geometry(model)))
-
     def _poloidal_flux_along(self, model, state, direction) -> np.ndarray:
         """Chi along a state direction by a central difference through the model."""
         step = 1.0e-7 / max(np.abs(direction).max(), 1.0e-3)

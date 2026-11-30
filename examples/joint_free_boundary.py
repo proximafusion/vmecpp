@@ -10,6 +10,7 @@ VMEC++'s own free-boundary run checks each result.
 
 import argparse
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ import numpy as np
 
 import vmecpp
 from vmecpp import autodiff_wout
+from vmecpp.cpp import _vmecpp  # type: ignore[import]
 from vmecpp.joint import QuasisymmetryProblem
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -123,6 +125,8 @@ class FreeBoundaryProblem(QuasisymmetryProblem):
         self._cosines = jnp.asarray(np.cos(angle).reshape(angle.shape[0], -1))
         self._projection = jnp.asarray(self.matching.projection)
         self._surfaces = jax.jit(self._state_surfaces)
+        self._vacuum = threading.local()
+        self._tables: dict[int, Any] = {}
         count = len(self.modes)
         self.reference = self._fitted(np.zeros(count))
         # the boundary is affine in the shape modes
@@ -204,23 +208,20 @@ class FreeBoundaryProblem(QuasisymmetryProblem):
     def parts(self, residuals):
         return super().parts(self.split(np.asarray(residuals))[0])
 
-    def _state_surfaces(self, solved):
-        wout = autodiff_wout.wout_quantities(solved, self.vmec_input)
+    def _state_surfaces(self, flat):
+        wout = autodiff_wout.wout_quantities(self._geometry(flat), self.vmec_input)
         return {name: wout[name] for name in ("rmnc", "zmns", "lmns_full")}
 
-    def vacuum_modes(self, state, controls) -> np.ndarray:
-        """The magnetic pressure of the vacuum on the boundary of a state in the shape
-        modes, from one free-boundary iteration restarted from the state."""
-        model = self.create_model(self.reference)
-        model.set_state(np.ascontiguousarray(state))
-        surfaces = self._surfaces(self.solved(model))
-        magnetic_field, currents = self.field(controls)
-        free = vmecpp.run(
-            self.vmec_input.model_copy(
+    def _vacuum_run(self):
+        """The model, the input and the wout that the vacuum side fills on this
+        thread."""
+        local = self._vacuum
+        if not hasattr(local, "model"):
+            local.model = self.create_model(self.reference)
+            local.indata = self.vmec_input.model_copy(
                 update={
                     "lfreeb": True,
                     "mgrid_file": "NONE",
-                    "extcur": currents,
                     "nvacskip": 1,
                     "niter_array": np.array([1]),
                     # a pinned gauge would be reset to that of the input's boundary
@@ -228,13 +229,36 @@ class FreeBoundaryProblem(QuasisymmetryProblem):
                     "return_vacuum_field": True,
                     "return_outputs_even_if_not_converged": True,
                 }
-            ),
-            magnetic_field,
+            )._to_cpp_vmecindata()
+            local.wout = self._wout._to_cpp_wout()
+        return local.model, local.indata, local.wout
+
+    def vacuum_modes(self, state, controls) -> np.ndarray:
+        """The magnetic pressure of the vacuum on the boundary of a state in the shape
+        modes, from one free-boundary iteration restarted from the state.
+
+        The iteration is that of ``vmecpp.run``, on the input and the wout of this
+        thread and without the outputs that ``vmecpp.run`` builds for Python.
+        """
+        model, indata, wout = self._vacuum_run()
+        model.set_state(np.ascontiguousarray(state))
+        for name, value in self._surfaces(self._flat_geometry(model)).items():
+            setattr(wout, name, np.asarray(value))
+        magnetic_field, indata.extcur = self.field(controls)
+        if isinstance(magnetic_field, vmecpp.MagneticFieldResponseTable):
+            table = self._tables.get(id(magnetic_field))
+            if table is None:
+                table = magnetic_field._to_cpp_magnetic_field_response_table()
+                self._tables[id(magnetic_field)] = table
+            field = {"magnetic_response_table": table}
+        else:
+            field = {"magnetic_field": magnetic_field}
+        free = _vmecpp.run(
+            indata,
+            **field,
+            initial_state=_vmecpp.HotRestartState(wout=wout, indata=indata),
             max_threads=1,
-            verbose=False,
-            restart_from=self._wout.model_copy(
-                update={name: np.asarray(value) for name, value in surfaces.items()}
-            ),
+            verbose=_vmecpp.OutputMode.SILENT,
         )
         vacuum = np.asarray(free.threed1_free_boundary.bsqvaci)
         return self.matching.projection @ (vacuum.ravel() / self.scale)
