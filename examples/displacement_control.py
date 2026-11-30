@@ -7,6 +7,8 @@ minima, followed under an error field to the fold of the saddle."""
 from __future__ import annotations
 
 import argparse
+import multiprocessing
+import os
 from pathlib import Path
 from typing import NamedTuple
 
@@ -149,12 +151,12 @@ def spectrum(model, free, state, coordinates=None) -> np.ndarray:
     model.set_state(state)
     model.evaluate(2, 2, False)
     coordinates = np.arange(free.size) if coordinates is None else coordinates
-    matrix = np.empty((coordinates.size, coordinates.size))
+    forces = np.empty((free.size, coordinates.size))
     for column, k in enumerate(coordinates):
         v = np.zeros_like(state)
         v[free] = factor[:, k]
-        force = np.asarray(model.hessian_vector_product(v))[free] / rows
-        matrix[:, column] = (factor.T @ force)[coordinates]
+        forces[:, column] = np.asarray(model.hessian_vector_product(v))[free] / rows
+    matrix = (factor.T @ forces)[coordinates]
     return np.sort(np.linalg.eigvals(matrix).real)
 
 
@@ -358,6 +360,24 @@ def exponent(x, y) -> float:
     return float(np.polyfit(np.log(x), np.log(y), 1)[0])
 
 
+def table_row(case, pressure) -> tuple:
+    """The pressure, the distance a0 between the minima at eps = 0, the barrier there by
+    the work and by W, the eps of the fold, and the fraction, residual and two lowest
+    eigenvalues of the saddle nearest it."""
+    rows = ladder(case, pressure)
+    near = near_fold(rows)
+    return (
+        pressure,
+        rows[0].length,
+        rows[0].barrier(),
+        rows[0].energy - rows[0].energy_minimum,
+        fold_position(near, [row.tau**2 for row in near]),
+        rows[-1].fraction,
+        rows[-1].residual,
+        *rows[-1].lowest_eigenvalues(),
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reactor", action="store_true")
@@ -371,26 +391,24 @@ def main():
         (0.0522, 0.0525, 0.0529) if args.reactor else (2.555e4, 2.565e4, 2.58e4)
     )
 
-    p_c = stability_limit(case, sorted(pressures)[:2])
+    # the stability limit and each pressure in a process of its own
+    workers = min(len(pressures) + 1, os.cpu_count() or 1)
+    with multiprocessing.get_context("spawn").Pool(workers) as pool:
+        limit = pool.apply_async(stability_limit, (case, sorted(pressures)[:2]))
+        table = pool.starmap(table_row, [(case, pressure) for pressure in pressures])
+        p_c = limit.get()
     print(f"p_c = {p_c:.6g}")
     print(
         "p, a0, barrier, W barrier, eps_c, eps_c / a0^3, saddle, fsq, two eigenvalues"
     )
-    table = []
-    for pressure in pressures:
-        rows = ladder(case, pressure)
-        a0, barrier = rows[0].length, rows[0].barrier()
-        near = near_fold(rows)
-        eps_c = fold_position(near, [row.tau**2 for row in near])
-        table.append((pressure, a0, barrier, eps_c))
-        lowest, second = rows[-1].lowest_eigenvalues()
+    for pressure, a0, barrier, work, eps_c, fraction, fsq, lowest, second in table:
         print(
-            f"{pressure:.4g} {a0:.4f} {barrier:.3e} "
-            f"{rows[0].energy - rows[0].energy_minimum:.3e} {eps_c:.4e} "
-            f"{eps_c / a0**3:.4f} {rows[-1].fraction:.3f} {rows[-1].residual:.1e} "
-            f"{lowest:.2e} {second:.2e}"
+            f"{pressure:.4g} {a0:.4f} {barrier:.3e} {work:.3e} {eps_c:.4e} "
+            f"{eps_c / a0**3:.4f} {fraction:.3f} {fsq:.1e} {lowest:.2e} {second:.2e}"
         )
-    pressure, a0, barrier, eps_c = (np.array(c) for c in zip(*table, strict=True))
+    pressure, a0, barrier, _, eps_c, *_ = (
+        np.array(c) for c in zip(*table, strict=True)
+    )
     print(f"a0^2 ~ (p - p_c)^{exponent(pressure - p_c, a0**2):.3f}")
     print(f"barrier ~ (p - p_c)^{exponent(pressure - p_c, barrier):.3f}")
     print(f"eps_c ~ (p - p_c)^{exponent(pressure - p_c, eps_c):.3f}")
