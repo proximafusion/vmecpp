@@ -9,6 +9,7 @@ harmonic of n other than 0, and shaping it, the rotational transform and the pre
 the exact gradients of VMEC++ lowers the (1, 1) quasisymmetry residuals inside the core.
 """
 
+import multiprocessing
 import os
 
 os.environ.setdefault("JAX_ENABLE_X64", "1")
@@ -157,21 +158,30 @@ def optimize(start=START, evaluations=90):
     ).x
 
 
-def describe(label, output):
+def measures(shape, seed):
+    """The axis shift and the mirror of the equilibrium of a shape, and the sums of the
+    squares of its residuals of helicity (1, 0) and (1, 1)."""
+    output = solve(shape, seed)[0]
     qa, qh = (float(np.sum(residuals(output, n) ** 2)) for n in (0, 1))
-    print(
-        f"{label}: axis shift {axis_shift(output):+.4f} against {CRITICAL:.4f}, mirror"
-        f" {mirror(output):.4f}, QS(1, 0) {qa:.3e}, QS(1, 1) {qh:.3e}"
-    )
-    return qh
+    return axis_shift(output), mirror(output), qa, qh
 
 
 def main():
-    describe("without a core", solve(START, seed=0.0)[0])
-    unshaped = describe("the core", solve(START)[0])
-    core = solve(SHAPED)[0]
-    shaped = describe("the core of the shaped boundary", core)
-    if abs(axis_shift(core)) < CRITICAL or shaped >= unshaped:
+    cases = {
+        "without a core": (START, 0.0),
+        "the core": (START, SEED),
+        "the core of the shaped boundary": (SHAPED, SEED),
+    }
+    # each equilibrium in a process of its own
+    with multiprocessing.get_context("spawn").Pool(len(cases)) as pool:
+        found = pool.starmap(measures, cases.values())
+    for label, (shift, ratio, qa, qh) in zip(cases, found, strict=True):
+        print(
+            f"{label}: axis shift {shift:+.4f} against {CRITICAL:.4f}, mirror"
+            f" {ratio:.4f}, QS(1, 0) {qa:.3e}, QS(1, 1) {qh:.3e}"
+        )
+    (*_, unshaped), (shift, *_, shaped) = found[1:]
+    if abs(shift) < CRITICAL or shaped >= unshaped:
         message = "shaping the boundary loses the core or raises its residuals"
         raise RuntimeError(message)
 
