@@ -13,6 +13,7 @@ surfaces, read by SIMSOPT, checks each result.
 
 import argparse
 import dataclasses
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -28,7 +29,11 @@ from vmecpp import autodiff_wout
 from vmecpp.joint import QuasisymmetryProblem, converged_input, optimize
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from joint_optimization import CONSTRAINT_TOLERANCE, rotating_ellipse  # type: ignore
+from joint_optimization import (  # type: ignore
+    CONSTRAINT_TOLERANCE,
+    in_processes,
+    rotating_ellipse,
+)
 
 jax.config.update("jax_enable_x64", True)
 
@@ -76,16 +81,15 @@ def stability(problem: MercierStableProblem, wout) -> dict[str, float]:
     }
 
 
-def check(problem: MercierStableProblem, boundary: np.ndarray) -> None:
-    """Print the QS error, the targets and the stability of a cold run."""
+def check(problem: MercierStableProblem, boundary: np.ndarray) -> str:
+    """The QS error, the targets and the stability of a cold run."""
     cold = converged_input(problem, boundary, pin_gauge=True).model_copy(
         update={"return_outputs_even_if_not_converged": False}
     )
     try:
         wout = vmecpp.run(cold, verbose=False, max_threads=1).wout
     except RuntimeError:
-        print("  converged run: VMEC++ did not converge")
-        return
+        return "  converged run: VMEC++ did not converge"
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "wout_check.nc"
         wout.save(path)
@@ -102,7 +106,7 @@ def check(problem: MercierStableProblem, boundary: np.ndarray) -> None:
     }
     unmet = [name for name, miss in misses.items() if abs(miss) > CONSTRAINT_TOLERANCE]
     found = stability(problem, wout)
-    print(
+    return (
         f"  converged run: force residual {max(wout.fsqr, wout.fsqz, wout.fsql):.1e},"
         f" QS {quasisymmetry:.3e}, aspect {wout.aspect:.5f}, mean iota"
         f" {mean_iota:.5f}, beta {wout.betatotal:.5f}, DMerc from"
@@ -110,6 +114,38 @@ def check(problem: MercierStableProblem, boundary: np.ndarray) -> None:
         f" {found['unstable']} of {found['surfaces']} surfaces below 0, unmet"
         f" targets: {', '.join(unmet) or 'none'}"
     )
+
+
+def run(
+    name: str,
+    nested: bool,
+    mercier: float | None,
+    workers: int,
+    args: argparse.Namespace,
+) -> list[str]:
+    """The log of one run, its costs and its check."""
+    vmec_input = rotating_ellipse(args.mpol, args.mpol, args.ns)
+    vmec_input.pres_scale = args.pressure
+    vmec_input.am = np.asarray([1.0, -1.0, 0.0])
+    problem = MercierStableProblem(
+        vmec_input,
+        aspect=args.aspect,
+        mean_iota=args.iota,
+        max_mode=max(args.stages),
+        mercier=mercier,
+        stable=tuple(args.stable),
+        workers=workers,
+    )
+    lines: list[str] = []
+    result = optimize(problem, tuple(args.stages), nested=nested, log=lines.append)
+    costs = problem.costs
+    lines.append(
+        f"{name}: {len(result.steps)} steps, {costs.force_evaluations} force"
+        f" evaluations, {result.steps[-1].seconds:.1f} s, quasisymmetry"
+        f" {result.evaluation.parts['quasisymmetry']:.3e} on these modes"
+    )
+    lines.append(check(problem, result.boundary))
+    return lines
 
 
 def main() -> None:
@@ -128,31 +164,20 @@ def main() -> None:
         default=[0.1, 0.9],
         help="radii between which DMerc is held, in normalized toroidal flux",
     )
+    parser.add_argument(
+        "--processes",
+        type=int,
+        default=3,
+        help="runs at a time, which share the processors; 1 gives each all of them",
+    )
     args = parser.parse_args()
-    for name, nested, mercier in (
-        ("joint without the constraints", False, None),
-        ("nested", True, args.mercier),
-        ("joint", False, args.mercier),
-    ):
-        vmec_input = rotating_ellipse(args.mpol, args.mpol, args.ns)
-        vmec_input.pres_scale = args.pressure
-        vmec_input.am = np.asarray([1.0, -1.0, 0.0])
-        problem = MercierStableProblem(
-            vmec_input,
-            aspect=args.aspect,
-            mean_iota=args.iota,
-            max_mode=max(args.stages),
-            mercier=mercier,
-            stable=tuple(args.stable),
-        )
-        result = optimize(problem, tuple(args.stages), nested=nested, log=print)
-        costs = problem.costs
-        print(
-            f"{name}: {len(result.steps)} steps, {costs.force_evaluations} force"
-            f" evaluations, {result.steps[-1].seconds:.1f} s, quasisymmetry"
-            f" {result.evaluation.parts['quasisymmetry']:.3e} on these modes"
-        )
-        check(problem, result.boundary)
+    workers = max(1, (os.cpu_count() or 1) // args.processes)
+    cases = [
+        ("joint without the constraints", False, None, workers, args),
+        ("nested", True, args.mercier, workers, args),
+        ("joint", False, args.mercier, workers, args),
+    ]
+    in_processes(run, cases, args.processes)
 
 
 if __name__ == "__main__":

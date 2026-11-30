@@ -11,8 +11,9 @@ objective and the other limits are constraints, with the gradient scale length h
 above a bound at every point of the benchmark's grid, all as the benchmark computes
 them, in JAX. The start is the boundary that the problem of
 examples/joint_quasi_isodynamic.py reaches from the near-axis boundary within the
-limits, or a saved boundary. A cold, fully converged run on more modes checks the
-result.
+limits, as stored here or from that run with ``--full``, or a saved boundary. Without
+``--full`` the residuals take coarser grids than the benchmark's. A cold, fully
+converged run on more modes checks the result on the benchmark's grids.
 """
 
 import argparse
@@ -32,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from joint_quasi_isodynamic import (  # type: ignore
     FEASIBILITY_TOLERANCE,
     QuasiIsodynamicProblem,
+    boundary_of,
     converged_wout,
     measures,
     mirror_ratio,
@@ -39,6 +41,70 @@ from joint_quasi_isodynamic import (  # type: ignore
 )
 
 jax.config.update("jax_enable_x64", True)
+
+QUASI_ISODYNAMIC = boundary_of(
+    {
+        (0, 0): (0.9995178918749238, 0.0),
+        (0, 1): (-0.013175949838916956, -0.19857276425983275),
+        (0, 2): (-0.022350319181362713, 0.02307400123665797),
+        (0, 3): (2.1040017924485923e-06, -0.0019919965663309346),
+        (0, 4): (-0.00011165496752507038, 0.0006801256580221208),
+        (1, -4): (0.0005600998248554113, 0.0007248547756389868),
+        (1, -3): (0.0026846791328566386, -7.442294087628915e-05),
+        (1, -2): (0.0056094661507634985, -0.006066509678359178),
+        (1, -1): (-0.05813427246358137, -0.08875553555272285),
+        (1, 0): (0.11773666297589976, -0.11710785702175483),
+        (1, 1): (-0.020246818851459448, 0.03008355356778413),
+        (1, 2): (-0.005174771241668069, 0.0006963846684076794),
+        (1, 3): (-0.0006242780701164857, 0.00032278511819455144),
+        (1, 4): (0.0005281531221647469, -0.0008577227331697124),
+        (2, -4): (1.4826465012603405e-05, -0.00033731410575272463),
+        (2, -3): (0.0007258994136375524, 0.001476163724952918),
+        (2, -2): (-0.004604248156611487, -0.005426217770049672),
+        (2, -1): (0.020729618874712395, -0.020815665420013327),
+        (2, 0): (-0.01525780163636198, -0.01034528302182089),
+        (2, 1): (3.1878538689784025e-05, -0.004651497866458162),
+        (2, 2): (0.0005686297411901649, 0.0033412252951982766),
+        (2, 3): (0.00047381155271816234, -0.0006257097159925152),
+        (2, 4): (-9.287573528351781e-05, 0.00011437345806750051),
+        (3, -4): (-0.00036015350342690394, 0.0003502348003515154),
+        (3, -3): (-0.000839802632030798, 0.0010343459218775338),
+        (3, -2): (0.0005531778359785897, -5.138047800779868e-06),
+        (3, -1): (0.0008940823448285314, 6.571140700682289e-05),
+        (3, 0): (-1.3384975178047398e-05, 0.0009896539630788932),
+        (3, 1): (0.00015023410135181012, -0.00031613979432015355),
+        (3, 2): (-0.0002139849272402491, -0.00035554779352518675),
+        (3, 3): (4.1799034789403574e-05, -0.00018847207431282425),
+        (3, 4): (0.00010093634291814644, -0.0002608409038602803),
+        (4, -4): (-1.922333577542683e-06, 0.00015367252873057382),
+        (4, -3): (0.00020060153952512834, -5.741527947078286e-05),
+        (4, -2): (0.0007909107268389604, 0.0006036290151692537),
+        (4, -1): (-0.00019086480696154404, 2.049386524992351e-05),
+        (4, 0): (0.0001791465940620855, -0.00017966362544803268),
+        (4, 1): (0.00022555434605126798, 0.00031705343989544903),
+        (4, 2): (-0.0004779360925693509, -2.693328597807955e-05),
+        (4, 3): (0.00020987032716823144, -7.725234265957849e-05),
+        (4, 4): (-4.1508320767988895e-05, 7.249834185328781e-06),
+    },
+    5,
+    4,
+)
+"""The quasi-isodynamic boundary that a run starts from, as rbc and then zbs.
+
+It is the one that ``--full`` reaches from the near-axis boundary on 6 poloidal modes,
+25 surfaces and boundary modes up to 4, within the limits that this example has by
+default.
+"""
+
+COARSE = {
+    "field_lines": 25,
+    "toroidal_points": 201,
+    "levels": 101,
+    "output_points": 500,
+}
+"""The grids of the residuals of quasi-isodynamicity of a run without ``--full``, a
+third of the benchmark's field lines and toroidal points and a quarter of its levels and
+output points."""
 
 _WOUT_QUANTITIES = ("rmnc", "zmns", "gmnc", "bmnc", "bsupumnc", "bsupvmnc", "Aminor_p")
 
@@ -450,7 +516,13 @@ def main() -> None:
         "--start",
         type=Path,
         help="rbc and zbs as .npy of the boundary to start from, in place of the"
-        " quasi-isodynamic one from the near-axis boundary",
+        " quasi-isodynamic one",
+    )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="take the grids of the benchmark and, without --start, the"
+        " quasi-isodynamic boundary from a run from the near-axis one",
     )
     parser.add_argument(
         "--save", type=Path, help="file for rbc and zbs of the final boundary as .npy"
@@ -472,19 +544,20 @@ def main() -> None:
         "elongation": args.elongation,
         "reserve": args.reserve,
     }
-    if args.start is None:
+    if args.start is not None:
+        boundary = np.load(args.start)
+    elif args.full:
         start = QuasiIsodynamicProblem(vmec_input, max_mode=args.modes, **limits)
         stages = tuple(range(1, args.modes + 1))
         boundary = optimize(start, stages, nested=args.nested, log=print).boundary
     else:
-        boundary = np.load(args.start)
+        boundary = QUASI_ISODYNAMIC
     vmec_input.rbc, vmec_input.zbs = (
         vmecpp.VmecInput.resize_2d_coeff(part, args.mpol, args.mpol)
         for part in boundary
     )
-    problem = SimpleToBuildProblem(
-        vmec_input, max_mode=args.modes, length=args.length, **limits
-    )
+    sizes = {"max_mode": args.modes, "length": args.length, **limits}
+    problem = SimpleToBuildProblem(vmec_input, **sizes, **({} if args.full else COARSE))
     result = optimize(problem, (args.modes,), nested=args.nested, log=print)
     costs = problem.costs
     values = result.evaluation.constraints
@@ -495,7 +568,9 @@ def main() -> None:
         f" per period {values[1]:.5f}, mirror ratio {values[2]:.5f} and elongation"
         f" {values[3 : 2 + problem.planes].max():.4f} on these modes"
     )
-    check(problem, result.boundary, args.check_mpol)
+    # the grids of the benchmark score the result
+    scored = problem if args.full else SimpleToBuildProblem(vmec_input, **sizes)
+    check(scored, result.boundary, args.check_mpol)
     if args.save is not None:
         np.save(args.save, result.boundary)
 
