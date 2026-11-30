@@ -130,17 +130,23 @@ def polygon_field(radius, height, tilt, ellipticity, current, r, phi, z, sides=2
 
 def biot_savart(points, positions, elements, chunk=48):
     """B at Cartesian points of the current elements I dl at positions."""
+    # the sum of I dl x (x - p) W over the elements, W = |x - p|^-3, as (W I dl) x x
+    # - W (I dl x p), with |x - p|^2 the product of (-2 x, |x|^2, 1) and (p, 1, |p|^2)
+    moments = np.concatenate([elements, np.cross(elements, positions)], axis=1)
+    one = np.ones(len(points))
+    targets = np.column_stack([-2.0 * points, np.sum(points**2, axis=1), one])
+    one = np.ones(len(positions))
+    sources = np.column_stack([positions, one, np.sum(positions**2, axis=1)])
     field = np.empty_like(points)
     for start in range(0, len(points), chunk):
-        d = points[start : start + chunk, None, :] - positions[None]
+        weight = targets[start : start + chunk] @ sources.T
+        weight *= np.sqrt(weight)
+        np.reciprocal(weight, out=weight)
+        sums = weight @ moments
         field[start : start + chunk] = (
-            MU0
-            / (4 * np.pi)
-            * np.einsum(
-                "ij,ijk->ik", np.sum(d * d, -1) ** -1.5, np.cross(elements[None], d)
-            )
+            np.cross(sums[:, :3], points[start : start + chunk]) - sums[:, 3:]
         )
-    return field
+    return MU0 / (4 * np.pi) * field
 
 
 def current_elements(wout, nu=32, nv=16):
