@@ -7,7 +7,9 @@
 """
 
 import itertools
+import multiprocessing
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -495,10 +497,20 @@ def construct(corrections=6):
     HUYGENS.write_text(near_axis(b0_vals, axis=axis).to_json() + "\n")
 
 
+def well(label, path):
+    """Text with the spreads of the bounce periods in the equilibrium of the input at
+    ``path``."""
+    vmec_input = vmecpp.VmecInput.from_file(path)
+    return describe(vmecpp.run(vmec_input, verbose=False).wout, label)
+
+
 def main():
-    for label, path in (("cosine well", COSINE), ("Huygens well", HUYGENS)):
-        vmec_input = vmecpp.VmecInput.from_file(path)
-        print(describe(vmecpp.run(vmec_input, verbose=False).wout, label), flush=True)
+    wells = {"cosine well": COSINE, "Huygens well": HUYGENS}
+    # each well runs in a process of its own
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(len(wells), mp_context=context) as pool:
+        for text in pool.map(well, wells, wells.values()):
+            print(text, flush=True)
 
 
 if __name__ == "__main__":
