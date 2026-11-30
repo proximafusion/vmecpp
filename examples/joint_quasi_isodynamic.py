@@ -13,6 +13,7 @@ checks each result.
 
 import argparse
 import dataclasses
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,7 +27,7 @@ from vmecpp import autodiff_wout
 from vmecpp.joint import QuasisymmetryProblem, converged_input, optimize
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from joint_optimization import rotating_ellipse  # type: ignore
+from joint_optimization import in_processes, rotating_ellipse  # type: ignore
 
 jax.config.update("jax_enable_x64", True)
 
@@ -62,13 +63,19 @@ _WOUT_QUANTITIES = (
 )
 
 
+def boundary_of(modes: dict, mpol: int, ntor: int) -> np.ndarray:
+    """Rbc and then zbs on ``mpol`` poloidal and ``ntor`` toroidal modes, from their
+    values by (m, n)."""
+    boundary = np.zeros((2, mpol, 2 * ntor + 1))
+    for (m, n), values in modes.items():
+        boundary[:, m, ntor + n] = values
+    return boundary
+
+
 def near_axis_start(mpol: int, ntor: int, ns: int) -> vmecpp.VmecInput:
     """A vacuum-like input inside the boundary of NEAR_AXIS."""
     vmec_input = rotating_ellipse(mpol, ntor, ns, nfp=3)
-    rbc, zbs = np.zeros((mpol, 2 * ntor + 1)), np.zeros((mpol, 2 * ntor + 1))
-    for (m, n), (r, z) in NEAR_AXIS.items():
-        rbc[m, ntor + n], zbs[m, ntor + n] = r, z
-    vmec_input.rbc, vmec_input.zbs = rbc, zbs
+    vmec_input.rbc, vmec_input.zbs = boundary_of(NEAR_AXIS, mpol, ntor)
     vmec_input.raxis_c = np.zeros(ntor + 1)
     vmec_input.phiedge = 0.03
     return vmec_input
@@ -444,17 +451,16 @@ def converged_wout(problem: QuasiIsodynamicProblem, boundary: np.ndarray, mpol: 
             "return_outputs_even_if_not_converged": False,
         }
     )
-    return vmecpp.run(vmec_input, verbose=False, max_threads=1).wout
+    return vmecpp.run(vmec_input, verbose=False, max_threads=problem.workers).wout
 
 
-def check(problem: QuasiIsodynamicProblem, boundary: np.ndarray, mpol: int) -> None:
-    """Print the measures and any unmet target or limit of a cold run on ``mpol``
-    poloidal modes."""
+def check(problem: QuasiIsodynamicProblem, boundary: np.ndarray, mpol: int) -> str:
+    """The measures and any unmet target or limit of a cold run on ``mpol`` poloidal
+    modes."""
     try:
         wout = converged_wout(problem, boundary, mpol)
     except RuntimeError:
-        print(f"  converged run on mpol {mpol}: VMEC++ did not converge")
-        return
+        return f"  converged run on mpol {mpol}: VMEC++ did not converge"
     found = measures(problem, wout)
     misses = {
         "aspect": abs(found["aspect"] / problem.aspect - 1.0),
@@ -463,13 +469,43 @@ def check(problem: QuasiIsodynamicProblem, boundary: np.ndarray, mpol: int) -> N
         "elongation": found["elongation"] / problem.elongation - 1.0,
     }
     unmet = [name for name, miss in misses.items() if miss > FEASIBILITY_TOLERANCE]
-    print(
+    return (
         f"  converged run on mpol {mpol}: force residual"
         f" {max(wout.fsqr, wout.fsqz, wout.fsql):.1e}, quasi-isodynamicity"
         f" {found['quasi_isodynamicity']:.3e}, aspect {found['aspect']:.5f},"
         f" mean iota {found['mean_iota']:.5f}, mirror ratio {found['mirror']:.4f},"
         f" elongation {found['elongation']:.3f}, unmet: {', '.join(unmet) or 'none'}"
     )
+
+
+def run(name: str, nested: bool, workers: int, args: argparse.Namespace) -> list[str]:
+    """The log of the run of one method, its costs and its check."""
+    problem = QuasiIsodynamicProblem(
+        near_axis_start(args.mpol, args.mpol, args.ns),
+        aspect=args.aspect,
+        mean_iota=args.iota,
+        mirror=args.mirror,
+        elongation=args.elongation,
+        reserve=args.reserve,
+        max_mode=max(args.stages),
+        workers=workers,
+    )
+    lines: list[str] = []
+    result = optimize(
+        problem, tuple(args.stages), nested=nested, margin=args.margin, log=lines.append
+    )
+    costs = problem.costs
+    values = result.evaluation.constraints
+    lines.append(
+        f"{name}: {len(result.steps)} steps, {costs.force_evaluations} force"
+        f" evaluations, {result.steps[-1].seconds:.1f} s, of which solves"
+        f" {costs.solve_seconds:.1f} s, {costs.assemblies} assemblies"
+        f" {costs.assembly_seconds:.1f} s and the objective"
+        f" {costs.objective_seconds:.1f} s, mirror ratio {values[0]:.5f} and"
+        f" elongation {values[1:].max():.4f} on these modes"
+    )
+    lines.append(check(problem, result.boundary, args.check_mpol))
+    return lines
 
 
 def main() -> None:
@@ -499,31 +535,16 @@ def main() -> None:
         default=None,
         help="mpol and ntor of every stage but the last above its boundary modes",
     )
+    parser.add_argument(
+        "--processes",
+        type=int,
+        default=2,
+        help="runs at a time, which share the processors; 1 gives each all of them",
+    )
     args = parser.parse_args()
-    for name, nested in (("nested", True), ("joint", False)):
-        problem = QuasiIsodynamicProblem(
-            near_axis_start(args.mpol, args.mpol, args.ns),
-            aspect=args.aspect,
-            mean_iota=args.iota,
-            mirror=args.mirror,
-            elongation=args.elongation,
-            reserve=args.reserve,
-            max_mode=max(args.stages),
-        )
-        result = optimize(
-            problem, tuple(args.stages), nested=nested, margin=args.margin, log=print
-        )
-        costs = problem.costs
-        values = result.evaluation.constraints
-        print(
-            f"{name}: {len(result.steps)} steps, {costs.force_evaluations} force"
-            f" evaluations, {result.steps[-1].seconds:.1f} s, of which solves"
-            f" {costs.solve_seconds:.1f} s, {costs.assemblies} assemblies"
-            f" {costs.assembly_seconds:.1f} s and the objective"
-            f" {costs.objective_seconds:.1f} s, mirror ratio {values[0]:.5f} and"
-            f" elongation {values[1:].max():.4f} on these modes"
-        )
-        check(problem, result.boundary, args.check_mpol)
+    workers = max(1, (os.cpu_count() or 1) // args.processes)
+    cases = [("nested", True, workers, args), ("joint", False, workers, args)]
+    in_processes(run, cases, args.processes)
 
 
 if __name__ == "__main__":
