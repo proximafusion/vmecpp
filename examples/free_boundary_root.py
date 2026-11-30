@@ -9,6 +9,7 @@ import dataclasses
 import functools
 import multiprocessing
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -352,6 +353,24 @@ def ring_matching(current, decay, lasym=True, m_max=3):
     )
 
 
+def ring_stiffness(current, pool, decay) -> str:
+    """The vertical field that holds the ring at a decay index and the softest
+    eigenvalues of its shape modes in that field."""
+    held = ring_matching(current, decay)
+    x0 = np.zeros(len(held.modes))
+    x, parameters, _, f = match(
+        held, x0, [balancing_field(current)], pool, lambda *_: None
+    )
+    # in the vertical field found, every shape mode free
+    free = dataclasses.replace(held, field=DecayField(decay, parameters[0]), held=())
+    values, modes = stiffness(free, x, pool)
+    return (
+        f"decay index {decay:+.2f}: vertical field {parameters[0] * 1e3:+.4f} mT, "
+        f"largest jump mode {np.abs(f).max():.0e}; softest eigenvalues "
+        + ", ".join(f"{v:+.3e} {m}" for v, m in zip(values[:3], modes[:3], strict=True))
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="free-boundary equilibria of a ring as roots, and the stiffness of "
@@ -367,26 +386,15 @@ def main():
         help="decay indices of the vertical field",
     )
     args = parser.parse_args()
-    with multiprocessing.get_context("spawn").Pool(args.workers) as pool:
-        for decay in args.decay:
-            held = ring_matching(args.current, decay)
-            x0 = np.zeros(len(held.modes))
-            x, parameters, _, f = match(
-                held, x0, [balancing_field(args.current)], pool, lambda *_: None
-            )
-            # in the vertical field found, every shape mode free
-            free = dataclasses.replace(
-                held, field=DecayField(decay, parameters[0]), held=()
-            )
-            values, modes = stiffness(free, x, pool)
-            print(
-                f"decay index {decay:+.2f}: vertical field {parameters[0] * 1e3:+.4f} mT, "
-                f"largest jump mode {np.abs(f).max():.0e}; softest eigenvalues "
-                + ", ".join(
-                    f"{v:+.3e} {m}" for v, m in zip(values[:3], modes[:3], strict=True)
-                ),
-                flush=True,
-            )
+    # each decay index runs on a thread of its own, and all share the processes
+    with (
+        multiprocessing.get_context("spawn").Pool(args.workers) as pool,
+        ThreadPoolExecutor(len(args.decay)) as threads,
+    ):
+        for line in threads.map(
+            functools.partial(ring_stiffness, args.current, pool), args.decay
+        ):
+            print(line, flush=True)
 
 
 if __name__ == "__main__":
