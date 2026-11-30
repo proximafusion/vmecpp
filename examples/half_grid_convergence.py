@@ -38,6 +38,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
 import math
 
 import manufactured_solution as mms
@@ -205,6 +206,12 @@ class Continuum:
         return -js * np.real(q["Bv"])
 
 
+@functools.lru_cache
+def continuum(case):
+    """The continuum field of a case, built once for its grids."""
+    return Continuum(case)
+
+
 class Problem:
     """The collocated half-grid system on the annulus smin < s < 1."""
 
@@ -246,7 +253,7 @@ class Problem:
         self.n = len(self.unknowns)
         self.xstar = np.array([self.coef[b][j, k] for j, b, k in self.unknowns])
         ps, pu = collocation(self.modes, nfp, self.lasym, self.gauge)
-        cont = Continuum(case)
+        cont = continuum(case)
         self.points = []
         for j in self.rows:
             us = np.array([u for u, _ in ps])
@@ -257,6 +264,22 @@ class Problem:
             vs = np.array([v for _, v in pu])
             for (u, v), f in zip(pu, cont.ru(self.sh[j], us, vs), strict=True):
                 self.points.append((j, 1, u, v, float(f)))
+        # the rows, angles and right-hand sides of the r_s and r_u points of each node
+        self.sets = {}
+        for j in self.rows:
+            for comp in (0, 1):
+                index = [
+                    i for i, p in enumerate(self.points) if p[0] == j and p[1] == comp
+                ]
+                u, v, f = (
+                    np.array([self.points[i][k] for i in index]) for k in (2, 3, 4)
+                )
+                self.sets[j, comp] = (index, u, v, f)
+        # the nodes whose points a coefficient at node j enters
+        self.near = {
+            j: [node for node in (j - 1, j, j + 1) if node in self.rows]
+            for j in self.rows
+        }
 
     def _with(self, x):
         c = {b: self.coef[b].astype(complex) for b in self.coef}
@@ -280,15 +303,15 @@ class Problem:
         k0, k1 = (cosk, sink) if even else (sink, cosk)
         su, sv = (-m, n) if even else (m, -n)
         return {
-            "0": val @ k0,
-            "s": ds @ k0,
-            "u": (su * val) @ k1,
-            "v": (sv * val) @ k1,
-            "su": (su * ds) @ k1,
-            "sv": (sv * ds) @ k1,
-            "uu": (-m * m * val) @ k0,
-            "uv": (m * n * val) @ k0,
-            "vv": (-n * n * val) @ k0,
+            "0": k0 @ val,
+            "s": k0 @ ds,
+            "u": k1 @ (su * val),
+            "v": k1 @ (sv * val),
+            "su": k1 @ (su * ds),
+            "sv": k1 @ (sv * ds),
+            "uu": k0 @ (-m * m * val),
+            "uv": k0 @ (m * n * val),
+            "vv": k0 @ (-n * n * val),
         }
 
     @staticmethod
@@ -296,18 +319,19 @@ class Problem:
         k0, k1 = (cosk, sink) if even else (sink, cosk)
         su, sv = (-m, n) if even else (m, -n)
         return {
-            "u": (su * lam) @ k1,
-            "v": (sv * lam) @ k1,
-            "uu": (-m * m * lam) @ k0,
-            "uv": (m * n * lam) @ k0,
-            "vv": (-n * n * lam) @ k0,
+            "u": k1 @ (su * lam),
+            "v": k1 @ (sv * lam),
+            "uu": k0 @ (-m * m * lam),
+            "uv": k0 @ (m * n * lam),
+            "vv": k0 @ (-n * n * lam),
         }
 
     def _half_point(self, c, j, side, u, v):
+        """The field at the half point on a side of node j, at the angles u and v."""
         ra, rb = (j - 1, j) if side == 0 else (j, j + 1)
         hrow = j - 1 if side == 0 else j
         sa, sb, sh = self.sf[ra], self.sf[rb], self.sh[hrow]
-        arg = self.mm * u - self.nn * v
+        arg = np.multiply.outer(u, self.mm) - np.multiply.outer(v, self.nn)
         cosk, sink = np.cos(arg), np.sin(arg)
         m, n = self.mm, self.nn
         R = self._series(
@@ -382,42 +406,43 @@ class Problem:
             - (guu_v * Bu + guu * Bu_v + (guv_v * Bv + guv * Bv_v)),
         }
 
-    def residual(self, x):
+    def residual(self, x, nodes=None):
+        """The collocated equations at x, at the points of every node or of the given
+        ones."""
         c = self._with(x)
         out = np.zeros(self.n, dtype=complex)
-        for i, (j, comp, u, v, f) in enumerate(self.points):
+        for j in self.rows if nodes is None else nodes:
+            index, u, v, f = self.sets[j, 0]
             qp = self._half_point(c, j, 1, u, v)
-            if comp == 0:
-                qm = self._half_point(c, j, 0, u, v)
-                inv_h = 1.0 / (self.sh[j] - self.sh[j - 1])
+            qm = self._half_point(c, j, 0, u, v)
+            inv_h = 1.0 / (self.sh[j] - self.sh[j - 1])
 
-                def avg(k, qm=qm, qp=qp):
-                    return 0.5 * (qm[k] + qp[k])
+            def avg(k, qm=qm, qp=qp):
+                return 0.5 * (qm[k] + qp[k])
 
-                def dif(k, qm=qm, qp=qp, inv_h=inv_h):
-                    return (qp[k] - qm[k]) * inv_h
+            def dif(k, qm=qm, qp=qp, inv_h=inv_h):
+                return (qp[k] - qm[k]) * inv_h
 
-                mu0pp = MU0 * sum(
-                    i * a * self.sf[j] ** (i - 1)
-                    for i, a in enumerate(self.am)
-                    if i > 0
-                )
-                r = (
-                    (avg("B_s_v") - dif("B_v")) * avg("Bv")
-                    - (dif("B_u") - avg("B_s_u")) * avg("Bu")
-                    - mu0pp
-                )
-            else:
-                r = -(qp["Js"] * qp["Bv"])
-            out[i] = r - f
+            mu0pp = MU0 * sum(
+                i * a * self.sf[j] ** (i - 1) for i, a in enumerate(self.am) if i > 0
+            )
+            out[index] = (
+                (avg("B_s_v") - dif("B_v")) * avg("Bv")
+                - (dif("B_u") - avg("B_s_u")) * avg("Bu")
+                - mu0pp
+                - f
+            )
+            index, u, v, f = self.sets[j, 1]
+            qp = self._half_point(c, j, 1, u, v)
+            out[index] = -(qp["Js"] * qp["Bv"]) - f
         return out
 
     def jacobian(self, x, h=1e-30):
         J = np.zeros((self.n, self.n))
-        for k in range(self.n):
+        for k, (j, _, _) in enumerate(self.unknowns):
             xx = x.astype(complex)
             xx[k] += 1j * h
-            J[:, k] = np.imag(self.residual(xx)) / h
+            J[:, k] = np.imag(self.residual(xx, self.near[j])) / h
         return J
 
     def solve(self, steps=8):
