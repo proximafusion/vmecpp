@@ -7,7 +7,10 @@ A cold, fully converged run read by SIMSOPT checks each result.
 """
 
 import argparse
+import multiprocessing
+import os
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import jax
@@ -50,8 +53,19 @@ def rotating_ellipse(mpol: int, ntor: int, ns: int, nfp: int = 2) -> vmecpp.Vmec
     return vmec_input
 
 
-def check(problem: QuasisymmetryProblem, boundary: np.ndarray) -> None:
-    """Print the QS error, the targets and any unmet constraint of a cold run."""
+def in_processes(run, cases, processes: int) -> None:
+    """Print the lines that ``run`` returns for each case, in the order of the cases.
+
+    ``processes`` cases run at a time, each in a process of its own.
+    """
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(processes, mp_context=context) as pool:
+        for lines in [pool.submit(run, *case) for case in cases]:
+            print("\n".join(lines.result()), flush=True)
+
+
+def check(problem: QuasisymmetryProblem, boundary: np.ndarray) -> str:
+    """The QS error, the targets and any unmet constraint of a cold run."""
     wout = vmecpp.run(
         converged_input(problem, boundary, pin_gauge=True),
         verbose=False,
@@ -72,11 +86,39 @@ def check(problem: QuasisymmetryProblem, boundary: np.ndarray) -> None:
         "mean iota": mean_iota - problem.mean_iota,
     }
     unmet = [name for name, miss in misses.items() if abs(miss) > CONSTRAINT_TOLERANCE]
-    print(
+    return (
         f"  converged run: force residual {max(wout.fsqr, wout.fsqz, wout.fsql):.1e},"
         f" QS {quasisymmetry:.3e}, aspect {wout.aspect:.5f},"
         f" mean iota {mean_iota:.5f}, unmet constraints: {', '.join(unmet) or 'none'}"
     )
+
+
+def run(name: str, nested: bool, workers: int, args: argparse.Namespace) -> list[str]:
+    """The log of the run of one method, its costs and its check."""
+    vmec_input = rotating_ellipse(args.mpol, args.mpol, args.ns, args.nfp)
+    vmec_input.pres_scale = args.pressure
+    vmec_input.am = np.asarray([1.0, -1.0, 0.0])
+    problem = QuasisymmetryProblem(
+        vmec_input,
+        helicity_n=args.helicity_n,
+        aspect=args.aspect,
+        mean_iota=args.iota,
+        max_mode=max(args.stages),
+        workers=workers,
+    )
+    lines: list[str] = []
+    result = optimize(
+        problem, tuple(args.stages), nested=nested, margin=args.margin, log=lines.append
+    )
+    costs = problem.costs
+    lines.append(
+        f"{name}: {len(result.steps)} steps, {costs.force_evaluations} force"
+        f" evaluations, {result.steps[-1].seconds:.1f} s, of which solves"
+        f" {costs.solve_seconds:.1f} s and {costs.assemblies} assemblies"
+        f" {costs.assembly_seconds:.1f} s"
+    )
+    lines.append(check(problem, result.boundary))
+    return lines
 
 
 def main() -> None:
@@ -95,29 +137,16 @@ def main() -> None:
         default=None,
         help="mpol and ntor of every stage but the last above its boundary modes",
     )
+    parser.add_argument(
+        "--processes",
+        type=int,
+        default=2,
+        help="runs at a time, which share the processors; 1 gives each all of them",
+    )
     args = parser.parse_args()
-    for name, nested in (("nested", True), ("joint", False)):
-        vmec_input = rotating_ellipse(args.mpol, args.mpol, args.ns, args.nfp)
-        vmec_input.pres_scale = args.pressure
-        vmec_input.am = np.asarray([1.0, -1.0, 0.0])
-        problem = QuasisymmetryProblem(
-            vmec_input,
-            helicity_n=args.helicity_n,
-            aspect=args.aspect,
-            mean_iota=args.iota,
-            max_mode=max(args.stages),
-        )
-        result = optimize(
-            problem, tuple(args.stages), nested=nested, margin=args.margin, log=print
-        )
-        costs = problem.costs
-        print(
-            f"{name}: {len(result.steps)} steps, {costs.force_evaluations} force"
-            f" evaluations, {result.steps[-1].seconds:.1f} s, of which solves"
-            f" {costs.solve_seconds:.1f} s and {costs.assemblies} assemblies"
-            f" {costs.assembly_seconds:.1f} s"
-        )
-        check(problem, result.boundary)
+    workers = max(1, (os.cpu_count() or 1) // args.processes)
+    cases = [("nested", True, workers, args), ("joint", False, workers, args)]
+    in_processes(run, cases, args.processes)
 
 
 if __name__ == "__main__":
