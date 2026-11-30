@@ -6,13 +6,16 @@ reach as a haloscope at signal to noise one."""
 
 import argparse
 import functools
+import multiprocessing
+import os
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import scipy.sparse as sp
 from scipy import constants
 from scipy.interpolate import CubicSpline
-from scipy.sparse.linalg import eigsh
+from scipy.sparse.linalg import LinearOperator, eigs, splu
 
 import vmecpp
 
@@ -380,9 +383,15 @@ def assemble_fast(vessel, key, peak_density):
 def modes_near(stiffness, mass, count, shift):
     """The k^2 nearest a shift, ascending, and their vectors of unit norm in the
     mass."""
-    values, vectors = eigsh(
-        stiffness, k=count, M=mass, sigma=shift, which="LM", tol=1e-8
+    factors = splu(sp.csc_matrix(stiffness - shift * mass))
+    # the eigenvalues of (stiffness - shift mass)^-1 mass are 1 / (k^2 - shift), and
+    # the largest take one product with the mass per step
+    inverse = LinearOperator(
+        mass.shape, matvec=lambda v: factors.solve(mass @ v), dtype=complex
     )
+    values, vectors = eigs(inverse, k=count, which="LM", tol=1e-8)
+    values = shift + 1.0 / values.real
+    vectors = vectors / np.sqrt(quadratic(mass, vectors))
     order = np.argsort(values)
     return values[order], vectors[:, order]
 
@@ -460,14 +469,25 @@ def tracked_mode(vessel, peak_density):
     return float(rows["k"][i] ** 2), float(rows["parallel"][i])
 
 
-def cavity_mode(vessel, peak_density=0.0, seconds=1800.0, margin=Q_MARGIN):
+def family_modes(vessel, nu0, shifts):
+    """The modes of a family nearest the shift of each peak density."""
+    return {n0: cavity_modes(vessel, nu0, n0, shift) for n0, shift in shifts.items()}
+
+
+def cavity_mode(vessel, peak_density=0.0, seconds=1800.0, margin=Q_MARGIN, rows=None):
     """The modes that couple best to an axion (reach g in 1/GeV and form factor) and to
-    a dark photon along z and along x (reach eps)."""
-    shift = 1.02 * tracked_mode(vessel, peak_density)[0]
-    axion = cavity_modes(vessel, 0, peak_density, shift, seconds, margin)
-    photon = cavity_modes(
-        vessel, vessel.family("x"), peak_density, shift, seconds, margin
-    )
+    a dark photon along z and along x (reach eps).
+
+    ``rows`` holds the modes of the two families near the tracked one where they are
+    at hand.
+    """
+    if rows is None:
+        shift = 1.02 * tracked_mode(vessel, peak_density)[0]
+        rows = [
+            cavity_modes(vessel, nu0, peak_density, shift, seconds, margin)
+            for nu0 in (0, vessel.family("x"))
+        ]
+    axion, photon = rows
 
     def best(rows, reach):
         i = int(np.argmin(reach))
@@ -516,7 +536,10 @@ def fast_wave(vessel, key, peak_density, q=100.0, temperature=T_HOT, seconds=180
 
 
 def solve_vessel(plasma, gap=0.9, volume=None, field=None, cells=CELLS, kept=HARMONICS):
-    wout = vmecpp.run(vessel_input(plasma, gap), verbose=False).wout
+    threads = os.cpu_count()
+    wout = vmecpp.run(
+        vessel_input(plasma, gap), verbose=False, max_threads=threads
+    ).wout
     return Vessel(wout, 1.0 / (1.0 + gap), volume, field, cells, kept)
 
 
@@ -538,12 +561,31 @@ def main():
         f"vessel {vessel.volume:.1f} m^3, wall {vessel.area:.0f} m^2, "
         f"R {vessel.major:.2f} m, mean field {vessel.mean_field:.2f} T"
     )
+    waves = [
+        (n0, key, te * E / K_B)
+        for n0, te in ((1e20, 1000.0), (1e19, 1000.0), (1e18, 300.0))
+        for key in ("x", "z")
+    ]
+    # the fast waves and the modes along x in two processes beside the modes followed
+    # here from the empty vessel
+    spawn = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(2, mp_context=spawn) as pool:
+        fast = [
+            pool.submit(fast_wave, vessel, key, n0, temperature=temperature)
+            for n0, key, temperature in waves
+        ]
+        shifts = {
+            n0: 1.02 * tracked_mode(vessel, n0)[0] for n0 in (0.0, 1e14, 3e14, 1e15)
+        }
+        along = pool.submit(family_modes, vessel, vessel.family("x"), shifts)
+        axion, photon = family_modes(vessel, 0, shifts), along.result()
+        fast = [wave.result() for wave in fast]
     print(
         "the cavity mode, by peak density: f MHz, m neV, form factor, Q, T_sys K, "
         "g 1/GeV; best along z: f MHz, eps; best along x: f MHz, eps"
     )
-    for n0 in (0.0, 1e14, 3e14, 1e15):
-        row, along_z, along_x = cavity_mode(vessel, n0)
+    for n0 in shifts:
+        row, along_z, along_x = cavity_mode(vessel, n0, rows=(axion[n0], photon[n0]))
         mass = HBAR_EV * 2.0 * np.pi * row["f"] * 1e9
         print(
             f"  {n0:.0e}  {row['f'] / 1e6:7.1f}  {mass:7.1f}  {row['form']:.3f}  "
@@ -552,13 +594,11 @@ def main():
             f"{along_x['f'] / 1e6:7.1f} {along_x['reach']:.1e}"
         )
     print("the fast wave, by peak density and drive: lowest f MHz, best f MHz, reach")
-    for n0, te in ((1e20, 1000.0), (1e19, 1000.0), (1e18, 300.0)):
-        for key in ("x", "z"):
-            row = fast_wave(vessel, key, n0, temperature=te * E / K_B)
-            print(
-                f"  {n0:.0e}  {key}  {row['lowest'] / 1e6:6.2f}  "
-                f"{row['f'] / 1e6:6.2f}  {row['eps']:.1e}"
-            )
+    for (n0, key, _), row in zip(waves, fast, strict=True):
+        print(
+            f"  {n0:.0e}  {key}  {row['lowest'] / 1e6:6.2f}  "
+            f"{row['f'] / 1e6:6.2f}  {row['eps']:.1e}"
+        )
 
 
 if __name__ == "__main__":
