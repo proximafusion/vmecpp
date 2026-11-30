@@ -7,6 +7,7 @@ import argparse
 import functools
 import itertools
 import multiprocessing
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -135,16 +136,21 @@ def main():
 
     wout = vmecpp.run(vmecpp.VmecInput.from_file(args.input_file), verbose=False).wout
     line = (args.periods, args.omega_max, args.slope, args.alpha, args.points)
-    with multiprocessing.get_context("spawn").Pool() as pool:
+    surfaces = [round(s * (int(wout.ns) - 1)) for s in args.surfaces]
+    with (
+        multiprocessing.get_context("spawn").Pool() as pool,
+        ThreadPoolExecutor(len(surfaces)) as threads,
+    ):
         # the bins differ in their number of states, so each is a task of its own
         starmap = functools.partial(pool.starmap, chunksize=1)
-        for s in args.surfaces:
-            js = round(s * (int(wout.ns) - 1))
+        # the surfaces share the processes, each from a thread of its own
+        tables = [threads.submit(table, wout, js, *line, starmap) for js in surfaces]
+        for s, js, rows in zip(args.surfaces, surfaces, tables, strict=True):
             print(f"s = {s}, iota = {float(wout.iotas[js]):.4f}")
             print(
                 "  omega R / v_A, states, extent in periods on the line and on half of it"
             )
-            for low, count, extent, extent_half in table(wout, js, *line, starmap):
+            for low, count, extent, extent_half in rows.result():
                 print(
                     f"  {low:4.2f}-{low + BIN:4.2f}  {count:4d}  {extent:7.1f}  {extent_half:7.1f}"
                 )
