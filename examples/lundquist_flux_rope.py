@@ -4,6 +4,9 @@
 """Lundquist's force-free flux rope J = k B / mu0 through field reversal with lrfp,
 against the Bessel field B_z = B0 J0(k r), B_theta = B0 J1(k r) of the straight rope."""
 
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
+
 import numpy as np
 from scipy.optimize import brentq
 from scipy.special import j0, j1
@@ -93,6 +96,18 @@ def lundquist(output):
     return mu, s_reversal, edge_field / mean_field
 
 
+def rope_at(aspect):
+    """Text with the fit of q, the iterations and the measures of :func:`lundquist` of
+    the rope of the aspect ratio."""
+    output = vmecpp.run(lundquist_input(aspect), max_threads=1, verbose=False)
+    mu, s_rev, f = lundquist(output)
+    return (
+        f"R0 / a = {aspect:5.0f}: q fitted within {q_profile(aspect)[1]:.1e}, "
+        f"{output.wout.itfsq} iterations, |mu0 J.B / B^2| from {mu.min():.5f} to "
+        f"{mu.max():.5f} / m for s < 0.95, reversal at s = {s_rev:.5f}, F = {f:.5f}"
+    )
+
+
 def main():
     s_reversal = (1.0 - j0(2.404825557695773)) / (1.0 - j0(KA))
     reversal = KA * j0(KA) / (2.0 * j1(KA))
@@ -101,14 +116,11 @@ def main():
         f"straight rope at k a = {KA}: reversal at s = {s_reversal:.5f}, F = {reversal:.5f}, "
         f"|mu0 J.B / B^2| = k = {k:.5f} / m"
     )
-    for aspect in ASPECTS:
-        output = vmecpp.run(lundquist_input(aspect), max_threads=1, verbose=False)
-        mu, s_rev, f = lundquist(output)
-        print(
-            f"R0 / a = {aspect:5.0f}: q fitted within {q_profile(aspect)[1]:.1e}, "
-            f"{output.wout.itfsq} iterations, |mu0 J.B / B^2| from {mu.min():.5f} to "
-            f"{mu.max():.5f} / m for s < 0.95, reversal at s = {s_rev:.5f}, F = {f:.5f}"
-        )
+    # each aspect ratio runs in a process of its own
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(len(ASPECTS), mp_context=context) as pool:
+        for line in pool.map(rope_at, ASPECTS):
+            print(line, flush=True)
 
 
 if __name__ == "__main__":
