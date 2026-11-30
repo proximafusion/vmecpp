@@ -912,6 +912,8 @@ FREEB_P = [
     8.564742390844e-03,
     -1.311420568630e-06,
 ]
+# Iterations of the free-boundary solve, whose descent limit-cycles within the first 1000.
+FREEB_ITERATIONS = 4000
 
 
 def freeb_base():
@@ -1539,7 +1541,9 @@ def study_freeb(
         prev = None
         for ns in ns_list:
             fa = freeb_source(model, case, vac, mpol, ntor, ns, nu=nu, nw=nw)
-            m = _model_at(case, ns, mpol, ntor, ntheta, nzeta, mgrid=mgrid)
+            m = _model_at(
+                case, ns, mpol, ntor, ntheta, nzeta, mgrid=mgrid, niter=FREEB_ITERATIONS
+            )
             # Bring the vacuum contribution up on the unmodified problem first.
             # The source cancels the edge term, which is not switched on until
             # the vacuum state reaches kActive, so installing it from the first
