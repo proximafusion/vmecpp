@@ -6,6 +6,8 @@ equilibrium and four force evaluations per parameter."""
 
 from __future__ import annotations
 
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -96,21 +98,30 @@ def branch_derivative(name, step, parameters, x, free, lam):
     return envelope - lam @ (force_plus - force_minus) / (2.0 * step), envelope
 
 
-def barrier(parameters: dict) -> float:
+def equilibria(parameters: dict, run=map) -> list:
+    """The state and the MHD energy of the saddle and of the minimum, the two equilibria
+    with a helical core, from two equilibrium solves that ``run`` maps."""
+    seeds = (0.0, 0.3)
+    return list(
+        run(solve, [helical_core_input(**parameters, helical_seed=s) for s in seeds])
+    )
+
+
+def barrier(parameters: dict, run=map) -> float:
     """The barrier between the helical-core equilibria, from two equilibrium solves."""
-    _, energy_saddle = solve(helical_core_input(**parameters))
-    _, energy_min = solve(helical_core_input(**parameters, helical_seed=0.3))
+    (_, energy_saddle), (_, energy_min) = equilibria(parameters, run)
     return energy_saddle - energy_min
 
 
-def barrier_gradients(parameters: dict, explicit_steps: dict) -> dict:
+def barrier_gradients(parameters: dict, explicit_steps: dict, run=map) -> dict:
     """The derivative of the barrier with respect to each parameter named in
-    explicit_steps, and its envelope term, as {name: (gradient, envelope term)}."""
+    explicit_steps, and its envelope term, as {name: (gradient, envelope term)}.
+
+    ``run`` maps the equilibrium solves and the adjoint solves.
+    """
     free = free_coefficients(create_model(helical_core_input(helical_seed=0.3)))
-    x_saddle, _ = solve(helical_core_input(**parameters))
-    x_min, _ = solve(helical_core_input(**parameters, helical_seed=0.3))
-    lam_saddle = adjoint(parameters, x_saddle, free)
-    lam_min = adjoint(parameters, x_min, free)
+    (x_saddle, _), (x_min, _) = equilibria(parameters, run)
+    lam_saddle, lam_min = run(adjoint, [parameters] * 2, [x_saddle, x_min], [free] * 2)
     gradients = {}
     for name, step in explicit_steps.items():
         gradient_saddle, envelope_saddle = branch_derivative(
@@ -126,28 +137,40 @@ def barrier_gradients(parameters: dict, explicit_steps: dict) -> dict:
     return gradients
 
 
-def re_solved_barrier_gradient(parameters: dict, name: str, step: float) -> float:
-    """The derivative of the barrier from a central difference of re-solved
-    equilibria."""
-    plus = {**parameters, name: parameters[name] + step}
-    minus = {**parameters, name: parameters[name] - step}
-    return (barrier(plus) - barrier(minus)) / (2.0 * step)
+def re_solved_barrier_gradient(
+    parameters: dict, name: str, step: float, run=map
+) -> float:
+    """The derivative of the barrier from a central difference of re-solved equilibria,
+    whose solves ``run`` maps."""
+    sides = [{**parameters, name: parameters[name] + sign * step} for sign in (1, -1)]
+    inputs = [
+        helical_core_input(**side, helical_seed=seed)
+        for side in sides
+        for seed in (0.0, 0.3)
+    ]
+    saddle_plus, min_plus, saddle_minus, min_minus = (
+        energy for _, energy in run(solve, inputs)
+    )
+    return ((saddle_plus - min_plus) - (saddle_minus - min_minus)) / (2.0 * step)
 
 
 def main():
     parameters = BASE_PARAMETERS
-    gradients = barrier_gradients(
-        parameters, {"pres_scale": 1.0e2, "elongation": 1.0e-5}
-    )
-    print(f"barrier W_saddle - W_min: {barrier(parameters):.6e}")
-    print(
-        f"{'parameter':>10s} {'envelope term':>14s} {'gradient':>14s} "
-        f"{'re-solved':>14s}"
-    )
-    for name, step in (("pres_scale", 1.0e2), ("elongation", 2.5e-4)):
-        gradient, envelope = gradients[name]
-        re_solved = re_solved_barrier_gradient(parameters, name, step)
-        print(f"{name:>10s} {envelope:14.6e} {gradient:14.6e} {re_solved:14.6e}")
+    # the equilibrium solves and the adjoint solves run in processes of their own
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(mp_context=context) as pool:
+        gradients = barrier_gradients(
+            parameters, {"pres_scale": 1.0e2, "elongation": 1.0e-5}, pool.map
+        )
+        print(f"barrier W_saddle - W_min: {barrier(parameters, pool.map):.6e}")
+        print(
+            f"{'parameter':>10s} {'envelope term':>14s} {'gradient':>14s} "
+            f"{'re-solved':>14s}"
+        )
+        for name, step in (("pres_scale", 1.0e2), ("elongation", 2.5e-4)):
+            gradient, envelope = gradients[name]
+            re_solved = re_solved_barrier_gradient(parameters, name, step, pool.map)
+            print(f"{name:>10s} {envelope:14.6e} {gradient:14.6e} {re_solved:14.6e}")
 
 
 if __name__ == "__main__":
