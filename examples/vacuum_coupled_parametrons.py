@@ -370,13 +370,13 @@ def nand(context, x, y):
     return state(anneal(context, Write(x, y, BIAS, PIN, lasym=True)).wout)
 
 
-def context_of():
-    """The coils, the field of a held neighbour and of a neighbour below threshold."""
+def context_of(tables=map):
+    """The coils, the field of a held neighbour and of a neighbour below threshold, the
+    two fields mapped by ``tables``."""
     coil_set = coils()
     return (
         coil_set,
-        neighbour_table(coil_set, HELD, 0.3),
-        neighbour_table(coil_set, 2.0e4, 0.0),
+        *tables(neighbour_table, [coil_set] * 2, (HELD, 2.0e4), (0.3, 0.0)),
     )
 
 
@@ -389,8 +389,8 @@ def inverter_and_latch(context, x):
 
 
 def main():
-    context = context_of()
     with ProcessPoolExecutor() as pool:
+        context = context_of(pool.map)
         results = list(pool.map(inverter_and_latch, [context] * 2, (1, -1)))
     wrong = 0
     for x, (written, kept) in zip((1, -1), results, strict=True):
