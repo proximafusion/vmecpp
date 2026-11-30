@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from scipy.sparse import csr_array
+from scipy.sparse.linalg import spsolve_triangular
 
 import vmecpp
 from vmecpp.cpp import _vmecpp  # type: ignore[import]
@@ -73,7 +75,10 @@ class Landscape:
             # apply_preconditioner returns -M^-1 v
             columns.append(-np.asarray(model.apply_preconditioner(unit))[free])
         inverse_metric = np.array(columns).T
-        self.L = np.linalg.cholesky(0.5 * (inverse_metric + inverse_metric.T))
+        # the preconditioner couples few coefficients, which leaves its factor sparse
+        self.L = csr_array(
+            np.linalg.cholesky(0.5 * (inverse_metric + inverse_metric.T))
+        )
         self.force_evaluations = 0
 
     def state(self, y: np.ndarray) -> np.ndarray:
@@ -82,7 +87,7 @@ class Landscape:
         return x
 
     def coordinates(self, x: np.ndarray) -> np.ndarray:
-        return np.linalg.solve(self.L, (x - self.x0)[self.free])
+        return spsolve_triangular(self.L, (x - self.x0)[self.free], lower=True)
 
     def gradient(self, y: np.ndarray) -> np.ndarray:
         """The raw force at y, in the coordinates y."""
