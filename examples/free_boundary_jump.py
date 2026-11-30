@@ -24,6 +24,7 @@ and the one BIEST's virtual casing gives for the same boundary and coils.
 
 from __future__ import annotations
 
+import multiprocessing
 from pathlib import Path
 
 import numpy as np
@@ -204,15 +205,25 @@ def jump(out) -> dict:
     }
 
 
+def largest(ns: int) -> tuple:
+    """The largest jump at radial resolution ns against the reconstruction and against
+    VMEC++'s own edge pressure, and the largest difference of the two edge pressures."""
+    j = jump(cth_like(ns))
+    names = ("reconstruction", "vmecpp", "edge_difference")
+    return tuple(float(np.abs(j[name]).max()) for name in names)
+
+
 def main():
+    resolutions = (25, 49, 97)
+    # each resolution in a process of its own
+    with multiprocessing.get_context("spawn").Pool(len(resolutions)) as pool:
+        found = pool.map(largest, resolutions)
     prev = None
-    for ns in (25, 49, 97):
-        j = jump(cth_like(ns))
-        big = float(np.abs(j["reconstruction"]).max())
+    for ns, (big, own, difference) in zip(resolutions, found, strict=True):
         fall = "" if prev is None else f"  (fell by {prev - big:.2e})"
         print(
-            f"ns={ns:4d}  max |jump| {big:.6e}{fall}  VMEC++'s own {np.abs(j['vmecpp']).max():.6e}"
-            f"  edge difference {np.abs(j['edge_difference']).max():.1e}"
+            f"ns={ns:4d}  max |jump| {big:.6e}{fall}  VMEC++'s own {own:.6e}"
+            f"  edge difference {difference:.1e}"
         )
         prev = big
 

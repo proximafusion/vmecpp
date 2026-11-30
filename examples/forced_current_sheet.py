@@ -31,6 +31,7 @@ r_s cos(m u - n v) over the torus with the weights (2 pi / nu)(2 pi / nv).
 
 from __future__ import annotations
 
+import multiprocessing
 from pathlib import Path
 
 import numpy as np
@@ -44,6 +45,7 @@ IOTA = (0.9, -0.64)
 MPOL = 8
 NTOR = 4
 S_RATIONAL = 0.625
+MODES = ((2, 1), (2, 0), (3, 0), (4, 0), (3, 1))
 
 
 def rippled_tokamak(ns: int, ftol: float = 1.0e-15):
@@ -228,18 +230,23 @@ def harmonic(rs: np.ndarray, m: int, n: int) -> float:
     return float(np.sum(rs * k)) * (2.0 * np.pi / nu) * (2.0 * np.pi / nv)
 
 
+def harmonics(ns: int) -> dict:
+    """The harmonics MODES of r_s on the rational surface at radial resolution ns."""
+    rs = node_residual(rippled_tokamak(ns), round((ns - 1) * S_RATIONAL))
+    return {mn: harmonic(rs, *mn) for mn in MODES}
+
+
 def main():
-    modes = [(2, 1), (2, 0), (3, 0), (4, 0), (3, 1)]
+    resolutions = (65, 129, 257)
     print(f"rippled circular tokamak, ripple {RIPPLE}, iota = {IOTA[0]} {IOTA[1]:+} s")
     print(f"harmonics of r_s on s = {S_RATIONAL}, where iota = 1/2")
+    # each resolution in a process of its own
+    with multiprocessing.get_context("spawn").Pool(len(resolutions)) as pool:
+        found = pool.map(harmonics, resolutions)
     prev = None
-    for ns in (65, 129, 257):
-        wout = rippled_tokamak(ns)
-        j = round((ns - 1) * S_RATIONAL)
-        rs = node_residual(wout, j)
-        vals = {mn: harmonic(rs, *mn) for mn in modes}
+    for ns, vals in zip(resolutions, found, strict=True):
         cells = []
-        for mn in modes:
+        for mn in MODES:
             ratio = ""
             if prev is not None and vals[mn] != 0.0:
                 ratio = f" x{abs(prev[mn] / vals[mn]):4.1f}"
