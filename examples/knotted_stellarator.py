@@ -118,9 +118,10 @@ def frenet(knot, z, h=1e-4):
     return t, n, np.cross(t, n)
 
 
-def coils(knot, tilts, current=1.0e6):
-    """Elliptical coils on the knot, their axes the tangent tilted by tilts toward the
-    normal and binormal, their semi-axes turned from the normal by twist z."""
+def coil_coefficients(knot, tilts):
+    """The Fourier coefficients of elliptical coils on the knot, one row per coil: their
+    axes the tangent tilted by tilts toward the normal and binormal, their semi-axes
+    turned from the normal by twist z."""
     z = 2.0 * np.pi * np.arange(knot.coils) / knot.coils
     centres = knot.points(z)
     tangents, normals, binormals = frenet(knot, z)
@@ -136,20 +137,38 @@ def coils(knot, tilts, current=1.0e6):
         chi = knot.twist * z[i]
         u = np.cos(chi) * e1 + np.sin(chi) * e2
         v = np.cos(chi) * e2 - np.sin(chi) * e1
-        curve = CurveXYZFourier(64, 1)
         # c0 + s1 sin(2 pi t) + c1 cos(2 pi t) in each coordinate
-        curve.x = np.concatenate(
-            [[centres[i, k], semi_v * v[k], semi_u * u[k]] for k in range(3)]
+        out.append(
+            np.concatenate(
+                [[centres[i, k], semi_v * v[k], semi_u * u[k]] for k in range(3)]
+            )
         )
+    return out
+
+
+def coils(knot, tilts, current=1.0e6):
+    """Elliptical coils on the knot with the coefficients of
+    :func:`coil_coefficients`."""
+    out = []
+    for coefficients in coil_coefficients(knot, tilts):
+        curve = CurveXYZFourier(64, 1)
+        curve.x = coefficients
         out.append(Coil(curve, Current(current)))
     return out
 
 
-def misalignment(knot, tilts):
-    """B / |B| along the normal and the binormal at the coil centres."""
+def turn(knot, turned, tilts):
+    """Give coils on the knot the tilts."""
+    for coil, coefficients in zip(turned, coil_coefficients(knot, tilts), strict=True):
+        coil.curve.x = coefficients
+
+
+def misalignment(knot, turned, field, tilts):
+    """B / |B| of the field of the coils at the tilts along the normal and the binormal
+    at their centres."""
     z = 2.0 * np.pi * np.arange(knot.coils) / knot.coils
     _, normals, binormals = frenet(knot, z)
-    field = BiotSavart(coils(knot, tilts))
+    turn(knot, turned, tilts)
     field.set_points(knot.points(z))
     b = field.B()
     b /= np.linalg.norm(b, axis=1, keepdims=True)
@@ -159,18 +178,20 @@ def misalignment(knot, tilts):
 def coil_field(knot):
     """The coils turned to meet B x t = 0 at the centres, and their field interpolated
     over a field period with Z >= 0."""
+    turned = coils(knot, np.zeros(2 * knot.coils))
+    exact = BiotSavart(turned)
     tilts = least_squares(
-        lambda x: misalignment(knot, x),
+        lambda x: misalignment(knot, turned, exact, x),
         np.zeros(2 * knot.coils),
         xtol=1e-14,
         ftol=1e-14,
         gtol=1e-14,
     ).x
-    turned = coils(knot, tilts)
+    turn(knot, turned, tilts)
     r_min, r_max, z_max = knot.box
     nr, nphi, nz = knot.cells
     field = InterpolatedField(
-        BiotSavart(turned),
+        exact,
         4,
         (r_min, r_max, nr),
         (0.0, 2.0 * np.pi / knot.q, nphi),
