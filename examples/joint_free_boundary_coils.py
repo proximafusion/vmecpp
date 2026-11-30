@@ -7,7 +7,8 @@ the VMEC state in force balance inside every boundary.
 
 The coils are those of Giuliani et al. (J. Plasma Phys. 88, 2022) that ship with
 SIMSOPT. They are moved at random and optimized from there, and VMEC++'s own
-free-boundary run in the Biot-Savart field of the coils checks each result.
+free-boundary run in the Biot-Savart field of the coils checks each result. With
+``--nested`` every step converges the free boundary instead.
 """
 
 import argparse
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -203,8 +205,8 @@ def summary(problem, point) -> str:
     )
 
 
-def check(problem, point) -> None:
-    """Print the quasisymmetry error by SIMSOPT, the aspect ratio and the mean iota of
+def check(problem, point) -> str:
+    """The quasisymmetry error by SIMSOPT, the aspect ratio and the mean iota of
     VMEC++'s own free-boundary run from the boundary of a point, in the field of its
     controls."""
     boundary = problem.boundary_of(point["shape"])
@@ -231,11 +233,35 @@ def check(problem, point) -> None:
             helicity_m=problem.helicity_m,
             helicity_n=problem.helicity_n,
         ).total()
-    print(
+    return (
         f"  VMEC++'s free-boundary run: force residual"
         f" {max(wout.fsqr, wout.fsqz, wout.fsql):.1e}, QS {quasisymmetry:.4e}, aspect"
         f" {wout.aspect:.5f}, mean iota {np.mean(np.asarray(wout.iotas)[1:]):.5f}"
     )
+
+
+class Report:
+    """Lines printed in the order they were added, each once those before it are
+    known."""
+
+    def __init__(self) -> None:
+        self.lines: list[str | Future] = []
+
+    def add(self, line: str | Future) -> None:
+        """Add a line, or one that a thread is still working on."""
+        self.lines.append(line)
+        self.show(wait=False)
+
+    def show(self, *, wait: bool) -> None:
+        """Print the lines that are known, after waiting for each with ``wait``."""
+        while self.lines:
+            line = self.lines[0]
+            if isinstance(line, Future):
+                if not (wait or line.done()):
+                    return
+                line = line.result()
+            print(line, flush=True)
+            del self.lines[0]
 
 
 def main() -> None:
@@ -252,7 +278,13 @@ def main() -> None:
         "--percent", type=float, default=1.0, help="largest move of a current, in %%"
     )
     parser.add_argument(
+        "--stages", type=int, default=1, help="stages in which the coils are moved"
+    )
+    parser.add_argument(
         "--tether", type=float, default=1.0e-3, help="weight of the moves of the coils"
+    )
+    parser.add_argument(
+        "--nested", action="store_true", help="run the nested baseline instead"
     )
     args = parser.parse_args()
     vmec_input, field = giuliani(args.mpol, args.mpol, args.ns, args.order)
@@ -269,39 +301,42 @@ def main() -> None:
         modes=shape_modes(args.mpol - 1, args.mpol),
         surfaces=tuple(np.arange(1, 11) / 10.0),
     )
-    own = converge(problem, np.zeros(len(problem.modes)), design, None)
-    print(f"coils as they are: {summary(problem, own)}")
-    check(problem, own)
-    generator = np.random.default_rng(0)
-    count = len(field.currents)
-    moved = design.copy()
-    moved[:count] *= 1.0 + 0.01 * args.percent * generator.uniform(-1.0, 1.0, count)
-    moved[count:] += (
-        1.0e-3 * args.shift * generator.uniform(-1.0, 1.0, moved.size - count)
-    )
-    start = moved_to(problem, own, moved, 4)
-    print(
-        f"coils moved by up to {args.shift} mm and {args.percent}%:"
-        f" {summary(problem, start)}"
-    )
-    check(problem, start)
-    problem.anchor, problem.tether = moved, args.tether
-    start = problem.linearize(start["shape"], moved, start["state"])
-    for name, nested in (("nested", True), ("joint", False)):
+    report = Report()
+    # VMEC++'s own runs check the results on a thread of their own
+    with ThreadPoolExecutor(1) as checks:
+        own = converge(problem, np.zeros(len(problem.modes)), design, None)
+        report.add(f"coils as they are: {summary(problem, own)}")
+        report.add(checks.submit(check, problem, own))
+        generator = np.random.default_rng(0)
+        count = len(field.currents)
+        moved = design.copy()
+        moved[:count] *= 1.0 + 0.01 * args.percent * generator.uniform(-1.0, 1.0, count)
+        moved[count:] += (
+            1.0e-3 * args.shift * generator.uniform(-1.0, 1.0, moved.size - count)
+        )
+        start = moved_to(problem, own, moved, args.stages)
+        report.add(
+            f"coils moved by up to {args.shift} mm and {args.percent}%:"
+            f" {summary(problem, start)}"
+        )
+        report.add(checks.submit(check, problem, start))
+        problem.anchor, problem.tether = moved, args.tether
+        start = problem.linearize(start["shape"], moved, start["state"])
         problem.linearizations = 0
         begin = time.perf_counter()
-        result = optimize(problem, start, nested=nested, log=print)
+        result = optimize(problem, start, nested=args.nested, log=report.add)
         seconds = time.perf_counter() - begin
         used = problem.linearizations
         final = converge(problem, result["shape"], result["controls"], result["state"])
         change = np.abs(final["controls"] - moved)
-        print(
-            f"{name}: {used} linearizations, {seconds:.1f} s, coils"
-            f" {change[count:].max() * 1e3:.2f} mm and"
+        report.add(
+            f"{'nested' if args.nested else 'joint'}: {used} linearizations,"
+            f" {seconds:.1f} s, coils {change[count:].max() * 1e3:.2f} mm and"
             f" {(change[:count] / np.abs(moved[:count])).max() * 100:.2f}% from the"
             f" moved ones, on its converged free boundary {summary(problem, final)}"
         )
-        check(problem, final)
+        report.add(checks.submit(check, problem, final))
+        report.show(wait=True)
 
 
 if __name__ == "__main__":
