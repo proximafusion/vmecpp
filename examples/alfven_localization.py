@@ -4,6 +4,9 @@
 """Shear-Alfven states along a field line, and which of them localize."""
 
 import argparse
+import functools
+import itertools
+import multiprocessing
 from pathlib import Path
 
 import numpy as np
@@ -84,22 +87,31 @@ def states(diagonal, off_diagonal, low, high):
 
 
 def table(
-    wout, js, periods, omega_max, slope=None, alpha=0.0, points=POINTS_PER_PERIOD
+    wout,
+    js,
+    periods,
+    omega_max,
+    slope=None,
+    alpha=0.0,
+    points=POINTS_PER_PERIOD,
+    starmap=itertools.starmap,
 ):
     """The states per bin of omega R / v_A and their median extent in field periods on
-    lines of the given periods and half of them."""
+    lines of the given periods and half of them, the states of each bin found through
+    ``starmap``."""
     h = 2.0 * np.pi / int(wout.nfp) / points
     zeta = h * (0.5 + np.arange(points * periods))
     p, b_zeta = line_coefficients(wout, js, zeta, slope, alpha)
     half = len(p) // 2
-    long_line = operator(p, b_zeta, h)
-    half_line = operator(p[:half], b_zeta[:half], h)
+    lines = operator(p, b_zeta, h), operator(p[:half], b_zeta[:half], h)
     unit = abs(float(wout.b0)) / float(wout.Rmajor_p)
+    lows = np.arange(0.0, omega_max, BIN)
+    bins = [(low * unit, (low + BIN) * unit) for low in lows]
+    found = list(starmap(states, [(*line, *b) for line in lines for b in bins]))
+    on_line, on_half = found[: len(bins)], found[len(bins) :]
     rows = []
-    for low in np.arange(0.0, omega_max, BIN):
-        bounds = (low * unit, (low + BIN) * unit)
-        extent = states(*long_line, *bounds)[1] / points
-        extent_half = states(*half_line, *bounds)[1] / points
+    for low, long_states, half_states in zip(lows, on_line, on_half, strict=True):
+        extent, extent_half = long_states[1] / points, half_states[1] / points
         if len(extent) >= 4 and len(extent_half) >= 2:
             rows.append((low, len(extent), np.median(extent), np.median(extent_half)))
     return rows
@@ -122,18 +134,20 @@ def main():
     args = parser.parse_args()
 
     wout = vmecpp.run(vmecpp.VmecInput.from_file(args.input_file), verbose=False).wout
-    for s in args.surfaces:
-        js = round(s * (int(wout.ns) - 1))
-        print(f"s = {s}, iota = {float(wout.iotas[js]):.4f}")
-        print(
-            "  omega R / v_A, states, extent in periods on the line and on half of it"
-        )
-        for low, count, extent, extent_half in table(
-            wout, js, args.periods, args.omega_max, args.slope, args.alpha, args.points
-        ):
+    line = (args.periods, args.omega_max, args.slope, args.alpha, args.points)
+    with multiprocessing.get_context("spawn").Pool() as pool:
+        # the bins differ in their number of states, so each is a task of its own
+        starmap = functools.partial(pool.starmap, chunksize=1)
+        for s in args.surfaces:
+            js = round(s * (int(wout.ns) - 1))
+            print(f"s = {s}, iota = {float(wout.iotas[js]):.4f}")
             print(
-                f"  {low:4.2f}-{low + BIN:4.2f}  {count:4d}  {extent:7.1f}  {extent_half:7.1f}"
+                "  omega R / v_A, states, extent in periods on the line and on half of it"
             )
+            for low, count, extent, extent_half in table(wout, js, *line, starmap):
+                print(
+                    f"  {low:4.2f}-{low + BIN:4.2f}  {count:4d}  {extent:7.1f}  {extent_half:7.1f}"
+                )
 
 
 if __name__ == "__main__":
