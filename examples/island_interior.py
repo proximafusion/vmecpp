@@ -6,12 +6,14 @@ which it closes, against field-line tracing and in a finite-beta core's field.""
 
 import argparse
 import math
+import multiprocessing
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
-from scipy.interpolate import CubicSpline, RectBivariateSpline
+from scipy.interpolate import CubicSpline, make_interp_spline
 from scipy.optimize import brentq, minimize_scalar
 from scipy.spatial import cKDTree
 from simsopt.field import (
@@ -215,6 +217,13 @@ class FieldLines:
                 )
         return r, z
 
+    def traces(self, r0, z0, a, spans):
+        """The crossings of the line through each (r0, 0, z0), for its (b, count)."""
+        return [
+            self.crossings(r, z, a, b, count)
+            for r, z, (b, count) in zip(r0, z0, spans, strict=True)
+        ]
+
     def _crossings(self, r0, z0, a, b, count):
         # in steps of 2 pi / b along the line the angles are the steps a s; it crosses
         # the planes of these angles at every step u whose plane (sign u) mod b is one
@@ -252,6 +261,8 @@ class PlaneTracer:
         self.sign = lines.sign
         # RK4_STEPS steps between the count planes the island meets over its closure
         self.transits, self.steps = transits, count * RK4_STEPS
+        # the extra field in the half-plane of each half step of a closure
+        self.planes = {}
 
     def b(self, r, phi, z):
         b, c = self.lines.b(r, phi, z), self.extra(r, phi, z)
@@ -260,29 +271,46 @@ class PlaneTracer:
     def crossings(self, r0, z0, a, b, count):
         """(R, Z) of the line through (r0, 0, z0) at the toroidal angles 2 pi a s / b
         along B, s = 1, ..., count."""
-        per, rest = divmod(a * self.steps, b * self.transits)
-        if rest:
-            msg = "the angles do not fall on the steps"
-            raise ValueError(msg)
+        return self.traces([r0], [z0], a, [(b, count)])[0]
+
+    def traces(self, r0, z0, a, spans):
+        """The crossings of the line through each (r0, 0, z0), for its (b, count), with
+        the lines traced together."""
+        pers = []
+        for b, _ in spans:
+            per, rest = divmod(a * self.steps, b * self.transits)
+            if rest:
+                msg = "the angles do not fall on the steps"
+                raise ValueError(msg)
+            pers.append(per)
         h = self.sign * 2.0 * np.pi * self.transits / self.steps
-        r, z = np.array([float(r0)]), np.array([float(z0)])
+        r, z = np.array(r0, dtype=float), np.array(z0, dtype=float)
 
-        def slope(r, phi, z):
-            b_r, b_phi, b_z = self.b(r, np.full(1, phi), z)
-            return r * b_r / b_phi, r * b_z / b_phi
+        def slope(r, half, z):
+            # the lines meet the half-plane of each half step at every closure
+            phi = 0.5 * half * h
+            extra = self.planes.get(half % (2 * self.steps))
+            if extra is None:
+                extra = self.planes[half % (2 * self.steps)] = self.extra.at(phi)
+            b_r, b_phi, b_z = self.lines.b(r, np.full(len(r), phi), z)
+            c = extra(r, z)
+            b_phi = b_phi + c[:, 1]
+            return r * (b_r + c[:, 0]) / b_phi, r * (b_z + c[:, 2]) / b_phi
 
-        out_r, out_z = np.empty(count), np.empty(count)
-        for i in range(count * per):
-            phi = i * h
-            k1 = slope(r, phi, z)
-            k2 = slope(r + 0.5 * h * k1[0], phi + 0.5 * h, z + 0.5 * h * k1[1])
-            k3 = slope(r + 0.5 * h * k2[0], phi + 0.5 * h, z + 0.5 * h * k2[1])
-            k4 = slope(r + h * k3[0], phi + h, z + h * k3[1])
+        steps = max(per * count for per, (_, count) in zip(pers, spans, strict=True))
+        path = np.empty((steps, 2, len(r)))
+        for i in range(steps):
+            k1 = slope(r, 2 * i, z)
+            k2 = slope(r + 0.5 * h * k1[0], 2 * i + 1, z + 0.5 * h * k1[1])
+            k3 = slope(r + 0.5 * h * k2[0], 2 * i + 1, z + 0.5 * h * k2[1])
+            k4 = slope(r + h * k3[0], 2 * i + 2, z + h * k3[1])
             r = r + h / 6.0 * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0])
             z = z + h / 6.0 * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1])
-            if (i + 1) % per == 0:
-                out_r[(i + 1) // per - 1], out_z[(i + 1) // per - 1] = r[0], z[0]
-        return out_r, out_z
+            path[i] = r, z
+        return [
+            tuple(path[per - 1 : per * count : per, :, line].T)
+            for line, (per, (_, count)) in enumerate(zip(pers, spans, strict=True))
+        ]
 
 
 def circular_angle(r, z, center):
@@ -295,18 +323,13 @@ def circular_angle(r, z, center):
 
 
 def o_point(lines, edge):
-    """R of the O point at phi = 0 by half-closure symmetry, and the turn per closure of
-    a line 0.2 mm away, modulo whole turns and sign."""
+    """R of the O point at phi = 0 by half-closure symmetry."""
     transits = edge["transits"]
 
     def z_at_half(r):
         return lines.crossings(r, 0.0, transits, 2, 1)[1][0]
 
-    r_o = brentq(z_at_half, *edge["o_point"], xtol=1e-11)
-    r, z = lines.crossings(r_o + 2e-4, 0.0, transits, 1, 100)
-    angle = circular_angle(r, z, (r_o, 0.0))
-    rotation = abs(angle[-1] - angle[0]) / (2.0 * np.pi * (len(angle) - 1))
-    return r_o, rotation
+    return brentq(z_at_half, *edge["o_point"], xtol=1e-11)
 
 
 def surface_fit(plane, r, z, turns_along, line, harmonics):
@@ -435,13 +458,18 @@ class InteriorMap:
                 indexing="ij",
             )
         )
-        rho, theta = np.empty_like(r0), np.empty_like(r0)
-        for value in np.unique(phi0):
-            sel = phi0 == value
-            j = self.jet(grid_rho, grid_theta, np.full_like(grid_rho, value))
-            d = (j["r"] - r0[sel, None]) ** 2 + (j["z"] - z0[sel, None]) ** 2
-            k = np.argmin(d, axis=1)
-            rho[sel], theta[sel] = grid_rho[k], grid_theta[k]
+        # R and Z of the grid in the plane of each point, with cos(m theta - n phi) as
+        # cos(m theta) cos(n phi) + sin(m theta) sin(n phi) and the sine likewise
+        cos, sin = (f(self.m * grid_theta[:, None]) for f in (np.cos, np.sin))
+        planes, plane = np.unique(phi0, return_inverse=True)
+        cos_n, sin_n = (f(self.n[:, None] * planes) for f in (np.cos, np.sin))
+        rc, zs = self.r(grid_rho), self.z(grid_rho)
+        grid_r = (rc * cos) @ cos_n + (rc * sin) @ sin_n
+        grid_z = (zs * sin) @ cos_n - (zs * cos) @ sin_n
+        k = np.argmin(
+            (grid_r[:, plane] - r0) ** 2 + (grid_z[:, plane] - z0) ** 2, axis=0
+        )
+        rho, theta = grid_rho[k], grid_theta[k]
         for _ in range(40):
             j = self.jet(rho, theta, phi0)
             fr, fz = j["r"] - r0, j["z"] - z0
@@ -519,13 +547,23 @@ def island(lines, s, planes, label, edge):
     # lies at plane (sign s) mod nzeta, s / (periods nzeta) closures along it
     count = periods * nzeta
     start = time.time()
-    r_o, rotation = o_point(lines, edge)
-    r, z = lines.crossings(r_o, 0.0, transits, count, nzeta)
+    r_o = o_point(lines, edge)
+    closures = s["core_turns"] if isinstance(lines, PlaneTracer) else SURFACE_TURNS
+    # a line 0.2 mm from the O point at every closure, the line of the O point over one
+    # field period of the domain and the surface
+    near, (r, z), surface = lines.traces(
+        r_o + np.array([2e-4, 0.0, edge["offset"]]),
+        np.zeros(3),
+        transits,
+        [(1, 100), (count, nzeta), (count, closures * count)],
+    )
+    # the turn per closure of the line near the O point, modulo whole turns and sign
+    angle = circular_angle(*near, (r_o, 0.0))
+    rotation = abs(angle[-1] - angle[0]) / (2.0 * np.pi * (len(angle) - 1))
     steps = np.arange(1, nzeta + 1)
     line = np.empty((nzeta, 2))
     line[(lines.sign * steps) % nzeta] = np.stack([r, z], -1)
-    closures = s["core_turns"] if isinstance(lines, PlaneTracer) else SURFACE_TURNS
-    r, z = lines.crossings(r_o + edge["offset"], 0.0, transits, count, closures * count)
+    r, z = surface
     steps = np.arange(1, closures * count + 1)
     plane = (lines.sign * steps) % nzeta
     turns_along = steps / count
@@ -690,13 +728,14 @@ def core_runs(lines, s, edge):
             "nvacskip": 6,
         }
     )
-    runs = []
-    for p0 in (CORE_PRESSURE, 0.0):
-        runs.append(
-            vmecpp.run(
-                core.model_copy(update={"pres_scale": p0}), lines.b, verbose=False
-            )
+
+    def run(p0):
+        return vmecpp.run(
+            core.model_copy(update={"pres_scale": p0}), lines.b, verbose=False
         )
+
+    with ThreadPoolExecutor(2) as pool:
+        runs = list(pool.map(run, (CORE_PRESSURE, 0.0)))
     w = runs[0].wout
     print(
         f"core: toroidal flux {phiedge:.4f} Wb; at p0 = {CORE_PRESSURE:.0f} Pa <beta> = "
@@ -762,17 +801,31 @@ def casing(output, upsampling):
     return x.reshape(-1, 3), currents.reshape(-1, 3), float(spacing)
 
 
-def casing_field(points, currents, targets, chunk=64):
+def casing_field(points, currents, targets, chunk=64, block=512):
     """Field at the targets [n, 3] of the surface currents k at the points y, the sum of
     k x (x - y) / |x - y|^3 as (sum w k) x x - sum w (k x y), w = |x - y|^-3."""
-    k_cross_y = np.cross(currents, points)
-    y2 = np.einsum("sk,sk->s", points, points)
+    # |x - y|^2 is the product of (-2 x, |x|^2, 1) and (y, 1, |y|^2), and a chunk of
+    # targets by a block of points fits the cache
+    moments = np.concatenate([currents, np.cross(currents, points)], axis=1)
+    lifted = np.column_stack(
+        [points, np.ones(len(points)), np.einsum("sk,sk->s", points, points)]
+    )
+
     out = np.empty_like(targets)
+    w, root = np.empty((chunk, block)), np.empty((chunk, block))
     for i in range(0, len(targets), chunk):
         t = targets[i : i + chunk]
-        d2 = np.einsum("tk,tk->t", t, t)[:, None] + y2[None, :] - 2.0 * (t @ points.T)
-        w = 1.0 / (d2 * np.sqrt(d2))
-        out[i : i + chunk] = np.cross(w @ currents, t) - w @ k_cross_y
+        x = np.column_stack([-2.0 * t, np.einsum("tk,tk->t", t, t), np.ones(len(t))])
+        sums = np.zeros((len(t), 6))
+        for j in range(0, len(points), block):
+            size = len(t), min(block, len(points) - j)
+            d, r = w[: size[0], : size[1]], root[: size[0], : size[1]]
+            np.matmul(x, lifted[j : j + block].T, out=d)
+            np.sqrt(d, out=r)
+            d *= r
+            np.reciprocal(d, out=d)
+            sums += d @ moments[j : j + block]
+        out[i : i + chunk] = np.cross(sums[:, :3], t) - sums[:, 3:]
     return out
 
 
@@ -794,7 +847,8 @@ class CoreField:
         )
         axis = axis_curve(w, planes)
         nu, nv = s["grid"]
-        self.frames, targets = [], []
+        # per plane: the two unit vectors of its grid, the bend and the half-widths
+        frames, targets = [], []
         for j, phi in enumerate(planes):
             d = np.stack([rb[j] - axis[j, 0], zb[j] - axis[j, 1]], -1)
             _, vectors = np.linalg.eigh(d.T @ d)
@@ -819,7 +873,10 @@ class CoreField:
             targets.append(
                 np.stack([rz[:, 0] * np.cos(phi), rz[:, 0] * np.sin(phi), rz[:, 1]], -1)
             )
-            self.frames.append((vectors[:, 1], vectors[:, 0], u, v, bend))
+            frames.append((vectors[:, 1], vectors[:, 0], bend, extent[::-1]))
+        self.along, self.across, self.bend, self.extent = (
+            np.array(part) for part in zip(*frames, strict=True)
+        )
         targets = np.concatenate(targets)
         # the trapezoidal casing sum needs point spacing well below the distance to the
         # grid, so the boundary grid is refined until it is CASING_MARGIN spacings
@@ -841,11 +898,16 @@ class CoreField:
                 )
                 raise ValueError(msg)
             upsampling = np.ceil(upsampling * factor).astype(int)
-        b = np.zeros_like(targets)
-        for (points, currents, _), sign in zip(sums, (1.0, -1.0), strict=True):
-            b += sign * casing_field(points, currents, targets)
+        # the casing sum of each core in a process of its own
+        with multiprocessing.get_context("spawn").Pool(len(sums)) as pool:
+            with_pressure, without = pool.starmap(
+                casing_field,
+                [(points, currents, targets) for points, currents, _ in sums],
+            )
+        b = with_pressure - without
         phi = np.repeat(planes, nu * nv)
-        b_cyl = np.stack(
+        # the cylindrical components on the grid of each plane
+        self.b = np.stack(
             [
                 b[:, 0] * np.cos(phi) + b[:, 1] * np.sin(phi),
                 -b[:, 0] * np.sin(phi) + b[:, 1] * np.cos(phi),
@@ -853,15 +915,65 @@ class CoreField:
             ],
             -1,
         ).reshape(len(planes), nu, nv, 3)
-        self.splines = [
-            [RectBivariateSpline(f[2], f[3], b_cyl[j, :, :, k]) for k in range(3)]
-            for j, f in enumerate(self.frames)
-        ]
+        # the cubic splines through one at a node of a direction of the grid and zero
+        # at its others, by which the values on the grid weigh a point
+        self.cardinal = [make_interp_spline(np.arange(n), np.eye(n)) for n in (nu, nv)]
         self.magnitude = np.linalg.norm(b, axis=1)
 
     def _axis(self, phi):
         angle = -self.axis_n[:, None] * phi[None, :]
         return self.axis_r @ np.cos(angle), self.axis_z @ np.sin(angle)
+
+    def at(self, phi):
+        """The field at the points (r, z) of the half-plane of the toroidal angle phi,
+        [point, component]."""
+        # an island that closes after several transits passes the half-plane that often
+        passes = np.mod(phi, 2.0 * np.pi) + 2.0 * np.pi * np.arange(self.transits)
+        axis = np.stack(self._axis(passes), -1)
+        # the planes of one field period of the domain, which repeats along the island
+        x = np.mod(passes, self.period) * self.nzeta / self.period
+        j0 = np.floor(x).astype(int)
+        # the four planes about each passage and the weights of the cubic through them
+        nodes = np.arange(-1, 3)
+        gaps = np.repeat((x - j0)[:, None, None] - nodes, 4, axis=1)
+        gaps[:, np.arange(4), np.arange(4)] = 1.0
+        weight = gaps.prod(axis=2) / (-6.0, 2.0, -2.0, 6.0)
+        plane = (j0[:, None] + nodes) % self.nzeta
+        along, across, bend = self.along[plane], self.across[plane], self.bend[plane]
+        nu, nv = self.b.shape[1:3]
+        # the values on the grid of each plane, weighted, with their components in rows
+        values = (weight[:, :, None, None, None] * self.b[plane]).reshape(
+            self.transits, 4, nu, nv * 3
+        )
+        # spacings of the grid per metre and its half-widths
+        extent = self.extent[plane]
+        scale = 0.5 * (np.array([nu, nv]) - 1.0) / extent
+
+        def passage(k, r, z):
+            offset = np.array((r, z)).T - axis[k]
+            u = offset @ along[k].T
+            v = offset @ across[k].T - bend[k] * u * u
+            # in spacings from the first node, a point outside the grid taken to its edge
+            u = np.clip((u + extent[k, :, 0]) * scale[k, :, 0], 0.0, nu - 1.0)
+            v = np.clip((v + extent[k, :, 1]) * scale[k, :, 1], 0.0, nv - 1.0)
+            rows = self.cardinal[0](u)[:, :, None, :] @ values[k]
+            rows = self.cardinal[1](v)[:, :, None, :] @ rows.reshape(len(r), 4, nv, 3)
+            return rows.sum(axis=(1, 2))
+
+        def field(r, z):
+            if self.transits == 1:
+                return passage(0, r, z)
+            # the passage whose axis is nearest
+            distance = np.hypot(
+                np.subtract.outer(r, axis[:, 0]), np.subtract.outer(z, axis[:, 1])
+            )
+            nearest = np.argmin(distance, axis=1)
+            out = np.empty((len(r), 3))
+            for k in np.unique(nearest):
+                out[nearest == k] = passage(k, r[nearest == k], z[nearest == k])
+            return out
+
+        return field
 
     def __call__(self, r, phi, z):
         r, phi, z = (
@@ -870,36 +982,10 @@ class CoreField:
                 *(np.asarray(a, dtype=float) for a in (r, phi, z))
             )
         )
-        # an island that closes after several transits passes each plane that often:
-        # take the passage whose axis is nearest
-        passes = (
-            np.mod(phi, 2.0 * np.pi)[None, :]
-            + 2.0 * np.pi * np.arange(self.transits)[:, None]
-        )
-        distance = np.empty_like(passes)
-        for i, p in enumerate(passes):
-            axis_r, axis_z = self._axis(p)
-            distance[i] = np.hypot(r - axis_r, z - axis_z)
-        along = passes[np.argmin(distance, axis=0), np.arange(len(r))]
-        axis_r, axis_z = self._axis(along)
-        offset = np.stack([r - axis_r, z - axis_z], -1)
-        # the planes of one field period of the domain, which repeats along the island
-        x = np.mod(along, self.period) * self.nzeta / self.period
-        j0 = np.floor(x).astype(int)
-        t = x - j0
-        out = np.zeros((3, r.size))
-        nodes = (-1, 0, 1, 2)
-        for a in nodes:
-            weight = np.prod([(t - b) / (a - b) for b in nodes if b != a], axis=0)
-            plane = (j0 + a) % self.nzeta
-            for j in np.unique(plane):
-                sel = plane == j
-                e1, e2, _, _, bend = self.frames[j]
-                u = offset[sel] @ e1
-                v = offset[sel] @ e2 - bend * u**2
-                for k in range(3):
-                    out[k, sel] += weight[sel] * self.splines[j][k].ev(u, v)
-        return out[0], out[1], out[2]
+        out = np.empty((r.size, 3))
+        for angle in np.unique(phi):
+            out[phi == angle] = self.at(angle)(r[phi == angle], z[phi == angle])
+        return out[:, 0], out[:, 1], out[:, 2]
 
 
 def main():
