@@ -148,9 +148,8 @@ def solve(x, base):
     return vmecpp.run(base.model_copy(update=profiles(x)), verbose=False).wout
 
 
-def positions(base) -> dict:
+def positions(wout) -> dict:
     """The chord radii of the diagnostics, fixed from the true equilibrium."""
-    wout = solve(TRUTH, base)
     out, inside = Midplane(wout, +1), Midplane(wout, -1)
     return {
         "thomson_out": np.asarray(out.radius(jnp.asarray(THOMSON_S))),
@@ -159,8 +158,8 @@ def positions(base) -> dict:
     }
 
 
-def predict(x, base, where):
-    wout = solve(x, base)
+def observe(wout, x, where):
+    """The diagnostics of the equilibrium of the unknowns x."""
     out, inside = Midplane(wout, +1), Midplane(wout, -1)
     s_out = out.flux_label(jnp.asarray(where["thomson_out"]))
     s_in = inside.flux_label(jnp.asarray(where["thomson_in"]))
@@ -172,6 +171,10 @@ def predict(x, base, where):
         "axis": jnp.atleast_1d(out.radius(0.0)),
         "current": jnp.atleast_1d(jnp.asarray(x)[4] * SCALE[4]),
     }
+
+
+def predict(x, base, where):
+    return observe(solve(x, base), x, where)
 
 
 def sigmas(truth_prediction) -> dict:
@@ -205,9 +208,9 @@ class Problem:
             start,
             jac=lambda x: np.asarray(self.jacobian(jnp.asarray(x))),
             method="trf",
-            xtol=1.0e-12,
-            ftol=1.0e-12,
-            gtol=1.0e-12,
+            xtol=1.0e-6,
+            ftol=1.0e-6,
+            gtol=1.0e-6,
             max_nfev=40,
         )
 
@@ -307,9 +310,10 @@ def main() -> None:
         print("This example needs a build with -DVMECPP_ENABLE_ENZYME=ON.")
         return
     base = base_input()
-    where = positions(base)
+    truth = solve(TRUTH, base)
+    where = positions(truth)
     truth_prediction = {
-        k: np.asarray(v) for k, v in predict(TRUTH, base, where).items()
+        k: np.asarray(v) for k, v in observe(truth, TRUTH, where).items()
     }
     if args.taylor:
         taylor(base, where, truth_prediction)
