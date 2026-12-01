@@ -438,7 +438,10 @@ def residual(rope, x0, start, y):
 def match(rope, workers, report=print):
     """Levenberg-Marquardt on the shape and the vertical field until every jump mode
     vanishes, on a finite-difference Jacobian that Broyden's formula updates after each
-    step, returning the shape, the vertical field and the fixed-boundary run."""
+    step, returning the shape, the vertical field and the fixed-boundary run.
+
+    The first Jacobian comes from half the flux surfaces.
+    """
     x0 = initial_shape(rope)
     free = [i for i, mode in enumerate(rope.modes) if mode != (1, 0)]
     # the vertical field of a ring carrying the current of every strand, its minor
@@ -453,6 +456,7 @@ def match(rope, workers, report=print):
     y = np.concatenate([x0[free], [vertical]])
     f, start = evaluate(rope, x0, None, y)
     damping, jacobian, slow = 1e-3, None, 0
+    coarse = dataclasses.replace(rope, ns=(rope.ns + 1) // 2)
     with multiprocessing.get_context("spawn").Pool(workers) as pool:
         for step in range(60):
             report(step, f, y[-1])
@@ -463,12 +467,20 @@ def match(rope, workers, report=print):
             hot = start if np.abs(f).max() > 1e-4 else None
             fresh = jacobian is None
             if fresh:
-                f, *columns = pool.map(
-                    functools.partial(residual, rope, x0, hot),
-                    [y] + [y + STEP * e for e in np.eye(y.size)],
-                    chunksize=1,
-                )
-                jacobian = np.column_stack([(c - f) / STEP for c in columns])
+                points = [y] + [y + STEP * e for e in np.eye(y.size)]
+                if step == 0:
+                    strand = evaluate(coarse, x0, None, y)[1]
+                    at_y, *columns = pool.map(
+                        functools.partial(residual, coarse, x0, strand),
+                        points,
+                        chunksize=1,
+                    )
+                else:
+                    f, *columns = pool.map(
+                        functools.partial(residual, rope, x0, hot), points, chunksize=1
+                    )
+                    at_y = f
+                jacobian = np.column_stack([(c - at_y) / STEP for c in columns])
             gradient, normal = jacobian.T @ f, jacobian.T @ jacobian
             for _ in range(12):
                 move = -np.linalg.solve(
