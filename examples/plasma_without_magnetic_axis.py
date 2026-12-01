@@ -29,7 +29,7 @@ vmec_input = vmecpp.VmecInput.from_file(
 vmec_input.ns_array = np.array([ns])
 vmec_input.ftol_array = np.array([1.0e-14])
 vmec_input.niter_array = np.array([5000])
-full = vmecpp.run(vmec_input, verbose=False)
+full = vmecpp.run(vmec_input, verbose=False, max_threads=4)
 wout = full.wout
 
 
@@ -51,7 +51,7 @@ shell_input.rbc, shell_input.zbs = surface(ns - 1)
 shell_input.rbc_inner, shell_input.zbs_inner = surface(cut)
 shell_input.inner_boundary_s = cut / (ns - 1)
 shell_input.ns_array = np.array([ns - cut])
-shell = vmecpp.run(shell_input, verbose=False)
+shell = vmecpp.run(shell_input, verbose=False, max_threads=4)
 
 print(f"equilibrium with a magnetic axis: {wout.itfsq} iterations, ns = {ns}")
 print(
