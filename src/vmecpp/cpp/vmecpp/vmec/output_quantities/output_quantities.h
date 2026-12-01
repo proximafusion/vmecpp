@@ -1382,16 +1382,31 @@ struct WOutFileContents {
 // that would normally end up in the various output file(s).
 struct OutputQuantities {
   VmecInternalResults vmec_internal_results;
+  // Consumed by ComputeBSubSOnHalfGrid and reset right after it on a full run
+  // (checkpoint == VmecCheckpoint::NONE); kept when returning early at a
+  // checkpoint.
   RemainingMetric remaining_metric;
+  // Consumed by ComputeThreed1FreeBoundary and reset by ReleaseIntermediates at
+  // the end of a full run (checkpoint == VmecCheckpoint::NONE); kept when
+  // returning early at a checkpoint.
   CylindricalComponentsOfB b_cylindrical;
   BSubSHalf bsubs_half;
   BSubSFull bsubs_full;
   CovariantBDerivatives covariant_b_derivatives;
   JxBOutFileContents jxbout;
+  // Consumed by ComputeMercierStability and reset right after it on a full run
+  // (checkpoint == VmecCheckpoint::NONE); kept when returning early at a
+  // checkpoint.
   MercierStabilityIntermediateQuantities mercier_intermediate;
   MercierFileContents mercier;
+  // Consumed by ComputeWOutFileContents and reset by ReleaseIntermediates at
+  // the end of a full run (checkpoint == VmecCheckpoint::NONE); kept when
+  // returning early at a checkpoint.
   Threed1FirstTableIntermediate threed1_first_table_intermediate;
   Threed1FirstTable threed1_first_table;
+  // Consumed by ComputeThreed1ShafranovIntegrals and reset right after it on a
+  // full run (checkpoint == VmecCheckpoint::NONE); kept when returning early at
+  // a checkpoint.
   Threed1GeometricAndMagneticQuantitiesIntermediate
       threed1_geometric_magnetic_intermediate;
   Threed1GeometricAndMagneticQuantities threed1_geometric_magnetic;
@@ -1405,6 +1420,15 @@ struct OutputQuantities {
 
   bool operator==(const OutputQuantities&) const = default;
   bool operator!=(const OutputQuantities& o) const { return !(*this == o); }
+
+  // Reset b_cylindrical and threed1_first_table_intermediate after their last
+  // consumers inside ComputeOutputQuantities have run. The other released
+  // intermediates are reset earlier, as soon as they are no longer needed.
+  // A full run (checkpoint == VmecCheckpoint::NONE) calls this before
+  // returning, so Save writes the two fields as empty datasets and Load
+  // restores them as empty; a run that returns at a checkpoint keeps them and
+  // the earlier intermediates populated.
+  void ReleaseIntermediates();
 
   // Write the output quantities to the HDF5 file at the specified path.
   // If a file already exists, it is overwritten. A file HDF5 cannot create or

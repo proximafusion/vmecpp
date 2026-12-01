@@ -159,6 +159,17 @@ TEST_F(OutputQuantitiesIO, OutputQuantities) {
   // check that the contents that we read back are the same as the ones we wrote
   const auto& read_oq = maybe_oq.value();
 
+  // A full run releases these intermediates; PopulatedIntermediates below
+  // checks their populated HDF5 round-trip at a checkpoint.
+  EXPECT_EQ(cth_output_quantities_->remaining_metric.rv12.size(), 0);
+  EXPECT_EQ(cth_output_quantities_->b_cylindrical.b_r.size(), 0);
+  EXPECT_EQ(cth_output_quantities_->mercier_intermediate.s.size(), 0);
+  EXPECT_EQ(cth_output_quantities_->threed1_first_table_intermediate.tau.size(),
+            0);
+  EXPECT_EQ(cth_output_quantities_->threed1_geometric_magnetic_intermediate
+                .surf_area.size(),
+            0);
+
   EXPECT_EQ(read_oq.vmec_internal_results,
             cth_output_quantities_->vmec_internal_results);
   EXPECT_EQ(read_oq.remaining_metric, cth_output_quantities_->remaining_metric);
@@ -187,6 +198,50 @@ TEST_F(OutputQuantitiesIO, OutputQuantities) {
             cth_output_quantities_->threed1_shafranov_integrals);
 
   CheckWOutEquality(read_oq.wout, cth_output_quantities_->wout);
+}
+
+TEST_F(OutputQuantitiesIO, PopulatedIntermediates) {
+  // A checkpoint run keeps the intermediates that a full run releases, so check
+  // that their HDF5 round-trip preserves them while they are populated.
+  const std::string filename = "vmecpp/test_data/cth_like_fixed_bdy.json";
+  const absl::StatusOr<std::string> indata_json = file_io::ReadFile(filename);
+  ASSERT_TRUE(indata_json.ok());
+  const absl::StatusOr<vmecpp::VmecINDATA> indata =
+      vmecpp::VmecINDATA::FromJson(*indata_json);
+  ASSERT_TRUE(indata.ok());
+
+  vmecpp::Vmec vmec(*indata);
+  const absl::StatusOr<bool> reached_checkpoint =
+      vmec.run(vmecpp::VmecCheckpoint::THREED1_SHAFRANOV_INTEGRALS);
+  ASSERT_TRUE(reached_checkpoint.ok()) << reached_checkpoint.status();
+  ASSERT_FALSE(*reached_checkpoint);
+
+  const fs::path test_dir =
+      fs::path(testing::TempDir()) / "output_quantities_io_populated";
+  fs::create_directories(test_dir);
+  const fs::path fname = test_dir / "populated_intermediates.h5";
+  const absl::Status s = vmec.output_quantities_.Save(fname);
+  ASSERT_TRUE(s.ok()) << s;
+
+  const absl::StatusOr<vmecpp::OutputQuantities> maybe_oq =
+      vmecpp::OutputQuantities::Load(fname);
+  ASSERT_TRUE(maybe_oq.ok()) << maybe_oq.status();
+
+  const vmecpp::OutputQuantities& oq = vmec.output_quantities_;
+  const vmecpp::OutputQuantities& read_oq = maybe_oq.value();
+  EXPECT_GT(oq.remaining_metric.rv12.size(), 0);
+  EXPECT_GT(oq.b_cylindrical.b_r.size(), 0);
+  EXPECT_GT(oq.mercier_intermediate.s.size(), 0);
+  EXPECT_GT(oq.threed1_first_table_intermediate.tau.size(), 0);
+  EXPECT_GT(oq.threed1_geometric_magnetic_intermediate.surf_area.size(), 0);
+
+  EXPECT_EQ(read_oq.remaining_metric, oq.remaining_metric);
+  EXPECT_EQ(read_oq.b_cylindrical, oq.b_cylindrical);
+  EXPECT_EQ(read_oq.mercier_intermediate, oq.mercier_intermediate);
+  EXPECT_EQ(read_oq.threed1_first_table_intermediate,
+            oq.threed1_first_table_intermediate);
+  EXPECT_EQ(read_oq.threed1_geometric_magnetic_intermediate,
+            oq.threed1_geometric_magnetic_intermediate);
 }
 
 // A file HDF5 cannot create, open or read is an error status, not an exception.

@@ -66,6 +66,15 @@ logger = logging.getLogger(__name__)
 _ArrayType = typing.TypeVar("_ArrayType")
 
 
+def _detached_array(value: typing.Any) -> typing.Any:
+    """Return an array that owns its storage instead of a view into C++ data."""
+    if isinstance(value, np.ndarray) and (
+        value.base is not None or not value.flags.owndata
+    ):
+        return np.array(value, copy=True)
+    return value
+
+
 def _wrap_dense_to_sparse(
     value: typing.Any,
     handler: pydantic.SerializerFunctionWrapHandler,
@@ -1941,36 +1950,36 @@ class VmecWOut(BaseModelWithNumpy):
         # These attributes are the same in VMEC++ and in Fortran VMEC
         for field in own_model_fields(VmecWOut):
             if field not in VmecWOut._CPP_WOUT_SPECIAL_HANDLING:
-                attrs[field] = getattr(cpp_wout, field)
+                attrs[field] = _detached_array(getattr(cpp_wout, field))
 
         # The vacuum potential and its mode numbers exist only for a
         # free-boundary run; the C++ side leaves them empty otherwise.
         for field in ["potvac", "xmpot", "xnpot"]:
-            value = getattr(cpp_wout, field)
+            value = _detached_array(getattr(cpp_wout, field))
             attrs[field] = value if len(value) > 0 else None
 
         # Asymmetric attributes are only populated when lasym=True
         # All of them are defaulted to None when lasym=False
         if cpp_wout.lasym:
-            attrs["raxis_cs"] = cpp_wout.raxis_cs
-            attrs["zaxis_cc"] = cpp_wout.zaxis_cc
+            attrs["raxis_cs"] = _detached_array(cpp_wout.raxis_cs)
+            attrs["zaxis_cc"] = _detached_array(cpp_wout.zaxis_cc)
 
             # Full-grid asymmetric 2D arrays
-            attrs["rmns"] = cpp_wout.rmns
-            attrs["zmnc"] = cpp_wout.zmnc
-            attrs["lmnc_full"] = cpp_wout.lmnc_full
-            attrs["bsubsmnc"] = cpp_wout.bsubsmnc
+            attrs["rmns"] = _detached_array(cpp_wout.rmns)
+            attrs["zmnc"] = _detached_array(cpp_wout.zmnc)
+            attrs["lmnc_full"] = _detached_array(cpp_wout.lmnc_full)
+            attrs["bsubsmnc"] = _detached_array(cpp_wout.bsubsmnc)
 
             # Half-grid asymmetric 2D arrays
-            attrs["lmnc"] = cpp_wout.lmnc
-            attrs["bmns"] = cpp_wout.bmns
-            attrs["bsubumns"] = cpp_wout.bsubumns
-            attrs["bsubvmns"] = cpp_wout.bsubvmns
-            attrs["bsupumns"] = cpp_wout.bsupumns
-            attrs["bsupvmns"] = cpp_wout.bsupvmns
-            attrs["currumns"] = cpp_wout.currumns
-            attrs["currvmns"] = cpp_wout.currvmns
-            attrs["gmns"] = cpp_wout.gmns
+            attrs["lmnc"] = _detached_array(cpp_wout.lmnc)
+            attrs["bmns"] = _detached_array(cpp_wout.bmns)
+            attrs["bsubumns"] = _detached_array(cpp_wout.bsubumns)
+            attrs["bsubvmns"] = _detached_array(cpp_wout.bsubvmns)
+            attrs["bsupumns"] = _detached_array(cpp_wout.bsupumns)
+            attrs["bsupvmns"] = _detached_array(cpp_wout.bsupvmns)
+            attrs["currumns"] = _detached_array(cpp_wout.currumns)
+            attrs["currvmns"] = _detached_array(cpp_wout.currvmns)
+            attrs["gmns"] = _detached_array(cpp_wout.gmns)
 
         return VmecWOut(**attrs)
 
@@ -2201,7 +2210,7 @@ class Threed1Volumetrics(BaseModelWithNumpy):
     ) -> Threed1Volumetrics:
         threed1volumetrics = Threed1Volumetrics(
             **{
-                attr: getattr(cpp_threed1volumetrics, attr)
+                attr: _detached_array(getattr(cpp_threed1volumetrics, attr))
                 for attr in own_model_fields(Threed1Volumetrics)
             }
         )
@@ -2266,7 +2275,7 @@ class Threed1FirstTable(BaseModelWithNumpy):
     ) -> Threed1FirstTable:
         return Threed1FirstTable(
             **{
-                attr: getattr(cpp_threed1_first_table, attr)
+                attr: _detached_array(getattr(cpp_threed1_first_table, attr))
                 for attr in own_model_fields(Threed1FirstTable)
             }
         )
@@ -2411,7 +2420,7 @@ class Threed1GeometricAndMagneticQuantities(BaseModelWithNumpy):
     ) -> Threed1GeometricAndMagneticQuantities:
         return Threed1GeometricAndMagneticQuantities(
             **{
-                attr: getattr(cpp_threed1_geometric_and_magnetic, attr)
+                attr: _detached_array(getattr(cpp_threed1_geometric_and_magnetic, attr))
                 for attr in own_model_fields(Threed1GeometricAndMagneticQuantities)
             }
         )
@@ -2447,7 +2456,7 @@ class Threed1AxisGeometry(BaseModelWithNumpy):
         cpp_threed1_axis: _vmecpp.Threed1AxisGeometry,
     ) -> Threed1AxisGeometry:
         attrs = {
-            attr: getattr(cpp_threed1_axis, attr)
+            attr: _detached_array(getattr(cpp_threed1_axis, attr))
             for attr in own_model_fields(Threed1AxisGeometry)
             if attr not in ("raxis_asym", "zaxis_asym")
         }
@@ -2456,8 +2465,8 @@ class Threed1AxisGeometry(BaseModelWithNumpy):
         # default-constructed, empty vectors, which don't fit the "ntor_plus_1"
         # shape).
         if cpp_threed1_axis.raxis_asym.size > 0:
-            attrs["raxis_asym"] = cpp_threed1_axis.raxis_asym
-            attrs["zaxis_asym"] = cpp_threed1_axis.zaxis_asym
+            attrs["raxis_asym"] = _detached_array(cpp_threed1_axis.raxis_asym)
+            attrs["zaxis_asym"] = _detached_array(cpp_threed1_axis.zaxis_asym)
         return Threed1AxisGeometry(**attrs)
 
 
@@ -2490,7 +2499,7 @@ class Threed1Betas(BaseModelWithNumpy):
     ) -> Threed1Betas:
         return Threed1Betas(
             **{
-                attr: getattr(cpp_threed1_betas, attr)
+                attr: _detached_array(getattr(cpp_threed1_betas, attr))
                 for attr in own_model_fields(Threed1Betas)
             }
         )
@@ -2562,7 +2571,9 @@ class Threed1ShafranovIntegrals(BaseModelWithNumpy):
         values = {}
         for field_name in own_model_fields(Threed1ShafranovIntegrals):
             cpp_name = "lambda" if field_name == "lambda_" else field_name
-            values[field_name] = getattr(cpp_threed1_shafranov_integrals, cpp_name)
+            values[field_name] = _detached_array(
+                getattr(cpp_threed1_shafranov_integrals, cpp_name)
+            )
         return Threed1ShafranovIntegrals(**values)
 
 
@@ -2617,7 +2628,10 @@ class Mercier(BaseModelWithNumpy):
     @staticmethod
     def _from_cpp_mercier(cpp_mercier: _vmecpp.Mercier) -> Mercier:
         mercier = Mercier(
-            **{attr: getattr(cpp_mercier, attr) for attr in own_model_fields(Mercier)}
+            **{
+                attr: _detached_array(getattr(cpp_mercier, attr))
+                for attr in own_model_fields(Mercier)
+            }
         )
 
         return mercier
@@ -2716,7 +2730,10 @@ class JxBOut(BaseModelWithNumpy):
     @staticmethod
     def _from_cpp_jxbout(cpp_jxbout: _vmecpp.JxBOutFileContents) -> JxBOut:
         jxbout = JxBOut(
-            **{attr: getattr(cpp_jxbout, attr) for attr in own_model_fields(JxBOut)}
+            **{
+                attr: _detached_array(getattr(cpp_jxbout, attr))
+                for attr in own_model_fields(JxBOut)
+            }
         )
 
         return jxbout
