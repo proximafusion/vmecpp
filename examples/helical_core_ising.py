@@ -6,7 +6,9 @@ tokamak.
 
 Without stellarator symmetry the core can turn about the torus. A ripple of R with four
 periods holds it at the four states of two spins. The boundary also sets their coupling
-and their fields.
+and their fields. Its mirror image under stellarator symmetry has the opposite coupling
+and second field and holds the mirror image of its plasma, so the problems of one
+coupling are annealed and the others take the mirror images of their plasmas.
 """
 
 import itertools
@@ -61,6 +63,12 @@ def boundary_coefficients(boundary):
     rbs[1, NTOR + 1] = boundary.field_2
     zbc[1, NTOR + 1] = -boundary.field_2
     return rbc, rbs, zbc, zbs
+
+
+def mirrored(boundary):
+    """The mirror image of the boundary under stellarator symmetry, with its sine
+    ripples reversed."""
+    return boundary._replace(coupling=-boundary.coupling, field_2=-boundary.field_2)
 
 
 def turned(coefficients, degrees):
@@ -187,22 +195,29 @@ def anneal(boundary):
 
 
 def main():
+    annealed = [boundary for boundary in PROBLEMS if boundary.coupling > 0.0]
     with ProcessPoolExecutor() as pool:
         energies = list(pool.map(held_energy, *zip(*HOLDS, strict=True)))
-        orientations = list(pool.map(anneal, PROBLEMS))
+        orientations = dict(zip(annealed, pool.map(anneal, annealed), strict=True))
     per_coupling, per_field = ising_coefficients(*energies)
     print(
         f"J {per_coupling:+.3e} per coupling ripple, h {per_field:+.3e} per field ripple"
     )
     wrong = 0
-    for boundary, orientation in zip(PROBLEMS, orientations, strict=True):
+    for boundary in PROBLEMS:
+        plasma = "the plasma"
+        if boundary in orientations:
+            orientation = orientations[boundary]
+        else:
+            orientation = -orientations[mirrored(boundary)] % 360.0
+            plasma = "the mirrored plasma"
         coefficients = ising(boundary, per_coupling, per_field)
         ground = ground_state(*coefficients)
         wrong += spins(orientation) != ground
         print(
-            "J {:+.2e}, h1 {:+.2e}, h2 {:+.2e}: ground state {}, the plasma reaches {}"
+            "J {:+.2e}, h1 {:+.2e}, h2 {:+.2e}: ground state {}, {} reaches {}"
             " at {:.1f} deg".format(
-                *coefficients, ground, spins(orientation), orientation
+                *coefficients, ground, plasma, spins(orientation), orientation
             )
         )
     if wrong:

@@ -23,6 +23,11 @@ def coefficients():
     return hc.ising_coefficients(*energies)
 
 
+@pytest.fixture(scope="module")
+def orientation():
+    return hc.anneal(FRUSTRATED)
+
+
 def test_a_quarter_turn_maps_the_cosine_field_to_the_sine_field():
     cosine = hc.boundary_coefficients(hc.Boundary(0.0, 1e-4, 0.0))
     sine = hc.boundary_coefficients(hc.Boundary(0.0, 0.0, 1e-4))
@@ -41,10 +46,20 @@ def test_the_coupling_outweighs_the_second_field(coefficients):
     assert coupling < 0.0 < field_2 < field_1 < -coupling
 
 
-def test_the_plasma_reaches_the_ground_state_against_the_weaker_field(coefficients):
+def test_the_plasma_reaches_the_ground_state_against_the_weaker_field(
+    coefficients, orientation
+):
     ground = hc.ground_state(*hc.ising(FRUSTRATED, *coefficients))
     assert ground == (1, -1)
-    assert hc.spins(hc.anneal(FRUSTRATED)) == ground
+    assert hc.spins(orientation) == ground
+
+
+@pytest.mark.slow
+def test_the_mirror_image_of_a_boundary_holds_the_mirror_image_of_its_plasma(
+    orientation,
+):
+    mirror = hc.anneal(hc.mirrored(FRUSTRATED))
+    np.testing.assert_allclose(mirror, -orientation % 360.0, rtol=0.0, atol=1e-4)
 
 
 @pytest.mark.slow
