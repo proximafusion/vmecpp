@@ -8,6 +8,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -386,6 +387,117 @@ TEST(TestVmec, IterationCallbackSeesEveryIterationAndCanStop) {
   EXPECT_EQ(stopped->wout.ier_flag,
             vmecpp::VmecStatusCode(vmecpp::VmecStatus::MORE_ITERATIONS_NEEDED));
   EXPECT_EQ(stopped->wout.fsqt.size(), 20);
+}
+
+namespace {
+
+void ExpectGeometryBitwiseEqual(const vmecpp::Geometry& actual,
+                                const vmecpp::Geometry& expected) {
+  EXPECT_EQ(actual.dimensions.ns, expected.dimensions.ns);
+  EXPECT_EQ(actual.dimensions.mpol, expected.dimensions.mpol);
+  EXPECT_EQ(actual.dimensions.ntor, expected.dimensions.ntor);
+  EXPECT_EQ(actual.dimensions.nfp, expected.dimensions.nfp);
+  EXPECT_EQ(actual.toroidal_flux, expected.toroidal_flux);
+  EXPECT_EQ(actual.poloidal_flux, expected.poloidal_flux);
+  EXPECT_EQ(actual.coefficients.r_cc, expected.coefficients.r_cc);
+  EXPECT_EQ(actual.coefficients.r_ss, expected.coefficients.r_ss);
+  EXPECT_EQ(actual.coefficients.r_sc, expected.coefficients.r_sc);
+  EXPECT_EQ(actual.coefficients.r_cs, expected.coefficients.r_cs);
+  EXPECT_EQ(actual.coefficients.z_sc, expected.coefficients.z_sc);
+  EXPECT_EQ(actual.coefficients.z_cs, expected.coefficients.z_cs);
+  EXPECT_EQ(actual.coefficients.z_cc, expected.coefficients.z_cc);
+  EXPECT_EQ(actual.coefficients.z_ss, expected.coefficients.z_ss);
+  EXPECT_EQ(actual.coefficients.lambda_sc, expected.coefficients.lambda_sc);
+  EXPECT_EQ(actual.coefficients.lambda_cs, expected.coefficients.lambda_cs);
+  EXPECT_EQ(actual.coefficients.lambda_cc, expected.coefficients.lambda_cc);
+  EXPECT_EQ(actual.coefficients.lambda_ss, expected.coefficients.lambda_ss);
+}
+
+void ExpectHalfGridBitwiseEqual(const vmecpp::HalfGridFields& actual,
+                                const vmecpp::HalfGridFields& expected) {
+  EXPECT_EQ(actual.gsqrt, expected.gsqrt);
+  EXPECT_EQ(actual.bsupu, expected.bsupu);
+  EXPECT_EQ(actual.bsupv, expected.bsupv);
+  EXPECT_EQ(actual.bsubu, expected.bsubu);
+  EXPECT_EQ(actual.bsubv, expected.bsubv);
+  EXPECT_EQ(actual.weight, expected.weight);
+  EXPECT_EQ(actual.buco, expected.buco);
+  EXPECT_EQ(actual.bvco, expected.bvco);
+  EXPECT_EQ(actual.iota, expected.iota);
+  EXPECT_EQ(actual.phip, expected.phip);
+  EXPECT_EQ(actual.vp, expected.vp);
+  EXPECT_EQ(actual.ntheta_even, expected.ntheta_even);
+  EXPECT_EQ(actual.ntheta_eff, expected.ntheta_eff);
+  EXPECT_EQ(actual.nzeta, expected.nzeta);
+  EXPECT_EQ(actual.nfp, expected.nfp);
+  EXPECT_EQ(actual.signgs, expected.signgs);
+}
+
+}  // namespace
+
+TEST(TestVmec, LazyIterationCallbackMoveCopyAndDetach) {
+  const std::string filename = "vmecpp/test_data/solovev.json";
+  absl::StatusOr<std::string> indata_json = ReadFile(filename);
+  ASSERT_TRUE(indata_json.ok());
+  absl::StatusOr<VmecINDATA> indata = VmecINDATA::FromJson(*indata_json);
+  ASSERT_TRUE(indata.ok());
+
+  constexpr int kTargetIteration = 2;
+  std::unique_ptr<vmecpp::SolverState> moved;
+  const auto lazy_output = vmecpp::run(
+      *indata, std::nullopt, /*max_threads=*/1, vmecpp::OutputMode::kSilent,
+      nullptr,
+      [&moved](vmecpp::SolverState& state) {
+        const int iteration = state.iteration;
+        EXPECT_FALSE(state.has_geometry());
+        EXPECT_FALSE(state.has_half_grid());
+        if (iteration == 1) {
+          vmecpp::SolverState copied = state;
+          EXPECT_EQ(copied.LazyState(), nullptr);
+          EXPECT_TRUE(copied.has_geometry());
+          EXPECT_TRUE(copied.has_half_grid());
+          ExpectGeometryBitwiseEqual(copied.MaterializedGeometry(),
+                                     state.MaterializedGeometry());
+          ExpectHalfGridBitwiseEqual(copied.MaterializedHalfGrid(),
+                                     state.MaterializedHalfGrid());
+        }
+        if (iteration == kTargetIteration) {
+          moved = std::make_unique<vmecpp::SolverState>(std::move(state));
+        }
+        return iteration < kTargetIteration;
+      },
+      /*lazy_iteration_state=*/true);
+  ASSERT_TRUE(lazy_output.ok());
+
+  std::unique_ptr<vmecpp::SolverState> eager;
+  const auto eager_output = vmecpp::run(
+      *indata, std::nullopt, /*max_threads=*/1, vmecpp::OutputMode::kSilent,
+      nullptr, [&eager](const vmecpp::SolverState& state) {
+        if (state.iteration == kTargetIteration) {
+          eager = std::make_unique<vmecpp::SolverState>(state);
+        }
+        return state.iteration < kTargetIteration;
+      });
+  ASSERT_TRUE(eager_output.ok());
+
+  ASSERT_TRUE(moved);
+  ASSERT_TRUE(eager);
+  EXPECT_EQ(moved->iteration, kTargetIteration);
+  EXPECT_EQ(moved->iteration, eager->iteration);
+  EXPECT_TRUE(moved->has_geometry());
+  EXPECT_TRUE(moved->has_half_grid());
+  ExpectGeometryBitwiseEqual(moved->MaterializedGeometry(),
+                             eager->MaterializedGeometry());
+  ExpectHalfGridBitwiseEqual(moved->MaterializedHalfGrid(),
+                             eager->MaterializedHalfGrid());
+
+  // Detach outside the callback: exceptions must not cross the OpenMP region.
+  vmecpp::detail::LazySolverState detached(
+      []() { return vmecpp::Geometry{}; },
+      []() { return vmecpp::HalfGridFields{}; });
+  detached.Detach();
+  EXPECT_THROW(detached.MaterializeGeometry(), std::runtime_error);
+  EXPECT_THROW(detached.MaterializeHalfGrid(), std::runtime_error);
 }
 
 // A stellarator-symmetric, axisymmetric equilibrium (solovev) must converge to

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import enum
 import json
@@ -3060,6 +3061,22 @@ class HalfGridFields:
         )
 
 
+_SOLVER_STATE_SCALAR_FIELDS = (
+    "iteration",
+    "multigrid_step",
+    "ns",
+    "fsqr",
+    "fsqz",
+    "fsql",
+    "ftol",
+    "delt",
+    "restart_reason",
+    "jacobian_resets",
+    "vacuum_pressure_active",
+    "mhd_energy",
+)
+
+
 @dataclasses.dataclass(frozen=True)
 class SolverState:
     """The state of the solver after one force iteration, handed to the
@@ -3121,21 +3138,122 @@ class SolverState:
     @staticmethod
     def _from_cpp(cpp_state: _vmecpp.SolverState) -> SolverState:
         return SolverState(
-            iteration=cpp_state.iteration,
-            multigrid_step=cpp_state.multigrid_step,
-            ns=cpp_state.ns,
-            fsqr=cpp_state.fsqr,
-            fsqz=cpp_state.fsqz,
-            fsql=cpp_state.fsql,
-            ftol=cpp_state.ftol,
-            delt=cpp_state.delt,
-            restart_reason=cpp_state.restart_reason,
-            jacobian_resets=cpp_state.jacobian_resets,
-            vacuum_pressure_active=cpp_state.vacuum_pressure_active,
-            mhd_energy=cpp_state.mhd_energy,
+            **{name: getattr(cpp_state, name) for name in _SOLVER_STATE_SCALAR_FIELDS},
             geometry=_geometry.from_cpp(cpp_state.geometry),
             half_grid=HalfGridFields._from_cpp(cpp_state.half_grid),
             curr_h=np.array(cpp_state.curr_h),
+        )
+
+
+class _LazySolverState(SolverState):
+    """SolverState wrapper that materializes geometry and half_grid only on access.
+
+    The precision setting active when the callback received the state is kept with
+    the state: converting the C++ geometry under whatever ``jax_enable_x64`` context
+    happens to be active at first property access would otherwise silently downgrade
+    a stashed float64 snapshot to float32.
+    """
+
+    # SolverState's array fields make the generated hash fail at runtime, and
+    # defining __eq__ here drops the inherited hash anyway. Disable hashing
+    # explicitly so the class is unhashable by declaration.
+    __hash__: typing.ClassVar[None] = None
+
+    def __new__(cls, *args, **kwargs):
+        # ``dataclasses.replace`` constructs ``cls(**fields)``. A plain
+        # SolverState is the correct result for that, and this avoids the
+        # dataclass __init__ rejecting the unexpected arguments it passes.
+        return SolverState(*args, **kwargs)
+
+    @classmethod
+    def _from_cpp_lazy(cls, cpp_state: _vmecpp.SolverState) -> _LazySolverState:
+        self = object.__new__(cls)
+        object.__setattr__(self, "_cpp_state", cpp_state)
+        object.__setattr__(self, "_geometry_cache", None)
+        object.__setattr__(self, "_half_grid_cache", None)
+        object.__setattr__(self, "_x64_enabled", bool(jax.config.jax_enable_x64))
+        for name in _SOLVER_STATE_SCALAR_FIELDS:
+            object.__setattr__(self, name, getattr(cpp_state, name))
+        object.__setattr__(self, "curr_h", np.array(cpp_state.curr_h))
+        return self
+
+    def _release_cpp_state_if_materialized(self) -> None:
+        if (
+            object.__getattribute__(self, "_geometry_cache") is not None
+            and object.__getattribute__(self, "_half_grid_cache") is not None
+        ):
+            object.__setattr__(self, "_cpp_state", None)
+
+    def _materialize_geometry(self) -> _geometry.Geometry:
+        cached = object.__getattribute__(self, "_geometry_cache")
+        if cached is None:
+            cpp_state = object.__getattribute__(self, "_cpp_state")
+            with (
+                jax.ensure_compile_time_eval(),
+                enable_x64(object.__getattribute__(self, "_x64_enabled")),
+            ):
+                cached = _geometry.from_cpp(cpp_state.geometry)
+            object.__setattr__(self, "_geometry_cache", cached)
+            self._release_cpp_state_if_materialized()
+        return cached
+
+    def _materialize_half_grid(self) -> HalfGridFields:
+        cached = object.__getattribute__(self, "_half_grid_cache")
+        if cached is None:
+            cpp_state = object.__getattribute__(self, "_cpp_state")
+            cached = HalfGridFields._from_cpp(cpp_state.half_grid)
+            object.__setattr__(self, "_half_grid_cache", cached)
+            self._release_cpp_state_if_materialized()
+        return cached
+
+    if typing.TYPE_CHECKING:
+        # The lazy properties below must look like the plain attributes they
+        # override to type checkers, which reject a property assigned over a
+        # mutable dataclass field.
+        geometry: _geometry.Geometry
+        half_grid: HalfGridFields
+    else:
+
+        @property
+        def geometry(self) -> _geometry.Geometry:
+            return self._materialize_geometry()
+
+        @property
+        def half_grid(self) -> HalfGridFields:
+            return self._materialize_half_grid()
+
+    def _to_eager(self) -> SolverState:
+        scalars = {name: getattr(self, name) for name in _SOLVER_STATE_SCALAR_FIELDS}
+        return SolverState(
+            **scalars,
+            geometry=self._materialize_geometry(),
+            half_grid=self._materialize_half_grid(),
+            curr_h=self.curr_h,
+        )
+
+    def __copy__(self) -> SolverState:
+        return self._to_eager()
+
+    def __deepcopy__(self, memo) -> SolverState:
+        return copy.deepcopy(self._to_eager(), memo)
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if type(other) in (SolverState, _LazySolverState):
+            other_eager = (
+                other._to_eager() if isinstance(other, _LazySolverState) else other
+            )
+            return SolverState.__eq__(self._to_eager(), other_eager)
+        return NotImplemented
+
+    def __reduce__(self):
+        eager = self._to_eager()
+        return (
+            SolverState,
+            tuple(
+                getattr(eager, field.name) for field in dataclasses.fields(SolverState)
+            ),
         )
 
 
@@ -3253,7 +3371,7 @@ def run(
         user_callback = iteration_callback
 
         def forward(cpp_state: _vmecpp.SolverState) -> bool | None:
-            state = SolverState._from_cpp(cpp_state)
+            state = _LazySolverState._from_cpp_lazy(cpp_state)
             keep_going = user_callback(state)
             cpp_state.curr_h = state.curr_h
             return keep_going

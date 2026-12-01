@@ -110,11 +110,11 @@ absl::Status CheckInitialState(const vmecpp::HotRestartState& initial_state,
 absl::StatusOr<vmecpp::OutputQuantities> vmecpp::run(
     const VmecINDATA& indata, std::optional<HotRestartState> initial_state,
     std::optional<int> max_threads, OutputMode verbose,
-    InterruptCallback interrupt_callback,
-    IterationCallback iteration_callback) {
-  auto maybe_vmec = Vmec::FromIndata(indata, nullptr, max_threads, verbose,
-                                     std::move(interrupt_callback),
-                                     std::move(iteration_callback));
+    InterruptCallback interrupt_callback, IterationCallback iteration_callback,
+    bool lazy_iteration_state) {
+  auto maybe_vmec = Vmec::FromIndata(
+      indata, nullptr, max_threads, verbose, std::move(interrupt_callback),
+      std::move(iteration_callback), lazy_iteration_state);
   if (!maybe_vmec.ok()) {
     return maybe_vmec.status();
   }
@@ -136,11 +136,12 @@ absl::StatusOr<vmecpp::OutputQuantities> vmecpp::run(
     const makegrid::MagneticFieldResponseTable& magnetic_response_table,
     std::optional<HotRestartState> initial_state,
     std::optional<int> max_threads, OutputMode verbose,
-    InterruptCallback interrupt_callback,
-    IterationCallback iteration_callback) {
-  auto maybe_vmec = Vmec::FromIndata(
-      indata, &magnetic_response_table, max_threads, verbose,
-      std::move(interrupt_callback), std::move(iteration_callback));
+    InterruptCallback interrupt_callback, IterationCallback iteration_callback,
+    bool lazy_iteration_state) {
+  auto maybe_vmec =
+      Vmec::FromIndata(indata, &magnetic_response_table, max_threads, verbose,
+                       std::move(interrupt_callback),
+                       std::move(iteration_callback), lazy_iteration_state);
   if (!maybe_vmec.ok()) {
     return maybe_vmec.status();
   }
@@ -161,11 +162,12 @@ absl::StatusOr<vmecpp::OutputQuantities> vmecpp::run(
     const VmecINDATA& indata, MagneticFieldFunction magnetic_field,
     std::optional<HotRestartState> initial_state,
     std::optional<int> max_threads, OutputMode verbose,
-    InterruptCallback interrupt_callback,
-    IterationCallback iteration_callback) {
-  auto maybe_vmec = Vmec::FromIndata(
-      indata, std::move(magnetic_field), max_threads, verbose,
-      std::move(interrupt_callback), std::move(iteration_callback));
+    InterruptCallback interrupt_callback, IterationCallback iteration_callback,
+    bool lazy_iteration_state) {
+  auto maybe_vmec =
+      Vmec::FromIndata(indata, std::move(magnetic_field), max_threads, verbose,
+                       std::move(interrupt_callback),
+                       std::move(iteration_callback), lazy_iteration_state);
   if (!maybe_vmec.ok()) {
     return maybe_vmec.status();
   }
@@ -211,17 +213,17 @@ absl::StatusOr<std::unique_ptr<Vmec>> Vmec::FromIndata(
     const VmecINDATA& indata,
     const makegrid::MagneticFieldResponseTable* magnetic_response_table,
     std::optional<int> max_threads, OutputMode verbose,
-    InterruptCallback interrupt_callback,
-    IterationCallback iteration_callback) {
+    InterruptCallback interrupt_callback, IterationCallback iteration_callback,
+    bool lazy_iteration_state) {
   absl::Status arguments_status =
       CheckConstructorArguments(indata, max_threads);
   if (!arguments_status.ok()) {
     return arguments_status;
   }
 
-  auto v = std::make_unique<Vmec>(indata, max_threads, verbose,
-                                  std::move(interrupt_callback),
-                                  std::move(iteration_callback));
+  auto v = std::make_unique<Vmec>(
+      indata, max_threads, verbose, std::move(interrupt_callback),
+      std::move(iteration_callback), lazy_iteration_state);
 
   // This part of Vmec initialization requires Status handling, and is therefore
   // in this factory method instead of the constructor.
@@ -245,8 +247,8 @@ absl::StatusOr<std::unique_ptr<Vmec>> Vmec::FromIndata(
 absl::StatusOr<std::unique_ptr<Vmec>> Vmec::FromIndata(
     const VmecINDATA& indata, MagneticFieldFunction magnetic_field,
     std::optional<int> max_threads, OutputMode verbose,
-    InterruptCallback interrupt_callback,
-    IterationCallback iteration_callback) {
+    InterruptCallback interrupt_callback, IterationCallback iteration_callback,
+    bool lazy_iteration_state) {
   if (!magnetic_field) {
     return absl::InvalidArgumentError("magnetic_field must not be empty.");
   }
@@ -256,9 +258,9 @@ absl::StatusOr<std::unique_ptr<Vmec>> Vmec::FromIndata(
     return arguments_status;
   }
 
-  auto v = std::make_unique<Vmec>(indata, max_threads, verbose,
-                                  std::move(interrupt_callback),
-                                  std::move(iteration_callback));
+  auto v = std::make_unique<Vmec>(
+      indata, max_threads, verbose, std::move(interrupt_callback),
+      std::move(iteration_callback), lazy_iteration_state);
   v->magnetic_field_ = std::move(magnetic_field);
   return v;
 }
@@ -282,7 +284,7 @@ int VacuumNfp(const vmecpp::VmecINDATA& indata, const vmecpp::Sizes& s) {
 
 Vmec::Vmec(const VmecINDATA& indata, std::optional<int> max_threads,
            OutputMode verbose, InterruptCallback interrupt_callback,
-           IterationCallback iteration_callback)
+           IterationCallback iteration_callback, bool lazy_iteration_state)
     : indata_(indata),
       s_(indata_),
       vacuum_s_(indata_.lasym, VacuumNfp(indata_, s_), VacuumMpol(indata_),
@@ -297,6 +299,7 @@ Vmec::Vmec(const VmecINDATA& indata, std::optional<int> max_threads,
       logger_(std::cout, verbose),
       interrupt_callback_(std::move(interrupt_callback)),
       iteration_callback_(std::move(iteration_callback)),
+      lazy_iteration_state_(lazy_iteration_state),
       vacuum_pressure_state_(VacuumPressureState::kOff),
       status_(VmecStatus::NORMAL_TERMINATION),
       iter2_(1),
@@ -1716,24 +1719,54 @@ absl::StatusOr<bool> Vmec::Evolve(VmecCheckpoint checkpoint,
 
 void Vmec::NotifyIterationCallback(int iter2, RestartReason restart_reason,
                                    bool& m_liter_flag) {
-  SolverState state{
-      .iteration = iter2,
-      .multigrid_step = multigrid_step_,
-      .ns = fc_.ns,
-      .fsqr = fc_.fsqr,
-      .fsqz = fc_.fsqz,
-      .fsql = fc_.fsql,
-      .ftol = fc_.ftolv,
-      .delt = fc_.delt0r,
-      .restart_reason = restart_reason,
-      .jacobian_resets = fc_.ijacob,
-      .vacuum_pressure_active =
-          vacuum_pressure_state_ >= VacuumPressureState::kInitialized,
-      .mhd_energy = h_.mhdEnergy * 4.0 * std::numbers::pi * std::numbers::pi,
-      .geometry = EquilibriumState(),
-      .half_grid = HalfGridState(),
-      .curr_h = EnclosedCurrent(),
-  };
+  auto state_sptr = std::make_shared<SolverState>();
+  SolverState& state = *state_sptr;
+  state.iteration = iter2;
+  state.multigrid_step = multigrid_step_;
+  state.ns = fc_.ns;
+  state.fsqr = fc_.fsqr;
+  state.fsqz = fc_.fsqz;
+  state.fsql = fc_.fsql;
+  state.ftol = fc_.ftolv;
+  state.delt = fc_.delt0r;
+  state.restart_reason = restart_reason;
+  state.jacobian_resets = fc_.ijacob;
+  state.vacuum_pressure_active =
+      vacuum_pressure_state_ >= VacuumPressureState::kInitialized;
+  state.mhd_energy = h_.mhdEnergy * 4.0 * std::numbers::pi * std::numbers::pi;
+  state.curr_h = EnclosedCurrent();
+
+  std::shared_ptr<detail::LazySolverState> lazy;
+  if (lazy_iteration_state_) {
+    lazy = std::make_shared<detail::LazySolverState>(
+        [this]() { return EquilibriumState(); },
+        [this]() { return HalfGridState(); });
+    // Let the Python hook cast this exact shared instance without copying it.
+    lazy->owner = state_sptr;
+    state.SetLazyState(lazy);
+  } else {
+    // C++ callbacks keep the value semantics of the eager state.
+    state.geometry = EquilibriumState();
+    state.half_grid = HalfGridState();
+  }
+
+  // Finalize the lazy payload through the shared_ptr held here, not through
+  // `state`: a callback that moves `state` would move the payload out of it.
+  // The guard freezes the payload on every exit, including an exception.
+  struct LazyExitGuard {
+    std::shared_ptr<detail::LazySolverState> lazy;
+    ~LazyExitGuard() {
+      if (lazy && !lazy->exit_handled) {
+        try {
+          lazy->Freeze();
+        } catch (...) {
+          lazy->Detach();
+        }
+        lazy->exit_handled = true;
+      }
+    }
+  } lazy_exit_guard{lazy};
+
   const Eigen::Index num_current = state.curr_h.size();
   const bool keep_going = iteration_callback_(state);
 
@@ -1759,6 +1792,11 @@ void Vmec::NotifyIterationCallback(int iter2, RestartReason restart_reason,
 #pragma omp atomic write
 #endif  // _OPENMP
     stopped_by_callback_ = true;
+  }
+
+  if (lazy && !lazy->exit_handled) {
+    lazy->Freeze();
+    lazy->exit_handled = true;
   }
 }
 
