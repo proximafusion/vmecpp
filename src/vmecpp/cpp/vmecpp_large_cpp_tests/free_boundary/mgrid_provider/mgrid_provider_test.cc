@@ -7,7 +7,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -253,6 +256,192 @@ INSTANTIATE_TEST_SUITE_P(TestVmec, LoadMGridTest,
                                            .tolerance = 1.0e-12,
                                            .coils_file = "coils.cth_like"}));
 
+namespace {
+
+// Write a small, deterministic mgrid file for the streaming and striding
+// tests. Fields are br_001, bp_001, ... with values that differ per circuit,
+// phi plane, z, and r, so a misplaced or dropped plane cannot go unnoticed.
+std::string WriteSyntheticMGrid(const std::string& name, int num_phi, int num_z,
+                                int num_r, int nextcur,
+                                bool omit_second_br = false,
+                                const std::string& text_variable = "") {
+  const std::string path = ::testing::TempDir() + "/" + name + ".nc";
+  int ncid = 0;
+  EXPECT_EQ(nc_create(path.c_str(), NC_CLOBBER, &ncid), NC_NOERR);
+  int dim_phi = 0;
+  int dim_z = 0;
+  int dim_r = 0;
+  int dim_one = 0;
+  EXPECT_EQ(nc_def_dim(ncid, "phi", num_phi, &dim_phi), NC_NOERR);
+  EXPECT_EQ(nc_def_dim(ncid, "zee", num_z, &dim_z), NC_NOERR);
+  EXPECT_EQ(nc_def_dim(ncid, "rad", num_r, &dim_r), NC_NOERR);
+  EXPECT_EQ(nc_def_dim(ncid, "dim_00001", 1, &dim_one), NC_NOERR);
+
+  const std::vector<std::pair<std::string, int> > int_scalars = {
+      {"ir", num_r},
+      {"jz", num_z},
+      {"kp", num_phi},
+      {"nfp", 2},
+      {"nextcur", nextcur}};
+  const std::vector<std::pair<std::string, double> > double_scalars = {
+      {"rmin", 0.5}, {"rmax", 2.5}, {"zmin", -1.0}, {"zmax", 1.0}};
+  std::vector<int> int_ids(int_scalars.size());
+  std::vector<int> double_ids(double_scalars.size());
+  for (size_t i = 0; i < int_scalars.size(); ++i) {
+    EXPECT_EQ(nc_def_var(ncid, int_scalars[i].first.c_str(), NC_INT, 0, nullptr,
+                         &int_ids[i]),
+              NC_NOERR);
+  }
+  for (size_t i = 0; i < double_scalars.size(); ++i) {
+    EXPECT_EQ(nc_def_var(ncid, double_scalars[i].first.c_str(), NC_DOUBLE, 0,
+                         nullptr, &double_ids[i]),
+              NC_NOERR);
+  }
+  int id_mode = 0;
+  EXPECT_EQ(nc_def_var(ncid, "mgrid_mode", NC_CHAR, 1, &dim_one, &id_mode),
+            NC_NOERR);
+
+  const std::array<int, 3> grid_dims = {dim_phi, dim_z, dim_r};
+  std::vector<int> field_ids;
+  for (int circuit = 1; circuit <= nextcur; ++circuit) {
+    const std::array<std::string, 3> names = {
+        absl::StrFormat("br_%03d", circuit),
+        absl::StrFormat("bp_%03d", circuit),
+        absl::StrFormat("bz_%03d", circuit)};
+    for (const std::string& field_name : names) {
+      if (omit_second_br && circuit == 2 && field_name == "br_002") {
+        continue;
+      }
+      int id = 0;
+      const int field_type = field_name == text_variable ? NC_CHAR : NC_DOUBLE;
+      EXPECT_EQ(nc_def_var(ncid, field_name.c_str(), field_type, 3,
+                           grid_dims.data(), &id),
+                NC_NOERR);
+      field_ids.push_back(id);
+    }
+  }
+  EXPECT_EQ(nc_enddef(ncid), NC_NOERR);
+
+  for (size_t i = 0; i < int_scalars.size(); ++i) {
+    EXPECT_EQ(nc_put_var_int(ncid, int_ids[i], &int_scalars[i].second),
+              NC_NOERR);
+  }
+  for (size_t i = 0; i < double_scalars.size(); ++i) {
+    EXPECT_EQ(nc_put_var_double(ncid, double_ids[i], &double_scalars[i].second),
+              NC_NOERR);
+  }
+  const char mode = 'R';
+  EXPECT_EQ(nc_put_var_text(ncid, id_mode, &mode), NC_NOERR);
+
+  size_t field_index = 0;
+  for (int circuit = 1; circuit <= nextcur; ++circuit) {
+    for (int component = 0; component < 3; ++component) {
+      if (omit_second_br && circuit == 2 && component == 0) {
+        continue;
+      }
+      const std::string field_name = absl::StrFormat(
+          "%s_%03d", component == 0 ? "br" : (component == 1 ? "bp" : "bz"),
+          circuit);
+      std::vector<double> values(num_phi * num_z * num_r);
+      for (int index_phi = 0; index_phi < num_phi; ++index_phi) {
+        for (int index_z = 0; index_z < num_z; ++index_z) {
+          for (int index_r = 0; index_r < num_r; ++index_r) {
+            const int linear = (index_phi * num_z + index_z) * num_r + index_r;
+            values[linear] =
+                (0.37 * circuit + 1.1 * index_phi * num_z * num_r +
+                 0.01 * index_z * num_r + index_r + 0.125) *
+                (component == 0 ? 1.0 : (component == 1 ? 2.0 : -3.0));
+          }
+        }
+      }
+      if (field_name == text_variable) {
+        const std::vector<char> text(values.size(), 'x');
+        EXPECT_EQ(nc_put_var_text(ncid, field_ids[field_index], text.data()),
+                  NC_NOERR);
+      } else {
+        EXPECT_EQ(
+            nc_put_var_double(ncid, field_ids[field_index], values.data()),
+            NC_NOERR);
+      }
+      ++field_index;
+    }
+  }
+  EXPECT_EQ(nc_close(ncid), NC_NOERR);
+  return path;
+}
+
+// Write an mgrid header without the field variables, for header-only checks.
+std::string WriteHeaderOnlyMGrid(const std::string& name, int num_phi,
+                                 int num_z, int num_r, int nextcur) {
+  const std::string path = ::testing::TempDir() + "/" + name + ".nc";
+  int ncid = 0;
+  EXPECT_EQ(nc_create(path.c_str(), NC_CLOBBER, &ncid), NC_NOERR);
+  int dim_one = 0;
+  EXPECT_EQ(nc_def_dim(ncid, "dim_00001", 1, &dim_one), NC_NOERR);
+
+  const std::vector<std::pair<std::string, int> > int_scalars = {
+      {"ir", num_r},
+      {"jz", num_z},
+      {"kp", num_phi},
+      {"nfp", 2},
+      {"nextcur", nextcur}};
+  const std::vector<std::pair<std::string, double> > double_scalars = {
+      {"rmin", 0.5}, {"rmax", 2.5}, {"zmin", -1.0}, {"zmax", 1.0}};
+  std::vector<int> int_ids(int_scalars.size());
+  std::vector<int> double_ids(double_scalars.size());
+  for (size_t i = 0; i < int_scalars.size(); ++i) {
+    EXPECT_EQ(nc_def_var(ncid, int_scalars[i].first.c_str(), NC_INT, 0, nullptr,
+                         &int_ids[i]),
+              NC_NOERR);
+  }
+  for (size_t i = 0; i < double_scalars.size(); ++i) {
+    EXPECT_EQ(nc_def_var(ncid, double_scalars[i].first.c_str(), NC_DOUBLE, 0,
+                         nullptr, &double_ids[i]),
+              NC_NOERR);
+  }
+  int id_mode = 0;
+  EXPECT_EQ(nc_def_var(ncid, "mgrid_mode", NC_CHAR, 1, &dim_one, &id_mode),
+            NC_NOERR);
+  EXPECT_EQ(nc_enddef(ncid), NC_NOERR);
+
+  for (size_t i = 0; i < int_scalars.size(); ++i) {
+    EXPECT_EQ(nc_put_var_int(ncid, int_ids[i], &int_scalars[i].second),
+              NC_NOERR);
+  }
+  for (size_t i = 0; i < double_scalars.size(); ++i) {
+    EXPECT_EQ(nc_put_var_double(ncid, double_ids[i], &double_scalars[i].second),
+              NC_NOERR);
+  }
+  const char mode = 'R';
+  EXPECT_EQ(nc_put_var_text(ncid, id_mode, &mode), NC_NOERR);
+  EXPECT_EQ(nc_close(ncid), NC_NOERR);
+  return path;
+}
+
+void ExpectSameBits(const Eigen::VectorXd& actual,
+                    const Eigen::VectorXd& expected) {
+  ASSERT_EQ(actual.size(), expected.size());
+  EXPECT_EQ(std::memcmp(actual.data(), expected.data(),
+                        actual.size() * sizeof(double)),
+            0);
+}
+
+#if defined(__linux__)
+// Number of file descriptors this process holds. A rejected load must close the
+// NetCDF handle it opened, so repeating one must not grow this count.
+int CountOpenFileDescriptors() {
+  int count = 0;
+  for (const auto& entry :
+       std::filesystem::directory_iterator("/proc/self/fd")) {
+    static_cast<void>(entry);
+    ++count;
+  }
+  return count;
+}
+#endif  // __linux__
+
+}  // namespace
+
 // Number of tangential grid points used by the interpolation tests below.
 static constexpr int kNumTangentialPoints = 8;
 
@@ -474,6 +663,23 @@ TEST(MGridProviderValidation, LoadFileRejectsAnUnusableHeader) {
   }
 }
 
+// Three large dimensions overflow int64_t if they are multiplied before the
+// result is checked against INT_MAX.
+TEST(MGridProviderValidation, LoadFileRejectsGridPointOverflow) {
+  for (const int large_dimension : {2097152, std::numeric_limits<int>::max()}) {
+    SCOPED_TRACE(absl::StrFormat("dimension=%d", large_dimension));
+    const std::string path = WriteHeaderOnlyMGrid(
+        absl::StrFormat("mgrid_overflow_%d", large_dimension), large_dimension,
+        large_dimension, large_dimension, 1);
+
+    MGridProvider mgrid;
+    const absl::Status status = mgrid.LoadFile(path, Eigen::VectorXd::Ones(1));
+    EXPECT_EQ(status.code(), absl::StatusCode::kOutOfRange);
+    EXPECT_THAT(std::string(status.message()), HasSubstr("more than"));
+    EXPECT_FALSE(mgrid.IsLoaded());
+  }
+}
+
 TEST(MGridProviderValidation, LoadFieldsRejectsWrongNumberOfCurrents) {
   // A response table with two circuits on a small grid; only the shapes matter
   // here, not the field values.
@@ -689,6 +895,301 @@ TEST(MGridPolynomialInterpolation,
       }
     }
   }
+}
+
+// LoadFile reads one phi slab at a time. Accumulating those slabs must give
+// exactly what a whole-array NetcdfReadArray3D accumulation gives, bit for bit.
+TEST(MGridProviderStreaming, StreamedLoadMatchesNetcdfReadArray3DBitwise) {
+  constexpr int kNumPhi = 6;
+  constexpr int kNumZ = 4;
+  constexpr int kNumR = 5;
+  constexpr int kNextcur = 3;
+  const std::string path =
+      WriteSyntheticMGrid("stream_full", kNumPhi, kNumZ, kNumR, kNextcur);
+  Eigen::VectorXd currents(kNextcur);
+  currents << 1.25, -0.75, 0.5;
+
+  const int num_points = kNumPhi * kNumZ * kNumR;
+  Eigen::VectorXd expected_br = Eigen::VectorXd::Zero(num_points);
+  Eigen::VectorXd expected_bp = Eigen::VectorXd::Zero(num_points);
+  Eigen::VectorXd expected_bz = Eigen::VectorXd::Zero(num_points);
+  int ncid = 0;
+  ASSERT_EQ(nc_open(path.c_str(), NC_NOWRITE, &ncid), NC_NOERR);
+  for (int circuit = 0; circuit < kNextcur; ++circuit) {
+    const std::array<std::string, 3> names = {
+        absl::StrFormat("br_%03d", circuit + 1),
+        absl::StrFormat("bp_%03d", circuit + 1),
+        absl::StrFormat("bz_%03d", circuit + 1)};
+    const std::array<Eigen::VectorXd*, 3> expected = {
+        &expected_br, &expected_bp, &expected_bz};
+    for (int component = 0; component < 3; ++component) {
+      const auto field = NetcdfReadArray3D(ncid, names[component]);
+      ASSERT_TRUE(field.ok()) << field.status();
+      for (int index_phi = 0; index_phi < kNumPhi; ++index_phi) {
+        for (int index_z = 0; index_z < kNumZ; ++index_z) {
+          for (int index_r = 0; index_r < kNumR; ++index_r) {
+            const int linear = (index_phi * kNumZ + index_z) * kNumR + index_r;
+            // Same multiply-then-add, in the same circuit-major order that
+            // LoadFile accumulates, so the comparison below is exact.
+            (*expected[component])[linear] +=
+                (*field)[index_phi][index_z][index_r] * currents[circuit];
+          }
+        }
+      }
+    }
+  }
+  ASSERT_EQ(nc_close(ncid), NC_NOERR);
+
+  MGridProvider mgrid;
+  ASSERT_TRUE(mgrid.LoadFile(path, currents).ok());
+  EXPECT_EQ(mgrid.numPhi, kNumPhi);
+  EXPECT_EQ(mgrid.nextcur, kNextcur);
+  ExpectSameBits(mgrid.bR, expected_br);
+  ExpectSameBits(mgrid.bP, expected_bp);
+  ExpectSameBits(mgrid.bZ, expected_bz);
+}
+
+// A strided LoadFile must keep exactly the planes `0, stride, 2*stride, ...`
+// of the full load, accumulate them in the same order, and therefore agree
+// with LoadFields on an equivalently strided response table.
+TEST(MGridProviderStreaming, LoadFileStridedMatchesFullSubsampledBitwise) {
+  constexpr int kFileNumPhi = 12;
+  constexpr int kNumZ = 3;
+  constexpr int kNumR = 3;
+  constexpr int kNfp = 2;
+  const std::string path =
+      WriteSyntheticMGrid("stream_strided", kFileNumPhi, kNumZ, kNumR, 1);
+  Eigen::VectorXd currents(1);
+  currents << 1.0;
+
+  MGridProvider full;
+  ASSERT_TRUE(full.LoadFile(path, currents).ok());
+  ASSERT_EQ(full.numPhi, kFileNumPhi);
+
+  const int num_slab_points = kNumZ * kNumR;
+  for (const int target_nzeta : {1, 4, 6}) {
+    SCOPED_TRACE(absl::StrFormat("target_nzeta=%d", target_nzeta));
+    const int phi_stride = kFileNumPhi / target_nzeta;
+    const int num_points = target_nzeta * num_slab_points;
+
+    Eigen::VectorXd expected_br(num_points);
+    Eigen::VectorXd expected_bp(num_points);
+    Eigen::VectorXd expected_bz(num_points);
+    for (int index_phi = 0; index_phi < target_nzeta; ++index_phi) {
+      const Eigen::Index source =
+          static_cast<Eigen::Index>(index_phi * phi_stride) * num_slab_points;
+      const Eigen::Index destination =
+          static_cast<Eigen::Index>(index_phi) * num_slab_points;
+      expected_br.segment(destination, num_slab_points) =
+          full.bR.segment(source, num_slab_points);
+      expected_bp.segment(destination, num_slab_points) =
+          full.bP.segment(source, num_slab_points);
+      expected_bz.segment(destination, num_slab_points) =
+          full.bZ.segment(source, num_slab_points);
+    }
+
+    MGridProvider strided;
+    ASSERT_TRUE(strided.LoadFile(path, currents, target_nzeta).ok());
+    EXPECT_EQ(strided.numPhi, target_nzeta);
+    EXPECT_EQ(strided.bR.size(), num_points);
+    EXPECT_EQ(strided.bP.size(), num_points);
+    EXPECT_EQ(strided.bZ.size(), num_points);
+    ExpectSameBits(strided.bR, expected_br);
+    ExpectSameBits(strided.bP, expected_bp);
+    ExpectSameBits(strided.bZ, expected_bz);
+
+    makegrid::MagneticFieldResponseTable table;
+    table.parameters = {.normalize_by_currents = false,
+                        .assume_stellarator_symmetry = false,
+                        .number_of_field_periods = kNfp,
+                        .r_grid_minimum = 0.5,
+                        .r_grid_maximum = 2.5,
+                        .number_of_r_grid_points = kNumR,
+                        .z_grid_minimum = -1.0,
+                        .z_grid_maximum = 1.0,
+                        .number_of_z_grid_points = kNumZ,
+                        .number_of_phi_grid_points = target_nzeta};
+    table.b_r.resize(1, num_points);
+    table.b_p.resize(1, num_points);
+    table.b_z.resize(1, num_points);
+    for (int linear_index = 0; linear_index < num_points; ++linear_index) {
+      table.b_r(0, linear_index) = expected_br[linear_index];
+      table.b_p(0, linear_index) = expected_bp[linear_index];
+      table.b_z(0, linear_index) = expected_bz[linear_index];
+    }
+
+    MGridProvider fields;
+    ASSERT_TRUE(fields.LoadFields(table, currents).ok());
+    ExpectSameBits(strided.bR, fields.bR);
+    ExpectSameBits(strided.bP, fields.bP);
+    ExpectSameBits(strided.bZ, fields.bZ);
+
+    // The retained planes sit at the same physical toroidal angles as on the
+    // full grid, so interpolation on those planes must agree exactly, too.
+    const int num_surface_points = target_nzeta * 3;
+    Eigen::VectorXd r(num_surface_points);
+    Eigen::VectorXd phi(num_surface_points);
+    Eigen::VectorXd z(num_surface_points);
+    for (int index = 0; index < num_surface_points; ++index) {
+      const double theta = 2.0 * M_PI * index / num_surface_points;
+      const int plane = index % target_nzeta;
+      r[index] = 1.5 + 0.6 * std::cos(theta);
+      phi[index] =
+          2.0 * M_PI * plane / static_cast<double>(kNfp * target_nzeta);
+      z[index] = 0.4 * std::sin(theta);
+    }
+    Eigen::VectorXd full_br(num_surface_points);
+    Eigen::VectorXd full_bp(num_surface_points);
+    Eigen::VectorXd full_bz(num_surface_points);
+    Eigen::VectorXd strided_br(num_surface_points);
+    Eigen::VectorXd strided_bp(num_surface_points);
+    Eigen::VectorXd strided_bz(num_surface_points);
+    ASSERT_TRUE(full.interpolate(r, phi, z, full_br, full_bp, full_bz).ok());
+    ASSERT_TRUE(
+        strided.interpolate(r, phi, z, strided_br, strided_bp, strided_bz)
+            .ok());
+    ExpectSameBits(strided_br, full_br);
+    ExpectSameBits(strided_bp, full_bp);
+    ExpectSameBits(strided_bz, full_bz);
+  }
+}
+
+// An invalid target nzeta is rejected before any member state is touched, so a
+// previously loaded provider keeps serving its old grid.
+TEST(MGridProviderStreaming,
+     LoadFileStridedRejectsInvalidTargetNzetaWithoutMutatingState) {
+  constexpr int kFileNumPhi = 12;
+  constexpr int kNumZ = 3;
+  constexpr int kNumR = 3;
+  const std::string path = WriteSyntheticMGrid("stream_strided_invalid",
+                                               kFileNumPhi, kNumZ, kNumR, 1);
+  Eigen::VectorXd currents(1);
+  currents << 1.0;
+
+  MGridProvider mgrid;
+  ASSERT_TRUE(mgrid.LoadFile(path, currents).ok());
+  ASSERT_TRUE(mgrid.IsLoaded());
+  ASSERT_EQ(mgrid.numPhi, kFileNumPhi);
+  const Eigen::VectorXd expected_br = mgrid.bR;
+  const Eigen::VectorXd expected_bp = mgrid.bP;
+  const Eigen::VectorXd expected_bz = mgrid.bZ;
+
+  struct InvalidTarget {
+    int target_nzeta;
+    const char* message;
+  };
+  const std::array<InvalidTarget, 3> invalid_targets = {
+      InvalidTarget{-1, "target_nzeta"}, InvalidTarget{5, "phi grid points"},
+      InvalidTarget{24, "phi grid points"}};
+  for (const InvalidTarget& invalid : invalid_targets) {
+    SCOPED_TRACE(absl::StrFormat("target_nzeta=%d", invalid.target_nzeta));
+    const absl::Status status =
+        mgrid.LoadFile(path, currents, invalid.target_nzeta);
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(std::string(status.message()), HasSubstr(invalid.message));
+    EXPECT_TRUE(mgrid.IsLoaded());
+    EXPECT_EQ(mgrid.numPhi, kFileNumPhi);
+    ExpectSameBits(mgrid.bR, expected_br);
+    ExpectSameBits(mgrid.bP, expected_bp);
+    ExpectSameBits(mgrid.bZ, expected_bz);
+  }
+}
+
+// Zero-current circuits are still validated against the on-disk kp, not the
+// resolved target plane count, and that validation rejects the file before any
+// member state is touched.
+TEST(MGridProviderStreaming, LoadFileStridedValidatesFieldsForZeroCurrent) {
+  constexpr int kFileNumPhi = 4;
+  constexpr int kNumZ = 3;
+  constexpr int kNumR = 3;
+  const std::string valid_path = WriteSyntheticMGrid(
+      "stream_strided_zero_current_valid", kFileNumPhi, kNumZ, kNumR, 2);
+  const std::string path =
+      WriteSyntheticMGrid("stream_strided_zero_current", kFileNumPhi, kNumZ,
+                          kNumR, 2, /*omit_second_br=*/true);
+  Eigen::VectorXd currents(2);
+  currents << 1.0, 0.0;
+
+  MGridProvider strided;
+  ASSERT_TRUE(strided.LoadFile(valid_path, currents).ok());
+  ASSERT_TRUE(strided.IsLoaded());
+  ASSERT_EQ(strided.numPhi, kFileNumPhi);
+  const Eigen::VectorXd expected_br = strided.bR;
+  const Eigen::VectorXd expected_bp = strided.bP;
+  const Eigen::VectorXd expected_bz = strided.bZ;
+
+  // The missing br_002 belongs to the zero-current circuit, so only the
+  // pre-mutation shape check can reject it; the old grid must survive intact.
+  const absl::Status status = strided.LoadFile(path, currents, 2);
+  EXPECT_EQ(status.code(), absl::StatusCode::kNotFound);
+  EXPECT_TRUE(strided.IsLoaded());
+  EXPECT_EQ(strided.numPhi, kFileNumPhi);
+  ExpectSameBits(strided.bR, expected_br);
+  ExpectSameBits(strided.bP, expected_bp);
+  ExpectSameBits(strided.bZ, expected_bz);
+}
+
+// A bp_001 stored as NC_CHAR text passes the shape checks and fails during the
+// slab read. The previously loaded provider must stay unchanged.
+TEST(MGridProviderStreaming, FailedReloadLeavesLoadedGridIntact) {
+  const absl::StatusOr<std::string> indata_json =
+      ReadFile("vmecpp/test_data/cth_like_free_bdy.json");
+  ASSERT_TRUE(indata_json.ok()) << indata_json.status();
+  const absl::StatusOr<VmecINDATA> indata = VmecINDATA::FromJson(*indata_json);
+  ASSERT_TRUE(indata.ok()) << indata.status();
+
+  MGridProvider mgrid;
+  ASSERT_TRUE(mgrid.LoadFile(indata->mgrid_file, indata->extcur).ok());
+  ASSERT_TRUE(mgrid.IsLoaded());
+  const Eigen::VectorXd expected_br = mgrid.bR;
+  const Eigen::VectorXd expected_bp = mgrid.bP;
+  const Eigen::VectorXd expected_bz = mgrid.bZ;
+  const int expected_nfp = mgrid.nfp;
+  const int expected_num_r = mgrid.numR;
+  const int expected_num_z = mgrid.numZ;
+  const int expected_num_phi = mgrid.numPhi;
+  const int expected_nextcur = mgrid.nextcur;
+  const std::string expected_mode = mgrid.mgrid_mode;
+  const std::vector<std::string> expected_coil_group_names =
+      mgrid.coil_group_names;
+
+  const std::string path = WriteSyntheticMGrid(
+      "reload_bad_bp", 4, 3, 3, 1, /*omit_second_br=*/false, "bp_001");
+  const absl::Status status = mgrid.LoadFile(path, Eigen::VectorXd::Ones(1));
+  EXPECT_EQ(status.code(), absl::StatusCode::kInternal);
+  EXPECT_THAT(std::string(status.message()), HasSubstr("bp_001"));
+  EXPECT_TRUE(mgrid.IsLoaded());
+  EXPECT_EQ(mgrid.nfp, expected_nfp);
+  EXPECT_EQ(mgrid.numR, expected_num_r);
+  EXPECT_EQ(mgrid.numZ, expected_num_z);
+  EXPECT_EQ(mgrid.numPhi, expected_num_phi);
+  EXPECT_EQ(mgrid.nextcur, expected_nextcur);
+  EXPECT_EQ(mgrid.mgrid_mode, expected_mode);
+  EXPECT_EQ(mgrid.coil_group_names, expected_coil_group_names);
+  ExpectSameBits(mgrid.bR, expected_br);
+  ExpectSameBits(mgrid.bP, expected_bp);
+  ExpectSameBits(mgrid.bZ, expected_bz);
+}
+
+// Every rejection after nc_open goes through ScopedNcFile, so repeating a load
+// that fails on a missing variable must not accumulate open file handles.
+TEST(MGridProviderStreaming, RejectedLoadsDoNotLeakFileDescriptors) {
+#if defined(__linux__)
+  const std::string path = WriteSyntheticMGrid("stream_no_fd_leak", 8, 3, 3, 2,
+                                               /*omit_second_br=*/true);
+  Eigen::VectorXd currents(2);
+  currents << 1.0, 0.0;
+
+  const int num_fds_before = CountOpenFileDescriptors();
+  for (int repeat = 0; repeat < 32; ++repeat) {
+    MGridProvider mgrid;
+    EXPECT_EQ(mgrid.LoadFile(path, currents).code(),
+              absl::StatusCode::kNotFound);
+  }
+  EXPECT_LE(CountOpenFileDescriptors(), num_fds_before + 4);
+#else
+  GTEST_SKIP() << "counting file descriptors requires /proc";
+#endif
 }
 
 }  // namespace vmecpp

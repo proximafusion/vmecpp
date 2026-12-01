@@ -11,8 +11,11 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <initializer_list>
+#include <limits>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "absl/log/check.h"
@@ -24,42 +27,66 @@
 
 namespace vmecpp {
 
-using netcdf_io::NetcdfReadArray3D;
+using netcdf_io::NetcdfCheckArray3DShape;
+using netcdf_io::NetcdfReadArray3DSlab;
 using netcdf_io::NetcdfReadDouble;
 using netcdf_io::NetcdfReadInt;
 using netcdf_io::NetcdfReadString;
 
 namespace {
 
-absl::Status ValidateFieldContributionShape(
-    const std::vector<std::vector<std::vector<double> > >& field_contribution,
-    const std::string& variable_name, int num_phi, int num_z, int num_r) {
-  if (field_contribution.size() != static_cast<size_t>(num_phi)) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("Variable '%s' has %d phi slices, expected %d.",
-                        variable_name, field_contribution.size(), num_phi));
+// The product of the given grid dimensions, rejected when it does not fit the
+// int the field arrays are indexed with.
+absl::StatusOr<int> CheckedGridPointCount(const std::string& grid_name,
+                                          std::initializer_list<int> sizes) {
+  int product = 1;
+  for (const int size : sizes) {
+    if (size <= 0) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "The %s grid has a non-positive dimension %d.", grid_name, size));
+    }
+    if (product > std::numeric_limits<int>::max() / size) {
+      return absl::OutOfRangeError(
+          absl::StrFormat("The %s grid has more than %d points.", grid_name,
+                          std::numeric_limits<int>::max()));
+    }
+    product *= size;
+  }
+  return product;
+}
+
+// Owns an open NetCDF file id and closes it in the destructor unless Close()
+// already did.
+class ScopedNcFile {
+ public:
+  explicit ScopedNcFile(int ncid) : ncid_(ncid) {}
+  ~ScopedNcFile() {
+    if (ncid_ >= 0) {
+      nc_close(ncid_);
+    }
   }
 
-  for (int index_phi = 0; index_phi < num_phi; ++index_phi) {
-    if (field_contribution[index_phi].size() != static_cast<size_t>(num_z)) {
-      return absl::InvalidArgumentError(absl::StrFormat(
-          "Variable '%s' has %d z slices at phi index %d, expected %d.",
-          variable_name, field_contribution[index_phi].size(), index_phi,
-          num_z));
+  ScopedNcFile(const ScopedNcFile&) = delete;
+  ScopedNcFile& operator=(const ScopedNcFile&) = delete;
+
+  int get() const { return ncid_; }
+
+  absl::Status Close() {
+    if (ncid_ < 0) {
+      return absl::OkStatus();
     }
-    for (int index_z = 0; index_z < num_z; ++index_z) {
-      if (field_contribution[index_phi][index_z].size() !=
-          static_cast<size_t>(num_r)) {
-        return absl::InvalidArgumentError(absl::StrFormat(
-            "Variable '%s' has %d r points at phi index %d and z index %d, "
-            "expected %d.",
-            variable_name, field_contribution[index_phi][index_z].size(),
-            index_phi, index_z, num_r));
-      }
-    }
+    const absl::Status status =
+        nc_close(ncid_) == NC_NOERR
+            ? absl::OkStatus()
+            : absl::InternalError("Failed to close NetCDF file.");
+    // A failed close is not retried by the destructor.
+    ncid_ = -1;
+    return status;
   }
-  return absl::OkStatus();
-}
+
+ private:
+  int ncid_ = -1;
+};
 
 }  // namespace
 
@@ -93,7 +120,14 @@ MGridProvider::MGridProvider() {
 }
 
 absl::Status MGridProvider::LoadFile(const std::filesystem::path& filename,
-                                     const Eigen::VectorXd& coil_currents) {
+                                     const Eigen::VectorXd& coil_currents,
+                                     int target_nzeta) {
+  // Reject an impossible striding request before touching the file system.
+  if (target_nzeta < 0) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("target_nzeta must be >= 0, but is %d.", target_nzeta));
+  }
+
   {  // try to open file in order to check if it is accessible
     if (!std::filesystem::exists(filename)) {
       return absl::NotFoundError(
@@ -115,30 +149,31 @@ absl::Status MGridProvider::LoadFile(const std::filesystem::path& filename,
                         filename.string()));
   }
 
-  // Reads below return absl::Status on failure (e.g. a missing variable),
-  // which we propagate to the caller instead of aborting the process.
+  // The handle is closed on every path, including exceptions.
+  ScopedNcFile nc_file(ncid);
+
   auto with_context = [&filename](const absl::Status& s) {
     return absl::Status(s.code(),
                         absl::StrFormat("While reading mgrid file '%s': %s",
                                         filename.string(), s.message()));
   };
 
-  absl::StatusOr<int> nfp_or = NetcdfReadInt(ncid, "nfp");
+  absl::StatusOr<int> nfp_or = NetcdfReadInt(nc_file.get(), "nfp");
 
-  absl::StatusOr<int> num_r_or = NetcdfReadInt(ncid, "ir");
-  absl::StatusOr<double> min_r_or = NetcdfReadDouble(ncid, "rmin");
-  absl::StatusOr<double> max_r_or = NetcdfReadDouble(ncid, "rmax");
+  absl::StatusOr<int> num_r_or = NetcdfReadInt(nc_file.get(), "ir");
+  absl::StatusOr<double> min_r_or = NetcdfReadDouble(nc_file.get(), "rmin");
+  absl::StatusOr<double> max_r_or = NetcdfReadDouble(nc_file.get(), "rmax");
 
-  absl::StatusOr<int> num_z_or = NetcdfReadInt(ncid, "jz");
-  absl::StatusOr<double> min_z_or = NetcdfReadDouble(ncid, "zmin");
-  absl::StatusOr<double> max_z_or = NetcdfReadDouble(ncid, "zmax");
+  absl::StatusOr<int> num_z_or = NetcdfReadInt(nc_file.get(), "jz");
+  absl::StatusOr<double> min_z_or = NetcdfReadDouble(nc_file.get(), "zmin");
+  absl::StatusOr<double> max_z_or = NetcdfReadDouble(nc_file.get(), "zmax");
 
-  absl::StatusOr<int> num_phi_or = NetcdfReadInt(ncid, "kp");
+  absl::StatusOr<int> num_phi_or = NetcdfReadInt(nc_file.get(), "kp");
 
-  absl::StatusOr<int> nextcur_or = NetcdfReadInt(ncid, "nextcur");
+  absl::StatusOr<int> nextcur_or = NetcdfReadInt(nc_file.get(), "nextcur");
 
   absl::StatusOr<std::string> mgrid_mode_or =
-      NetcdfReadString(ncid, "mgrid_mode");
+      NetcdfReadString(nc_file.get(), "mgrid_mode");
 
   absl::Status read_status;
   read_status.Update(nfp_or.status());
@@ -152,12 +187,11 @@ absl::Status MGridProvider::LoadFile(const std::filesystem::path& filename,
   read_status.Update(nextcur_or.status());
   read_status.Update(mgrid_mode_or.status());
   if (!read_status.ok()) {
-    nc_close(ncid);
     return with_context(read_status);
   }
 
-  // the grid and the coil count size everything below, so they are held to
-  // what IsValidMakegridParameters requires of a grid
+  // The grid and the coil count size everything below; validate them like
+  // IsValidMakegridParameters does.
   absl::Status header_status;
   if (*nfp_or < 1) {
     header_status.Update(absl::InvalidArgumentError(
@@ -192,53 +226,66 @@ absl::Status MGridProvider::LoadFile(const std::filesystem::path& filename,
                         *min_z_or, *max_z_or)));
   }
   if (!header_status.ok()) {
-    nc_close(ncid);
     return with_context(header_status);
   }
 
-  nfp = *nfp_or;
+  // On-disk kp is file_num_phi; resolved_num_phi is the retained plane count.
+  // target_nzeta == 0 keeps all planes.
+  const int file_num_phi = *num_phi_or;
+  int phi_stride = 1;
+  int resolved_num_phi = file_num_phi;
+  if (target_nzeta > 0) {
+    if (file_num_phi < target_nzeta) {
+      return with_context(absl::InvalidArgumentError(absl::StrFormat(
+          "Requested target nzeta = %d, but MGridProvider has %d phi grid "
+          "points, fewer than requested.",
+          target_nzeta, file_num_phi)));
+    }
+    if (file_num_phi % target_nzeta != 0) {
+      return with_context(absl::InvalidArgumentError(absl::StrFormat(
+          "Requested target nzeta = %d, but MGridProvider has %d phi grid "
+          "points, which is not an integer multiple of the requested nzeta.",
+          target_nzeta, file_num_phi)));
+    }
+    phi_stride = file_num_phi / target_nzeta;
+    resolved_num_phi = target_nzeta;
+  }
 
-  numR = *num_r_or;
-  minR = *min_r_or;
-  maxR = *max_r_or;
-  deltaR = (maxR - minR) / (numR - 1.0);
+  if (coil_currents.size() != *nextcur_or) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Number of currents %d does not match number of mgrid "
+                        "coil fields nextcur=%d.",
+                        coil_currents.size(), *nextcur_or));
+  }
 
-  numZ = *num_z_or;
-  minZ = *min_z_or;
-  maxZ = *max_z_or;
-  deltaZ = (maxZ - minZ) / (numZ - 1.0);
-
-  numPhi = *num_phi_or;
-
-  nextcur = *nextcur_or;
-
-  // coil_group is a [groups][string width] character array, each name padded
-  // on the right. Both lengths are whatever the file declares, so a writer that
-  // does not use MAKEGRID's 30 still reads correctly.
-  coil_group_names.clear();
+  // coil_group is a [groups][string width] character array with right-padded
+  // names; both lengths come from the file.
+  std::vector<std::string> loaded_coil_group_names;
   {
     int id_coil_group = 0;
     int num_dimensions = 0;
     std::array<int, 2> coil_group_dimensions = {0, 0};
     size_t num_groups = 0;
     size_t string_width = 0;
-    if (nc_inq_varid(ncid, "coil_group", &id_coil_group) == NC_NOERR &&
-        nc_inq_varndims(ncid, id_coil_group, &num_dimensions) == NC_NOERR &&
+    if (nc_inq_varid(nc_file.get(), "coil_group", &id_coil_group) == NC_NOERR &&
+        nc_inq_varndims(nc_file.get(), id_coil_group, &num_dimensions) ==
+            NC_NOERR &&
         num_dimensions == 2 &&
-        nc_inq_vardimid(ncid, id_coil_group, coil_group_dimensions.data()) ==
+        nc_inq_vardimid(nc_file.get(), id_coil_group,
+                        coil_group_dimensions.data()) == NC_NOERR &&
+        nc_inq_dimlen(nc_file.get(), coil_group_dimensions[0], &num_groups) ==
             NC_NOERR &&
-        nc_inq_dimlen(ncid, coil_group_dimensions[0], &num_groups) ==
-            NC_NOERR &&
-        nc_inq_dimlen(ncid, coil_group_dimensions[1], &string_width) ==
+        nc_inq_dimlen(nc_file.get(), coil_group_dimensions[1], &string_width) ==
             NC_NOERR &&
         string_width > 0) {
-      // nc_get_var_text writes all the groups the file declares; the names of
-      // groups it lacks up to nextcur stay empty
-      std::vector<char> raw(std::max(num_groups, static_cast<size_t>(nextcur)) *
-                            string_width);
-      if (nc_get_var_text(ncid, id_coil_group, raw.data()) == NC_NOERR) {
-        coil_group_names.reserve(nextcur);
-        for (int i = 0; i < nextcur; ++i) {
+      // Groups the file does not declare up to nextcur stay empty.
+      std::vector<char> raw(
+          std::max(num_groups, static_cast<size_t>(*nextcur_or)) *
+          string_width);
+      if (nc_get_var_text(nc_file.get(), id_coil_group, raw.data()) ==
+          NC_NOERR) {
+        loaded_coil_group_names.reserve(*nextcur_or);
+        for (int i = 0; i < *nextcur_or; ++i) {
           std::string name(raw.data() + static_cast<size_t>(i) * string_width,
                            string_width);
           size_t end = name.size();
@@ -246,87 +293,142 @@ absl::Status MGridProvider::LoadFile(const std::filesystem::path& filename,
             --end;
           }
           name.erase(end);
-          coil_group_names.push_back(name);
+          loaded_coil_group_names.push_back(name);
         }
       }
     }
   }
-  if (coil_currents.size() != nextcur) {
-    nc_close(ncid);
-    return absl::InvalidArgumentError(
-        absl::StrFormat("Number of currents %d does not match number of mgrid "
-                        "coil fields nextcur=%d.",
-                        coil_currents.size(), nextcur));
+
+  // Size the staged arrays before committing any member state.
+  const absl::StatusOr<int> num_grid_points_or =
+      CheckedGridPointCount("mgrid", {resolved_num_phi, *num_z_or, *num_r_or});
+  const absl::StatusOr<int> num_slab_points_or =
+      CheckedGridPointCount("mgrid slab", {*num_z_or, *num_r_or});
+  absl::Status grid_status;
+  grid_status.Update(num_grid_points_or.status());
+  grid_status.Update(num_slab_points_or.status());
+  if (!grid_status.ok()) {
+    return with_context(grid_status);
   }
 
-  mgrid_mode = *mgrid_mode_or;
+  // Validate every circuit's variables, including circuits with zero current,
+  // against the on-disk kp.
+  absl::Status shape_status;
+  for (int i = 0; i < *nextcur_or; ++i) {
+    shape_status.Update(NetcdfCheckArray3DShape(
+        nc_file.get(), absl::StrFormat("br_%03d", i + 1), file_num_phi,
+        *num_z_or, *num_r_or));
+    shape_status.Update(NetcdfCheckArray3DShape(
+        nc_file.get(), absl::StrFormat("bp_%03d", i + 1), file_num_phi,
+        *num_z_or, *num_r_or));
+    shape_status.Update(NetcdfCheckArray3DShape(
+        nc_file.get(), absl::StrFormat("bz_%03d", i + 1), file_num_phi,
+        *num_z_or, *num_r_or));
+  }
+  if (!shape_status.ok()) {
+    return with_context(shape_status);
+  }
 
-  // Reset in case an earlier call left contents behind.
-  ResetAccumulatedField();
+  // Stage the replacement state; it is committed after the file is closed.
+  const int loaded_num_grid_points = *num_grid_points_or;
+  const int loaded_num_slab_points = *num_slab_points_or;
+  const int loaded_nfp = *nfp_or;
+  const int loaded_num_r = *num_r_or;
+  const double loaded_min_r = *min_r_or;
+  const double loaded_max_r = *max_r_or;
+  const int loaded_num_z = *num_z_or;
+  const double loaded_min_z = *min_z_or;
+  const double loaded_max_z = *max_z_or;
+  const int loaded_num_phi = resolved_num_phi;
+  const int loaded_nextcur = *nextcur_or;
+  std::string loaded_mgrid_mode = *mgrid_mode_or;
+
+  // One scratch slab, reused for every component and every circuit.
+  std::vector<double> slab(loaded_num_slab_points);
+  Eigen::VectorXd loaded_bR = Eigen::VectorXd::Zero(loaded_num_grid_points);
+  Eigen::VectorXd loaded_bP = Eigen::VectorXd::Zero(loaded_num_grid_points);
+  Eigen::VectorXd loaded_bZ = Eigen::VectorXd::Zero(loaded_num_grid_points);
 
   // combine coil contributions, weighted by coil currents
-  for (int i = 0; i < nextcur; ++i) {
+  for (int i = 0; i < loaded_nextcur; ++i) {
     // for each coil group:
-    // get 3d double array "br_%03d", "bp_%03d", "bz_%03d"
+    // stream one [1, numZ, numR] slab of "br_%03d", "bp_%03d", "bz_%03d"
     // from i=1, 2, ..., nextcur
-
     std::string br_variable = absl::StrFormat("br_%03d", i + 1);
-    absl::StatusOr<std::vector<std::vector<std::vector<double> > > >
-        b_r_contribution_or = NetcdfReadArray3D(ncid, br_variable);
-
     std::string bp_variable = absl::StrFormat("bp_%03d", i + 1);
-    absl::StatusOr<std::vector<std::vector<std::vector<double> > > >
-        b_p_contribution_or = NetcdfReadArray3D(ncid, bp_variable);
-
     std::string bz_variable = absl::StrFormat("bz_%03d", i + 1);
-    absl::StatusOr<std::vector<std::vector<std::vector<double> > > >
-        b_z_contribution_or = NetcdfReadArray3D(ncid, bz_variable);
 
-    absl::Status contribution_status;
-    contribution_status.Update(b_r_contribution_or.status());
-    contribution_status.Update(b_p_contribution_or.status());
-    contribution_status.Update(b_z_contribution_or.status());
-    if (!contribution_status.ok()) {
-      nc_close(ncid);
-      return with_context(contribution_status);
+    // A zero current contributes nothing; skip its slab reads.
+    if (coil_currents[i] == 0.0) {
+      continue;
     }
 
-    std::vector<std::vector<std::vector<double> > > b_r_contribution =
-        std::move(*b_r_contribution_or);
-    std::vector<std::vector<std::vector<double> > > b_p_contribution =
-        std::move(*b_p_contribution_or);
-    std::vector<std::vector<std::vector<double> > > b_z_contribution =
-        std::move(*b_z_contribution_or);
+    for (int index_phi = 0; index_phi < loaded_num_phi; ++index_phi) {
+      // Read one [1, numZ, numR] hyperslab of the on-disk plane selected by
+      // the stride, accumulate it, then reuse the same buffer for the next
+      // component.
+      const int file_phi = index_phi * phi_stride;
+      const auto read_and_accumulate =
+          [&](const std::string& variable_name,
+              Eigen::VectorXd& m_destination) -> absl::Status {
+        const absl::Status slab_status = NetcdfReadArray3DSlab(
+            nc_file.get(), variable_name, file_phi, file_num_phi, loaded_num_z,
+            loaded_num_r, slab.data());
+        if (!slab_status.ok()) {
+          return slab_status;
+        }
+        const int offset = index_phi * loaded_num_slab_points;
+        for (int linear_index = 0; linear_index < loaded_num_slab_points;
+             ++linear_index) {
+          AccumulateWeighted(m_destination[offset + linear_index],
+                             slab[linear_index], coil_currents[i]);
+        }
+        return absl::OkStatus();
+      };
 
-    absl::Status shape_status;
-    shape_status.Update(ValidateFieldContributionShape(
-        b_r_contribution, br_variable, numPhi, numZ, numR));
-    shape_status.Update(ValidateFieldContributionShape(
-        b_p_contribution, bp_variable, numPhi, numZ, numR));
-    shape_status.Update(ValidateFieldContributionShape(
-        b_z_contribution, bz_variable, numPhi, numZ, numR));
-    if (!shape_status.ok()) {
-      nc_close(ncid);
-      return with_context(shape_status);
-    }
-
-    AccumulateCircuit(coil_currents[i], [&](int linear_index) {
-      const int index_r = linear_index % numR;
-      const int index_z = (linear_index / numR) % numZ;
-      const int index_phi = linear_index / (numZ * numR);
-      return std::make_tuple(b_r_contribution[index_phi][index_z][index_r],
-                             b_p_contribution[index_phi][index_z][index_r],
-                             b_z_contribution[index_phi][index_z][index_r]);
-    });
+      absl::Status read_status;
+      read_status.Update(read_and_accumulate(br_variable, loaded_bR));
+      read_status.Update(read_and_accumulate(bp_variable, loaded_bP));
+      read_status.Update(read_and_accumulate(bz_variable, loaded_bZ));
+      if (!read_status.ok()) {
+        return with_context(read_status);
+      }
+    }  // index_phi
   }  // nextcur
 
-  if (nc_close(ncid) != NC_NOERR) {
-    return absl::InternalError("Failed to close NetCDF file.");
+  absl::Status close_status = nc_file.Close();
+  if (!close_status.ok()) {
+    return close_status;
   }
+
+  // Commit the staged state.
+  nfp = loaded_nfp;
+
+  numR = loaded_num_r;
+  minR = loaded_min_r;
+  maxR = loaded_max_r;
+  deltaR = (maxR - minR) / (numR - 1.0);
+
+  numZ = loaded_num_z;
+  minZ = loaded_min_z;
+  maxZ = loaded_max_z;
+  deltaZ = (maxZ - minZ) / (numZ - 1.0);
+
+  numPhi = loaded_num_phi;
+
+  nextcur = loaded_nextcur;
+
+  coil_group_names = std::move(loaded_coil_group_names);
+
+  mgrid_mode = std::move(loaded_mgrid_mode);
+
+  bR = std::move(loaded_bR);
+  bP = std::move(loaded_bP);
+  bZ = std::move(loaded_bZ);
 
   has_mgrid_loaded_ = true;
 
-  return absl::Status();
+  return absl::OkStatus();
 }
 
 absl::Status MGridProvider::LoadFields(
