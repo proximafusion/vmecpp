@@ -86,14 +86,13 @@ default and an elongation of 5.
 COARSE = {
     "field_lines": 25,
     "toroidal_points": 201,
-    "levels": 101,
     "output_points": 500,
     "compression_grid": (41, 32),
 }
 """The grids of the residuals of quasi-isodynamicity and of the flux compression of a
 run without ``--full``: a third of the benchmark's field lines and toroidal points, a
-quarter of its levels and output points, and 41 field lines of 32 points in place of 101
-of 64."""
+quarter of its output points on all of its levels, and 41 field lines of 32 points in
+place of 101 of 64."""
 
 _WOUT_QUANTITIES = (
     "rmnc",
