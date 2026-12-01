@@ -4,6 +4,9 @@
 """The Taylor state J = k B / mu0 in a trefoil flux conserver, against Mercier's
 rotational transform on its axis from torsion and current."""
 
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
+
 import numpy as np
 from island_interior import fourier
 from knotted_stellarator import KNOTS, frenet
@@ -118,21 +121,29 @@ def taylor_state(output):
     return MU0 * np.asarray(jxb.jdotb)[1:-1] / np.asarray(jxb.bdotb)[1:-1]
 
 
+def taylor_line(k):
+    """The line of the Taylor state of k that main prints, from a run on one thread."""
+    output = vmecpp.run(taylor_input(k), max_threads=1, verbose=False)
+    wout = output.wout
+    mu = taylor_state(output)
+    return (
+        f"k = {k:.2f} / m: {wout.itfsq} iterations, mu0 J.B / B^2 from {mu.min():.6f} "
+        f"to {mu.max():.6f} / m, iota {abs(wout.iotaf[-1]):.5f} on the boundary "
+        f"against {abs(mercier(np.mean(mu))[0]):.5f} on the axis of a thin conserver"
+    )
+
+
 def main():
     _, length, torsion, winding = mercier(0.0)
     print(
         f"trefoil: length {length:.4f} m, total torsion {torsion:.5f}, the normal turns "
         f"{winding} times about it in the planes phi = const"
     )
-    for k in K_VALUES:
-        output = vmecpp.run(taylor_input(k), max_threads=4, verbose=False)
-        wout = output.wout
-        mu = taylor_state(output)
-        print(
-            f"k = {k:.2f} / m: {wout.itfsq} iterations, mu0 J.B / B^2 from {mu.min():.6f} "
-            f"to {mu.max():.6f} / m, iota {abs(wout.iotaf[-1]):.5f} on the boundary "
-            f"against {abs(mercier(np.mean(mu))[0]):.5f} on the axis of a thin conserver"
-        )
+    # each Taylor state runs in a process of its own
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(len(K_VALUES), mp_context=context) as pool:
+        for line in pool.map(taylor_line, K_VALUES):
+            print(line, flush=True)
 
 
 if __name__ == "__main__":
