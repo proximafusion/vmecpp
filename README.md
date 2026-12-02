@@ -62,7 +62,6 @@ See [below](#differences-with-respect-to-parvmecvmec2000) for more details.
   - [C++ build from source](#c-build-from-source)
 - [Hot restart](#hot-restart)
 - [Differences with respect to PARVMEC/VMEC2000](#differences-with-respect-to-parvmecvmec2000)
-- [Roadmap](#roadmap)
 - [Related repositories](#related-repositories)
 - [License](#license)
 
