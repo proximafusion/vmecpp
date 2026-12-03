@@ -166,14 +166,106 @@ def boozer_strength(tables: BoozerTables, bmnc, bsubumnc, bsubvmnc, lmns, iota):
     weighted = (bmnc @ tables.cosines_nyq) * jacobian
     m = jnp.arange(tables.mboz, dtype=jnp.float64)
     n = jnp.arange(tables.nboz + 1, dtype=jnp.float64) * tables.nfp
-    m_theta, n_zeta = jnp.outer(m, theta), jnp.outer(n, zeta)
+    cos_m, sin_m = _cos_sin(jnp.outer(m, theta))
+    cos_n, sin_n = _cos_sin(jnp.outer(n, zeta))
     factor = 2.0 / theta.size
     # 1/2 for the mean, 1 for the modes of one angle, 2 for those of both
     weight = (jnp.where(m > 0, 2.0, 1.0)[:, None] * jnp.where(n > 0, 2.0, 1.0)) / 2.0
     return (
-        weight * factor * ((jnp.cos(m_theta) * weighted) @ jnp.cos(n_zeta).T),
-        2.0 * factor * ((jnp.sin(m_theta) * weighted) @ jnp.sin(n_zeta).T),
+        weight * factor * ((cos_m * weighted) @ cos_n.T),
+        2.0 * factor * ((sin_m * weighted) @ sin_n.T),
     )
+
+
+@jax.custom_jvp
+def _cos_sin(angle):
+    """The cosine and the sine of the angles, each evaluated once for all the directions
+    of a derivative."""
+    return jax.lax.optimization_barrier((jnp.cos(angle), jnp.sin(angle)))
+
+
+@_cos_sin.defjvp
+def _cos_sin_jvp(primals, tangents):
+    (angle,), (angle_dot,) = primals, tangents
+    cosine, sine = _cos_sin(angle)
+    return (cosine, sine), (-sine * angle_dot, cosine * angle_dot)
+
+
+def _on_lines(cosines, sines, iota, alpha, distance):
+    """The poloidal factors of the field lines ``theta = alpha + iota distance`` and the
+    sum of ``cos(m theta) cosines + sin(m theta) sines`` over the modes ``m``, for
+    coefficients of shape (modes, points)."""
+    theta = alpha[:, None] + iota * distance[None, :]
+    m = jnp.arange(cosines.shape[0], dtype=jnp.float64)
+    cosine, sine = jax.lax.optimization_barrier(
+        (jnp.cos(m[:, None, None] * theta), jnp.sin(m[:, None, None] * theta))
+    )
+    value = jnp.einsum("mlp,mp->lp", cosine, cosines) + jnp.einsum(
+        "mlp,mp->lp", sine, sines
+    )
+    return m, cosine, sine, value
+
+
+@jax.custom_jvp
+def _along_lines(cosines, sines, iota, alpha, distance):
+    """The field strength on the field lines ``theta = alpha + iota distance``, whose
+    derivative along iota is computed once for all directions."""
+    return _on_lines(cosines, sines, iota, alpha, distance)[3]
+
+
+@_along_lines.defjvp
+def _along_lines_jvp(primals, tangents):
+    cosines, sines, iota, alpha, distance = primals
+    cosines_dot, sines_dot, iota_dot, _, _ = tangents
+    m, cosine, sine, value = _on_lines(cosines, sines, iota, alpha, distance)
+    slope = jnp.einsum("mlp,mp->lp", cosine, m[:, None] * sines) - jnp.einsum(
+        "mlp,mp->lp", sine, m[:, None] * cosines
+    )
+    tangent = (
+        slope * distance[None, :] * iota_dot
+        + jnp.einsum("mlp,mp->lp", cosine, cosines_dot)
+        + jnp.einsum("mlp,mp->lp", sine, sines_dot)
+    )
+    return value, tangent
+
+
+def _fraction_below_values(lower, span, level):
+    """The fraction of each line below each level, from its segments of shape (lines,
+    segments, 1), which start at ``lower`` and rise by ``span``."""
+    return jnp.where(
+        span > 0,
+        jnp.clip((level - lower) / jnp.where(span > 0, span, 1.0), 0.0, 1.0),
+        level > lower,
+    ).mean(axis=1)
+
+
+@jax.custom_jvp
+def _fraction_below(lower, span, level):
+    """:func:`_fraction_below_values`, whose derivative takes the segments that each
+    level crosses in two products over the segments of a line."""
+    return _fraction_below_values(lower, span, level)
+
+
+@_fraction_below.defjvp
+def _fraction_below_jvp(primals, tangents):
+    lower, span, level = primals
+    lower_dot, span_dot, _ = tangents
+    width = jnp.where(span > 0, span, 1.0)
+    rise = (level - lower) / width
+    # the derivative of jnp.clip, 1 inside and 1/2 at either end
+    slope = jnp.where(
+        span > 0,
+        jnp.where(
+            (rise > 0) & (rise < 1), 1.0, jnp.where((rise == 0) | (rise == 1), 0.5, 0.0)
+        ),
+        0.0,
+    )
+    scale = 1.0 / (width[..., 0] * span.shape[1])
+    tangent = -(
+        jnp.einsum("ljk,lj->lk", slope, scale * lower_dot[..., 0])
+        + jnp.einsum("ljk,lj->lk", slope * rise, scale * span_dot[..., 0])
+    )
+    return _fraction_below_values(lower, span, level), tangent
 
 
 def quasi_isodynamic_residuals(
@@ -202,23 +294,15 @@ def quasi_isodynamic_residuals(
     start = jnp.where(a[0, 1] < 0, 0.5 * period, 0.0)
     phi = start + period * jnp.linspace(0.0, 1.0, toroidal_points)
     alpha = 2.0 * jnp.pi * jnp.arange(field_lines) / field_lines
-    theta = alpha[:, None] + iota * (phi - start)[None, :]
-    m = jnp.arange(a.shape[0], dtype=jnp.float64)
     n = jnp.arange(a.shape[1], dtype=jnp.float64) * nfp
     cos_n, sin_n = jnp.cos(jnp.outer(n, phi)), jnp.sin(jnp.outer(n, phi))
-    strength = jnp.einsum(
-        "mlp,mp->lp", jnp.cos(m[:, None, None] * theta), a @ cos_n
-    ) + jnp.einsum("mlp,mp->lp", jnp.sin(m[:, None, None] * theta), d @ sin_n)
+    strength = _along_lines(a @ cos_n, d @ sin_n, iota, alpha, phi - start)
     strength = (strength - strength.min()) / (strength.max() - strength.min())
     lower = jnp.minimum(strength[:, :-1], strength[:, 1:])[:, :, None]
     span = jnp.abs(jnp.diff(strength, axis=1))[:, :, None]
     level = (jnp.arange(levels) + 0.5) / levels
     # the fraction of each segment of a line below each level, then of the line
-    below = jnp.where(
-        span > 0,
-        jnp.clip((level - lower) / jnp.where(span > 0, span, 1.0), 0.0, 1.0),
-        level > lower,
-    ).mean(axis=1)
+    below = _fraction_below(lower, span, level)
     spread = below - below.mean(axis=0)
     wells = 0.5 * span.sum(axis=(1, 2)) - (strength.max(axis=1) - strength.min(axis=1))
     ends = 1.0 - 0.5 * (strength[:, 0] + strength[:, -1])
