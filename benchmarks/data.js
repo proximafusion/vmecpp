@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796290727542,
+  "lastUpdate": 1796291089779,
   "repoUrl": "https://github.com/proximafusion/vmecpp",
   "entries": {
     "Benchmark": [
@@ -87494,6 +87494,162 @@ window.BENCHMARK_DATA = {
             "value": 0.004140510641295335,
             "unit": "seconds",
             "extra": "iterations: 348\ncpu: 0.0041309344540229895 seconds\nthreads: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "machineelv@gmail.com",
+            "name": "CharlesCNorton",
+            "username": "CharlesCNorton"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "61e74e1131ef92f8f55fb62a830ad20a1ef95672",
+          "message": "Key the Enzyme smoke test's cache apart from the wheel builds' (#1094)\n\n* Key the Enzyme smoke test's cache apart from the wheel builds'\n\n* Re-run the checks\n\n* Re-run the checks",
+          "timestamp": "2026-12-03T10:32:02+01:00",
+          "tree_id": "429837db0ebd3d3930236b64a43ab3ec17831e62",
+          "url": "https://github.com/proximafusion/vmecpp/commit/61e74e1131ef92f8f55fb62a830ad20a1ef95672"
+        },
+        "date": 1796291089182,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "DeAliasConstraintForce/4x4",
+            "value": 0.00002280045318396673,
+            "unit": "seconds",
+            "extra": "iterations: 59016\ncpu: 2.279952799240884e-05 seconds\nthreads: 1"
+          },
+          {
+            "name": "DeAliasConstraintForce/7x1",
+            "value": 0.00002922546331261054,
+            "unit": "seconds",
+            "extra": "iterations: 48150\ncpu: 2.92241969470405e-05 seconds\nthreads: 1"
+          },
+          {
+            "name": "DeAliasConstraintForce/12x12",
+            "value": 0.0004794142403445401,
+            "unit": "seconds",
+            "extra": "iterations: 2912\ncpu: 0.00047939085405219794 seconds\nthreads: 1"
+          },
+          {
+            "name": "DeAliasConstraintForce/16x18",
+            "value": 0.001254089150140294,
+            "unit": "seconds",
+            "extra": "iterations: 1124\ncpu: 0.0012540444492882563 seconds\nthreads: 1"
+          },
+          {
+            "name": "ToroidalFourierToReal/4x4",
+            "value": 0.00015398134375294476,
+            "unit": "seconds",
+            "extra": "iterations: 8042\ncpu: 0.00015398004986321811 seconds\nthreads: 1"
+          },
+          {
+            "name": "ToroidalForcesToFourier/4x4",
+            "value": 0.00012645031498596733,
+            "unit": "seconds",
+            "extra": "iterations: 11300\ncpu: 0.00012644548823008853 seconds\nthreads: 1"
+          },
+          {
+            "name": "ToroidalFourierToReal/6x8",
+            "value": 0.0003030609392717113,
+            "unit": "seconds",
+            "extra": "iterations: 4618\ncpu: 0.0003030540253356431 seconds\nthreads: 1"
+          },
+          {
+            "name": "ToroidalForcesToFourier/6x8",
+            "value": 0.00025347210284745416,
+            "unit": "seconds",
+            "extra": "iterations: 5523\ncpu: 0.00025346959876878524 seconds\nthreads: 1"
+          },
+          {
+            "name": "ToroidalFourierToReal/12x12",
+            "value": 0.0004840118189652761,
+            "unit": "seconds",
+            "extra": "iterations: 2880\ncpu: 0.0004839989993055556 seconds\nthreads: 1"
+          },
+          {
+            "name": "ToroidalForcesToFourier/12x12",
+            "value": 0.00039322966817522645,
+            "unit": "seconds",
+            "extra": "iterations: 3698\ncpu: 0.000393160351541374 seconds\nthreads: 1"
+          },
+          {
+            "name": "ToroidalFourierToReal/12x13",
+            "value": 0.0016468955262987652,
+            "unit": "seconds",
+            "extra": "iterations: 851\ncpu: 0.001646779054054055 seconds\nthreads: 1"
+          },
+          {
+            "name": "ToroidalForcesToFourier/12x13",
+            "value": 0.0013781247940738645,
+            "unit": "seconds",
+            "extra": "iterations: 1017\ncpu: 0.0013780455250737463 seconds\nthreads: 1"
+          },
+          {
+            "name": "LaplaceSolve/5x4",
+            "value": 0.000033525922956769024,
+            "unit": "seconds",
+            "extra": "iterations: 41289\ncpu: 3.354894831553147e-05 seconds\nthreads: 1"
+          },
+          {
+            "name": "LaplaceSolve/8x6",
+            "value": 0.00019150934760878892,
+            "unit": "seconds",
+            "extra": "iterations: 7608\ncpu: 0.00019154070793900852 seconds\nthreads: 1"
+          },
+          {
+            "name": "LaplaceSolve/12x8",
+            "value": 0.000942021184622959,
+            "unit": "seconds",
+            "extra": "iterations: 1477\ncpu: 0.0009421691035883652 seconds\nthreads: 1"
+          },
+          {
+            "name": "LaplaceDecompose/5x4",
+            "value": 0.000026335737867823934,
+            "unit": "seconds",
+            "extra": "iterations: 54035\ncpu: 2.6343213213657794e-05 seconds\nthreads: 1"
+          },
+          {
+            "name": "LaplaceDecompose/8x6",
+            "value": 0.00016321578165950058,
+            "unit": "seconds",
+            "extra": "iterations: 8609\ncpu: 0.00016322525031942745 seconds\nthreads: 1"
+          },
+          {
+            "name": "LaplaceDecompose/12x8",
+            "value": 0.0008701771979964667,
+            "unit": "seconds",
+            "extra": "iterations: 1545\ncpu: 0.0008701601851132629 seconds\nthreads: 1"
+          },
+          {
+            "name": "TransformGreensFunctionDerivative/5x4",
+            "value": 0.00023959342365450833,
+            "unit": "seconds",
+            "extra": "iterations: 5847\ncpu: 0.00023959242774072165 seconds\nthreads: 1"
+          },
+          {
+            "name": "TransformGreensFunctionDerivative/8x6",
+            "value": 0.0010377307352507062,
+            "unit": "seconds",
+            "extra": "iterations: 1358\ncpu: 0.0010377028195876277 seconds\nthreads: 1"
+          },
+          {
+            "name": "TransformGreensFunctionDerivative/12x8",
+            "value": 0.005737641795736845,
+            "unit": "seconds",
+            "extra": "iterations: 244\ncpu: 0.005737548709016393 seconds\nthreads: 1"
+          },
+          {
+            "name": "ComputeOutputQuantities/cma",
+            "value": 0.004244430137403084,
+            "unit": "seconds",
+            "extra": "iterations: 330\ncpu: 0.004238836572727273 seconds\nthreads: 1"
           }
         ]
       }
