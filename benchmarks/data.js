@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796289928972,
+  "lastUpdate": 1796290727542,
   "repoUrl": "https://github.com/proximafusion/vmecpp",
   "entries": {
     "Benchmark": [
@@ -28039,6 +28039,86 @@ window.BENCHMARK_DATA = {
           {
             "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
             "value": 0.27811935199997606,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "machineelv@gmail.com",
+            "name": "CharlesCNorton",
+            "username": "CharlesCNorton"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "61e74e1131ef92f8f55fb62a830ad20a1ef95672",
+          "message": "Key the Enzyme smoke test's cache apart from the wheel builds' (#1094)\n\n* Key the Enzyme smoke test's cache apart from the wheel builds'\n\n* Re-run the checks\n\n* Re-run the checks",
+          "timestamp": "2026-12-03T10:32:02+01:00",
+          "tree_id": "429837db0ebd3d3930236b64a43ab3ec17831e62",
+          "url": "https://github.com/proximafusion/vmecpp/commit/61e74e1131ef92f8f55fb62a830ad20a1ef95672"
+        },
+        "date": 1796290720853,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_cli_startup",
+            "value": 1.092476578799983,
+            "range": "stddev: 0.006287098601898932",
+            "unit": "seconds",
+            "extra": "rounds: 5"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_w7x",
+            "value": 2.792996660999961,
+            "range": "stddev: 0.019839547085878245",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma",
+            "value": 1.1178108976666106,
+            "range": "stddev: 0.011065870032851746",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma_6x8",
+            "value": 1.9019768900000145,
+            "range": "stddev: 0.028204542682136555",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_response_table_from_coils",
+            "value": 0.6262184113333357,
+            "range": "stddev: 0.010316886017397548",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_free_boundary",
+            "value": 6.831140214333307,
+            "range": "stddev: 0.02253973763727807",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_adjoint_gradient",
+            "value": 2.345292056000062,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
+            "value": 0.28730906500004494,
             "range": "stddev: 0",
             "unit": "seconds",
             "extra": "rounds: 1"
