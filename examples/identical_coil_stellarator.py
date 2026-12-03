@@ -19,55 +19,55 @@ NFP = 3
 # in m from the centre. U_COS, U_SIN, V_COS, V_SIN, W_COS and W_SIN hold the Fourier
 # coefficients of u, v and w for m = 1..2.
 U_COS = (
-    1.137194506,
-    -0.122092162,
+    1.083547051,
+    -0.108854327,
 )
 U_SIN = (
-    0.019475565,
-    -0.126912327,
+    -0.044634313,
+    -0.072626961,
 )
 V_COS = (
-    0.493458709,
-    0.212523139,
+    0.470930054,
+    0.210399121,
 )
 V_SIN = (
-    1.138719097,
-    -0.095920674,
+    1.140372630,
+    -0.069783932,
 )
 W_COS = (
-    -0.561486873,
-    -0.144649965,
+    -0.565145439,
+    -0.146250069,
 )
 W_SIN = (
-    -0.182175598,
-    0.308280292,
+    -0.224132286,
+    0.317535175,
 )
 CURRENT = 1.0e6  # coil current magnitude in A
 # Centres in m of the 4 coils in the first half of a field period.
 CENTRES = np.array(
     [
-        [4.988914085952, 0.498684610131, 0.176127687571],
-        [4.455382430224, 1.485898283380, 0.536872574463],
-        [3.488831553730, 2.163269623891, 0.516330257310],
-        [2.253567559890, 2.719818115198, 0.109933978399],
+        [4.977417777701, 0.484238903971, 0.189279737042],
+        [4.406465250869, 1.487647145851, 0.550679083586],
+        [3.387951043452, 2.115664904447, 0.488852736311],
+        [2.195557471029, 2.673907917776, 0.135578747437],
     ]
 )
 # Unit normals of the same coils.
 NORMALS = np.array(
     [
-        [-0.178700754526, 0.744285882392, 0.643509569163],
-        [-0.783065991535, 0.496705089811, 0.374288266790],
-        [-0.981022655128, 0.193304082087, -0.015102383043],
-        [-0.971064434299, 0.130540151686, -0.199982832354],
+        [-0.159299093385, 0.718716556532, 0.676808917061],
+        [-0.798871384805, 0.470731310243, 0.374454996091],
+        [-0.984354235875, 0.174696705594, 0.022973884529],
+        [-0.981560354063, 0.128671166483, -0.141361247331],
     ]
 )
 # Unit vectors in the planes of the same coils along which t = 0.
 AXES = np.array(
     [
-        [0.648680404999, 0.580885167914, -0.491717554972],
-        [0.464625051051, 0.867258805329, -0.178845538148],
-        [0.190683966226, 0.975967086998, 0.105488720351],
-        [0.039327887706, 0.913364510062, 0.405238928297],
+        [0.700574334310, 0.565324001235, -0.435435845715],
+        [0.425981746265, 0.882276467401, -0.200319212558],
+        [0.176067701389, 0.980281593987, 0.089711543398],
+        [0.057718621017, 0.904507890567, 0.422532882377],
     ]
 )
 PRESSURES = (8000.0, 16000.0, 24000.0)  # p_0 in Pa of the profile p_0 (1 - s)
@@ -93,7 +93,7 @@ class Interior:
         return 2.0 * np.pi / self.nfp
 
 
-DESIGN = Interior(nfp=NFP, axis=(4.87, 4.99), planes=48, offset=0.104, mpol=12, ntor=20)
+DESIGN = Interior(nfp=NFP, axis=(4.83, 4.95), planes=48, offset=0.101, mpol=12, ntor=20)
 # W7-X in the standard configuration. Its boundary lies inside the 5/5 islands.
 W7X = Interior(nfp=5, axis=(5.90, 6.00), planes=48, offset=0.22, mpol=12, ntor=12)
 
@@ -254,8 +254,18 @@ def flux_surface(interior, lines, r_axis, periods=120, harmonics=10):
     # The angle about the axis in the planes a period apart gives a first estimate. A
     # scan around it and a bounded search refine it.
     first = plane == 0
-    angle = np.unwrap(np.arctan2(z[first], r[first] - r_axis))
+    r0, z0 = r[first], z[first]
+    angle = np.unwrap(np.arctan2(z0, r0 - r_axis))
     iota0 = (angle[-1] - angle[0]) / phi[first][-1]
+    box = np.unwrap(
+        np.arctan2(
+            (z0 - 0.5 * (z0.max() + z0.min())) / np.ptp(z0),
+            (r0 - 0.5 * (r0.max() + r0.min())) / np.ptp(r0),
+        )
+    )
+    iota_box = (box[-1] - box[0]) / phi[first][-1]
+    if abs(iota0 - iota_box) >= 0.02 and fit(iota_box, 4)[1] < fit(iota0, 4)[1]:
+        iota0 = iota_box
     scan = iota0 + np.linspace(-0.02, 0.02, 41)
     best = int(np.argmin([fit(x, 4)[1] for x in scan]))
     step = scan[1] - scan[0]
@@ -529,7 +539,7 @@ def main():
         f"{len(every)} coils of semi-axes {U_COS[0]:.3f} m and {V_SIN[0]:.3f} m: "
         "magnetic axis through R = "
         f"{k['r_axis']:.5f} m on the midplane of phi = 0 with iota "
-        f"{k['iota_axis']:.4f} on it, boundary traced from 10.4 cm outboard "
+        f"{k['iota_axis']:.4f} on it, boundary traced from 10.1 cm outboard "
         f"of it with iota {abs(k['iota_surface']):.4f}, fitted within "
         f"{k['misfit']:.1e} m"
     )
