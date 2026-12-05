@@ -407,17 +407,8 @@ void IdealMhdModel::setFromINDATA(
 }
 
 void IdealMhdModel::evalFResInvar(const Eigen::Vector3d& localFResInvar) {
-#ifdef _OPENMP
-#pragma omp single
-#endif  // _OPENMP
-  {
-    m_fc_.fResInvar[0] = 0.0;
-    m_fc_.fResInvar[1] = 0.0;
-    m_fc_.fResInvar[2] = 0.0;
-  }
-
-  // the barrier inside also protects writes to m_fc.fsqz, which is read before
-  // this call
+  // SumOverThreads zeroes m_fc_.fResInvar inside its own single after the
+  // barrier, which also protects writes to m_fc_.fsqz read before this call.
   SumOverThreads(localFResInvar.data(), 3, r_.get_thread_id(),
                  r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
                  m_fc_.fResInvar.data());
@@ -439,15 +430,6 @@ void IdealMhdModel::evalFResInvar(const Eigen::Vector3d& localFResInvar) {
 }
 
 void IdealMhdModel::evalFResPrecd(const Eigen::Vector3d& localFResPrecd) {
-#ifdef _OPENMP
-#pragma omp single
-#endif  // _OPENMP
-  {
-    m_fc_.fResPrecd[0] = 0.0;
-    m_fc_.fResPrecd[1] = 0.0;
-    m_fc_.fResPrecd[2] = 0.0;
-  }
-
   SumOverThreads(localFResPrecd.data(), 3, r_.get_thread_id(),
                  r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
                  m_fc_.fResPrecd.data());
@@ -1903,30 +1885,26 @@ void IdealMhdModel::pressureAndEnergies() {
   // --> could introduce signOfJacobian, but abs() does the job here as well
   localMagneticEnergy = fabs(localMagneticEnergy) * m_fc_.deltaS;
 
+  // Fuse both energy sums into one width-2 pass. SumOverThreads sums element i
+  // over t = 0 .. num_threads-1 in thread order, matching two consecutive
+  // width-1 calls bit-for-bit while using two barriers instead of four.
+  const double localEnergies[2] = {localThermalEnergy, localMagneticEnergy};
+  double* const energyTotals = m_h_.thread_reduce_totals.data();
+  SumOverThreads(localEnergies, 2, r_.get_thread_id(), r_.get_num_threads(),
+                 m_h_.thread_reduce_slots.data(), energyTotals);
+
 #ifdef _OPENMP
 #pragma omp single
 #endif  // _OPENMP
   {
-    m_h_.thermalEnergy = 0.0;
-    m_h_.magneticEnergy = 0.0;
+    m_h_.thermalEnergy = energyTotals[0];
+    m_h_.magneticEnergy = energyTotals[1];
+    // compute MHD energy from individual volume integrals
+    m_h_.mhdEnergy =
+        m_h_.magneticEnergy + m_h_.thermalEnergy / (adiabaticIndex - 1.0);
   }
-
-  SumOverThreads(&localThermalEnergy, 1, r_.get_thread_id(),
-                 r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
-                 &m_h_.thermalEnergy);
-  SumOverThreads(&localMagneticEnergy, 1, r_.get_thread_id(),
-                 r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
-                 &m_h_.magneticEnergy);
-
-#ifdef _OPENMP
-#pragma omp single
-#endif  // _OPENMP
-  // compute MHD energy from individual volume integrals
-  m_h_.mhdEnergy =
-      m_h_.magneticEnergy + m_h_.thermalEnergy / (adiabaticIndex - 1.0);
-#ifdef _OPENMP
-#pragma omp barrier
-#endif  // _OPENMP
+  // No trailing barrier: the blocking 'omp single' above ends with an implicit
+  // barrier that publishes thermalEnergy, magneticEnergy and mhdEnergy.
 }
 
 // COMPUTE AVERAGE FORCE BALANCE AND TOROIDAL/POLOIDAL CURRENTS
@@ -2033,37 +2011,26 @@ void IdealMhdModel::computeForceNorms(const FourierGeometry& decomposed_x) {
   double localForceNorm1 =
       decomposed_x.rzNorm(false, nsMinHere, r_.nsMaxFIncludingLcfs);
 
-#ifdef _OPENMP
-#pragma omp single
-#endif  // _OPENMP
-  {
-    // re-use target array elements for global accumulation
-    m_h_.fNormRZ = 0.0;
-    m_h_.fNormL = 0.0;
-    m_h_.fNorm1 = 0.0;
-  }
-
-  SumOverThreads(&localForceNormSumRZ, 1, r_.get_thread_id(),
-                 r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
-                 &m_h_.fNormRZ);
-  SumOverThreads(&localForceNormSumL, 1, r_.get_thread_id(),
-                 r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
-                 &m_h_.fNormL);
-  SumOverThreads(&localForceNorm1, 1, r_.get_thread_id(), r_.get_num_threads(),
-                 m_h_.thread_reduce_slots.data(), &m_h_.fNorm1);
+  // Fuse the three force-norm sums into one width-3 pass: same per-element
+  // thread addition order as three consecutive width-1 calls, using two
+  // barriers instead of six.
+  const double localNorms[3] = {localForceNormSumRZ, localForceNormSumL,
+                                localForceNorm1};
+  double* const normTotals = m_h_.thread_reduce_totals.data();
+  SumOverThreads(localNorms, 3, r_.get_thread_id(), r_.get_num_threads(),
+                 m_h_.thread_reduce_slots.data(), normTotals);
 
 #ifdef _OPENMP
 #pragma omp single
 #endif  // _OPENMP
   {
-    m_h_.fNormRZ = 1.0 / (m_h_.fNormRZ * energyDensity * energyDensity);
+    m_h_.fNormRZ = 1.0 / (normTotals[0] * energyDensity * energyDensity);
     m_h_.fNormL =
-        1.0 / (m_h_.fNormL * constants_.lamscale * constants_.lamscale);
-    m_h_.fNorm1 = 1.0 / m_h_.fNorm1;
+        1.0 / (normTotals[1] * constants_.lamscale * constants_.lamscale);
+    m_h_.fNorm1 = 1.0 / normTotals[2];
   }
-#ifdef _OPENMP
-#pragma omp barrier
-#endif  // _OPENMP
+  // No trailing barrier: the blocking 'omp single' above ends with an implicit
+  // barrier that publishes fNormRZ, fNormL and fNorm1.
 }
 
 void IdealMhdModel::computeMHDForces() {

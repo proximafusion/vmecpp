@@ -576,9 +576,8 @@ void LaplaceSolver::BuildMatrix() {
       matrixShare[(mn0 + mnpd) + (mn0 + mnpd) * stride] += 0.5;
     }
   }
-#ifdef _OPENMP
-#pragma omp barrier
-#endif  // _OPENMP
+  // No explicit barrier: the blocking 'omp single' above ends with an implicit
+  // barrier publishing matrixShare to the team.
 }  // BuildMatrix
 
 void LaplaceSolver::DecomposeMatrix() {
@@ -646,9 +645,8 @@ void LaplaceSolver::SolveForPotential(
     const Eigen::VectorXd solution = lu_decomposition_->solve(rhs);
     Eigen::Map<Eigen::VectorXd>(bvecShare.data(), mnpd_dim) = solution;
   }
-#ifdef _OPENMP
-#pragma omp barrier
-#endif  // _OPENMP
+  // No explicit barrier: the blocking 'omp single' above ends with an implicit
+  // barrier publishing bvecShare to the team.
 }
 
 }  // namespace vmecpp

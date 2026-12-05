@@ -110,9 +110,8 @@ absl::StatusOr<bool> Nestor::update(
 #pragma omp single
 #endif  // _OPENMP
     ls_.DecomposeMatrix();
-#ifdef _OPENMP
-#pragma omp barrier
-#endif  // _OPENMP
+    // No explicit barrier: the blocking 'omp single' above ends with an
+    // implicit barrier publishing the LU decomposition.
   }  // fullUpdate
 
   // virtual checkpoint, if maximum_iterations before next full Nestor update
@@ -198,18 +197,28 @@ absl::StatusOr<bool> Nestor::update(
   }
   local_bSubUVac *= signOfJacobian * 2.0 * M_PI;
 
+  // Fuse both surface integrals into one width-2 fold using the tail of
+  // reduce_slots_ for the 2-element totals when capacity permits.
+  const int num_threads = tp_.get_num_threads();
+  const int thread_id = tp_.get_thread_id();
+  if (static_cast<int>(reduce_slots_.size()) >= 2 * num_threads + 2) {
+    const double local_bsub[2] = {local_bSubUVac, local_bSubVVac};
+    double* const bsub_totals = reduce_slots_.data() + 2 * num_threads;
+    SumOverThreads(local_bsub, 2, thread_id, num_threads, reduce_slots_.data(),
+                   bsub_totals);
 #ifdef _OPENMP
 #pragma omp single
 #endif  // _OPENMP
-  {
-    *bSubUVac = 0.0;
-    *bSubVVac = 0.0;
+    {
+      *bSubUVac = bsub_totals[0];
+      *bSubVVac = bsub_totals[1];
+    }
+  } else {
+    SumOverThreads(&local_bSubUVac, 1, thread_id, num_threads,
+                   reduce_slots_.data(), bSubUVac);
+    SumOverThreads(&local_bSubVVac, 1, thread_id, num_threads,
+                   reduce_slots_.data(), bSubVVac);
   }
-
-  SumOverThreads(&local_bSubUVac, 1, tp_.get_thread_id(), tp_.get_num_threads(),
-                 reduce_slots_.data(), bSubUVac);
-  SumOverThreads(&local_bSubVVac, 1, tp_.get_thread_id(), tp_.get_num_threads(),
-                 reduce_slots_.data(), bSubVVac);
 
   // compute magnetic pressure from co- and contravariant B_vac components
   for (int kl = tp_.ztMin; kl < tp_.ztMax; ++kl) {
@@ -251,12 +260,9 @@ absl::StatusOr<bool> Nestor::update(
     return true;
   }
 
-#ifdef _OPENMP
-#pragma omp barrier
-#endif  // _OPENMP
-
-  // TODO(jons): could move bSubUVac, bSubVVac collection here to spare on
-  // barrier
+  // No closing barrier: writes above are thread-local slices or published by
+  // SumOverThreads' implicit single barrier, and IdealMhdModel::update
+  // synchronizes the team immediately after update() returns.
 
   // All collective regions are done, so it is safe to report now.
   if (!external_field_status.ok()) {
