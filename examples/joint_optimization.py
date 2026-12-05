@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: 2024-present Proxima Fusion GmbH <info@proximafusion.com>
 #
 # SPDX-License-Identifier: MIT
-"""Quasi-axisymmetry from a rotating ellipse by vmecpp.joint and by the nested baseline.
+"""Quasi-axisymmetry from a rotating ellipse by vmecpp.joint and by the nested baseline,
+with the aspect ratio and the mean iota held as constraints.
 
 A cold, fully converged run read by SIMSOPT checks each result.
 """
@@ -24,9 +25,6 @@ from vmecpp.joint import QuasisymmetryProblem, converged_input, optimize
 jax.config.update("jax_enable_x64", True)
 
 CTH_LIKE = Path(__file__).parent / "data" / "cth_like_fixed_bdy.json"
-
-CONSTRAINT_TOLERANCE = 1.0e-3
-"""Largest miss of the aspect ratio or the mean iota that counts as met."""
 
 
 def rotating_ellipse(mpol: int, ntor: int, ns: int, nfp: int = 2) -> vmecpp.VmecInput:
@@ -65,7 +63,8 @@ def in_processes(run, cases, processes: int) -> None:
 
 
 def check(problem: QuasisymmetryProblem, boundary: np.ndarray) -> str:
-    """The QS error, the targets and any unmet constraint of a cold run."""
+    """The QS error, the aspect ratio and the mean iota of a cold run, with the miss of
+    each constraint."""
     wout = vmecpp.run(
         converged_input(problem, boundary, pin_gauge=True),
         verbose=False,
@@ -81,15 +80,11 @@ def check(problem: QuasisymmetryProblem, boundary: np.ndarray) -> str:
             helicity_n=problem.helicity_n,
         ).total()
     mean_iota = float(np.mean(np.asarray(wout.iotas)[1:]))
-    misses = {
-        "aspect": wout.aspect - problem.aspect,
-        "mean iota": mean_iota - problem.mean_iota,
-    }
-    unmet = [name for name, miss in misses.items() if abs(miss) > CONSTRAINT_TOLERANCE]
     return (
-        f"  converged run: force residual {max(wout.fsqr, wout.fsqz, wout.fsql):.1e},"
-        f" QS {quasisymmetry:.3e}, aspect {wout.aspect:.5f},"
-        f" mean iota {mean_iota:.5f}, unmet constraints: {', '.join(unmet) or 'none'}"
+        f"  converged run on {wout.ns} surfaces: force residual"
+        f" {max(wout.fsqr, wout.fsqz, wout.fsql):.1e}, QS {quasisymmetry:.3e},"
+        f" aspect {wout.aspect:.6f} ({wout.aspect - problem.aspect:+.1e}),"
+        f" mean iota {mean_iota:.6f} ({mean_iota - problem.mean_iota:+.1e})"
     )
 
 
@@ -105,10 +100,16 @@ def run(name: str, nested: bool, workers: int, args: argparse.Namespace) -> list
         mean_iota=args.iota,
         max_mode=max(args.stages),
         workers=workers,
+        targets=args.targets,
     )
     lines: list[str] = []
     result = optimize(
-        problem, tuple(args.stages), nested=nested, margin=args.margin, log=lines.append
+        problem,
+        tuple(args.stages),
+        nested=nested,
+        margin=args.margin,
+        constraint_tolerance=args.constraint_tolerance,
+        log=lines.append,
     )
     costs = problem.costs
     lines.append(
@@ -117,7 +118,15 @@ def run(name: str, nested: bool, workers: int, args: argparse.Namespace) -> list
         f" {costs.solve_seconds:.1f} s and {costs.assemblies} assemblies"
         f" {costs.assembly_seconds:.1f} s"
     )
+    if not args.targets:
+        aspect, mean_iota = result.evaluation.constraints
+        lines.append(
+            f"  constraints: aspect {aspect:.8f}, mean iota {mean_iota:.8f},"
+            f" {sum(stage.shift_updates for stage in result.stages)} shift updates"
+        )
     lines.append(check(problem, result.boundary))
+    if args.save is not None:
+        np.save(f"{args.save}_{name}.npy", result.boundary)
     return lines
 
 
@@ -132,6 +141,17 @@ def main() -> None:
     parser.add_argument("--iota", type=float, default=0.42)
     parser.add_argument("--pressure", type=float, default=0.0, help="on axis")
     parser.add_argument(
+        "--constraint-tolerance",
+        type=float,
+        default=1.0e-6,
+        help="move of a shift, relative to its bound, at which the constraints hold",
+    )
+    parser.add_argument(
+        "--targets",
+        action="store_true",
+        help="the aspect ratio and the mean iota as residuals of unit weight",
+    )
+    parser.add_argument(
         "--margin",
         type=int,
         default=None,
@@ -142,6 +162,11 @@ def main() -> None:
         type=int,
         default=2,
         help="runs at a time, which share the processors; 1 gives each all of them",
+    )
+    parser.add_argument(
+        "--save",
+        default=None,
+        help="prefix of the files that hold the final boundary of each method",
     )
     args = parser.parse_args()
     workers = max(1, (os.cpu_count() or 1) // args.processes)
