@@ -14,7 +14,7 @@ result = optimize(problem, stages=(1, 2, 3))
 result.evaluation.constraints, result.multipliers
 ```
 
-`examples/joint_optimization.py` runs a problem by both methods and checks each final boundary with a cold run read by SIMSOPT.
+`examples/joint_optimization.py` runs a problem by SIMSOPT's finite-difference `LeastSquaresProblem` (`simsopt`), by the implicit-derivative nested baseline (`nested`) and by `vmecpp.joint` (`joint`). A cold run read by SIMSOPT checks each final boundary, and `--methods` selects a subset of the methods.
 
 | Problem | Options |
 |---|---|

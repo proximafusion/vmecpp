@@ -2775,12 +2775,27 @@ void IdealMhdModel::applyExactForceJacobian(const double* geomP,
                                             FourierForces& m_physical_f,
                                             FourierForces& m_decomposed_hv,
                                             bool fix_m1_gauge) {
-  LocalForceComposition comp = makeLocalForceComposition(geom_stride);
-  const int nForce = comp.force_stride;
+  constexpr int kExactForceTile = 13;
+  const LocalForceComposition full = makeLocalForceComposition(geom_stride);
+  const int nZnT = full.nZnT;
+  const bool tiled = r_.nsMinF == 0 && r_.nsMinF1 == 0 &&
+                     r_.nsMaxFIncludingLcfs == m_fc_.ns &&
+                     m_fc_.ns > kExactForceTile;
+  LocalForceComposition sizing = full;
+  if (tiled) {
+    const int max_surfaces = kExactForceTile + 1;
+    sizing.nsMinF = 0;
+    sizing.nsMinH = 0;
+    sizing.nsMaxH = std::min(m_fc_.ns - 1, max_surfaces);
+    sizing.nsMaxF = std::min(r_.nsMaxF, max_surfaces);
+    sizing.nsMaxFIncludingLcfs = max_surfaces;
+    sizing.force_stride = max_surfaces * nZnT;
+  }
 
-  const std::size_t nWork = static_cast<std::size_t>(LocalForceWorkSize(comp));
+  const std::size_t nWork =
+      static_cast<std::size_t>(LocalForceWorkSize(sizing));
   const std::size_t nForceTotal =
-      static_cast<std::size_t>(kLocalForceBlocks) * nForce;
+      static_cast<std::size_t>(kLocalForceBlocks) * sizing.force_stride;
   if (exact_work_.size() != nWork || exact_force_.size() != nForceTotal) {
     exact_work_.assign(nWork, 0.0);
     exact_dwork_.assign(nWork, 0.0);
@@ -2788,39 +2803,71 @@ void IdealMhdModel::applyExactForceJacobian(const double* geomP,
     exact_dforce_.assign(nForceTotal, 0.0);
   }
 
-  // single nonlinear forward pass: J_g . (T v)
-  ExactForceDensityJvp(geomP, dgeom, exact_work_.data(), exact_dwork_.data(),
-                       exact_force_.data(), exact_dforce_.data(), &comp);
-
-  // scatter the force-density tangent into the real-space force members
-  auto put = [&](int block, Eigen::VectorXd& dst) {
-    const int n = static_cast<int>(dst.size());
-    for (int i = 0; i < n; ++i) {
-      dst[i] = exact_dforce_[block * nForce + i];
+  auto scatter_tile = [&](int s0, int s1, int nForce) {
+    auto put = [&](int block, Eigen::VectorXd& dst) {
+      const int start = s0 * nZnT;
+      const int end = std::min(static_cast<int>(dst.size()), s1 * nZnT);
+      for (int i = start; i < end; ++i) {
+        dst[i] = exact_dforce_[block * nForce + (i - start)];
+      }
+    };
+    put(0, armn_e);
+    put(1, armn_o);
+    put(2, azmn_e);
+    put(3, azmn_o);
+    put(4, brmn_e);
+    put(5, brmn_o);
+    put(6, bzmn_e);
+    put(7, bzmn_o);
+    put(12, blmn_e);
+    put(13, blmn_o);
+    if (s_.lthreed) {
+      put(8, crmn_e);
+      put(9, crmn_o);
+      put(10, czmn_e);
+      put(11, czmn_o);
+      put(14, clmn_e);
+      put(15, clmn_o);
     }
+    put(16, frcon_e);
+    put(17, frcon_o);
+    put(18, fzcon_e);
+    put(19, fzcon_o);
   };
-  put(0, armn_e);
-  put(1, armn_o);
-  put(2, azmn_e);
-  put(3, azmn_o);
-  put(4, brmn_e);
-  put(5, brmn_o);
-  put(6, bzmn_e);
-  put(7, bzmn_o);
-  put(12, blmn_e);
-  put(13, blmn_o);
-  if (s_.lthreed) {
-    put(8, crmn_e);
-    put(9, crmn_o);
-    put(10, czmn_e);
-    put(11, czmn_o);
-    put(14, clmn_e);
-    put(15, clmn_o);
+
+  if (!tiled) {
+    ExactForceDensityJvp(geomP, dgeom, exact_work_.data(), exact_dwork_.data(),
+                         exact_force_.data(), exact_dforce_.data(), &full);
+    scatter_tile(0, full.nsMaxFIncludingLcfs - full.nsMinF, full.force_stride);
+  } else {
+    for (int s0 = 0; s0 < m_fc_.ns; s0 += kExactForceTile) {
+      int s1 = std::min(m_fc_.ns, s0 + kExactForceTile);
+      if (m_fc_.ns - s1 == 1) {
+        s1 = m_fc_.ns;
+      }
+      LocalForceComposition sub = full;
+      sub.nsMinF = s0;
+      sub.nsMinH = std::max(0, s0 - 1);
+      sub.nsMaxH = std::min(m_fc_.ns - 1, s1);
+      sub.jMaxRZ = std::min(full.jMaxRZ, s1);
+      sub.nsMaxF = std::min(r_.nsMaxF, s1);
+      sub.nsMaxFIncludingLcfs = s1;
+      sub.force_stride = (s1 - s0) * nZnT;
+      sub.rcon_offset = s0 * nZnT;
+      sub.lcfs_offset = (m_fc_.ns - 1) * nZnT;
+      sub.sqrtSH = m_p_.sqrtSH.data() + sub.nsMinH;
+      sub.chipH = m_p_.chipH.data() + sub.nsMinH;
+      sub.presH = m_p_.presH.data() + sub.nsMinH;
+      sub.currH = m_p_.currH.data() + sub.nsMinH;
+      ExactForceDensityJvp(geomP, dgeom, exact_work_.data(),
+                           exact_dwork_.data(), exact_force_.data(),
+                           exact_dforce_.data(), &sub);
+      scatter_tile(s0, s1, sub.force_stride);
+      if (s1 == m_fc_.ns) {
+        break;
+      }
+    }
   }
-  put(16, frcon_e);
-  put(17, frcon_o);
-  put(18, fzcon_e);
-  put(19, fzcon_o);
 
   // linear forward transform and preconditioner decomposition, mirroring the
   // tail of update()

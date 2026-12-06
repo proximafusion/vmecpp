@@ -1,11 +1,8 @@
 # SPDX-FileCopyrightText: 2024-present Proxima Fusion GmbH <info@proximafusion.com>
 #
 # SPDX-License-Identifier: MIT
-"""The constraints and bounds of vmecpp.joint against the conditions of a constrained
-minimum, on least-squares problems of a step and on converged equilibria."""
-
-import sys
-from pathlib import Path
+"""The constraints and bounds of vmecpp.joint against constrained optimality
+conditions."""
 
 import jax
 import jax.numpy as jnp
@@ -34,9 +31,6 @@ from vmecpp.joint import (
     optimize,
 )
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
-from joint_optimization import rotating_ellipse  # type: ignore
-
 jax.config.update("jax_enable_x64", True)
 
 
@@ -50,7 +44,7 @@ class Three(JointProblem):
         return jnp.zeros(3)
 
 
-def _three(**bounds) -> Three:
+def _three(rotating_ellipse, **bounds) -> Three:
     return Three(rotating_ellipse(4, 4, 17), max_mode=1, **bounds)
 
 
@@ -66,8 +60,7 @@ def _step_problem(problem, constraints, seed=0):
 
 
 def _model(problem, point, jacobian, ridge, delta) -> float:
-    """The merit of the linearized residuals and constraints after a step, with its
-    damping."""
+    """The damped merit of the linearized residuals and constraints after a step."""
     penalized = problem._penalized(point.raw + jacobian @ delta)
     return float(penalized @ penalized + ridge @ delta**2)
 
@@ -105,11 +98,13 @@ STEP_CASES = {
 
 @pytest.mark.parametrize("name", STEP_CASES)
 @pytest.mark.parametrize("damping", [1.0e-3, 1.0])
-def test_a_step_minimizes_the_linearized_merit(name: str, damping: float) -> None:
+def test_a_step_minimizes_the_linearized_merit(
+    rotating_ellipse, name: str, damping: float
+) -> None:
     """No coefficient has a slope of the merit of the linearized problem left, and the
     predicted drop is that of this merit."""
     bounds, constraints = STEP_CASES[name]
-    problem = _three(weights=[1.0, 3.0, 0.5], **bounds)
+    problem = _three(rotating_ellipse, weights=[1.0, 3.0, 0.5], **bounds)
     problem.shifts.values[:] = [0.05, -0.02, 0.0]
     keys, jacobian, point = _step_problem(problem, np.asarray(constraints))
     delta, predicted = _bounded_step(problem, point, keys, jacobian, damping)
@@ -124,8 +119,10 @@ def test_a_step_minimizes_the_linearized_merit(name: str, damping: float) -> Non
     assert predicted > 0.0
 
 
-def test_a_step_without_active_constraints_is_the_damped_normal_step() -> None:
-    problem = _three(**WIDE)
+def test_a_step_without_active_constraints_is_the_damped_normal_step(
+    rotating_ellipse,
+) -> None:
+    problem = _three(rotating_ellipse, **WIDE)
     keys, jacobian, point = _step_problem(problem, np.asarray([0.3, -0.2, 0.1]))
     delta, _ = _bounded_step(problem, point, keys, jacobian, 1.0e-2)
     rows = jacobian[:12]
@@ -137,10 +134,13 @@ def test_a_step_without_active_constraints_is_the_damped_normal_step() -> None:
     )
 
 
-def test_a_step_stays_within_the_bounds_of_the_coefficients() -> None:
-    """A coefficient the free step would take past its bound ends on it, with the merit
-    still falling towards the bound, and the others have no slope left."""
-    free = _three(**WIDE)
+def test_a_step_stays_within_the_bounds_of_the_coefficients(rotating_ellipse) -> None:
+    """A coefficient that the free step would take past its bound ends on the bound.
+
+    The merit still falls towards that bound, and the other coefficients have zero
+    slope.
+    """
+    free = _three(rotating_ellipse, **WIDE)
     keys, jacobian, point = _step_problem(free, np.zeros(3))
     step, _ = _bounded_step(free, point, keys, jacobian, 1.0e-3)
     held = int(np.argmax(np.abs(step)))
@@ -148,7 +148,9 @@ def test_a_step_stays_within_the_bounds_of_the_coefficients() -> None:
     upper = np.full(free.boundary0.shape, np.inf)
     side = upper if step[held] > 0.0 else lower
     side[keys[held]] = free.boundary0[keys[held]] + 0.25 * step[held]
-    bounded = _three(**WIDE, boundary_lower=lower, boundary_upper=upper)
+    bounded = _three(
+        rotating_ellipse, **WIDE, boundary_lower=lower, boundary_upper=upper
+    )
     delta, predicted = _bounded_step(bounded, point, keys, jacobian, 1.0e-3)
     np.testing.assert_allclose(delta[held], 0.25 * step[held], rtol=1.0e-12)
     ridge = _ridge(bounded, point, jacobian, 1.0e-3)
@@ -159,9 +161,14 @@ def test_a_step_stays_within_the_bounds_of_the_coefficients() -> None:
     assert 0.0 < predicted < _bounded_step(free, point, keys, jacobian, 1.0e-3)[1]
 
 
-def test_a_constraint_is_the_weighted_distance_of_its_shifted_value() -> None:
+def test_a_constraint_is_the_weighted_distance_of_its_shifted_value(
+    rotating_ellipse,
+) -> None:
     problem = _three(
-        lower=[-1.0, 0.0, 2.0], upper=[1.0, np.inf, 2.0], weights=[1, 2, 3]
+        rotating_ellipse,
+        lower=[-1.0, 0.0, 2.0],
+        upper=[1.0, np.inf, 2.0],
+        weights=[1, 2, 3],
     )
     problem.shifts.values[:] = [0.5, -0.25, 0.1]
     raw = np.asarray([7.0, 0.75, 0.125, 2.5])
@@ -174,10 +181,10 @@ def test_a_constraint_is_the_weighted_distance_of_its_shifted_value() -> None:
     np.testing.assert_allclose(problem.multipliers(), [1.0, -2.0, 1.8])
 
 
-def test_the_scale_of_a_drop_leaves_out_the_shifts() -> None:
+def test_the_scale_of_a_drop_leaves_out_the_shifts(rotating_ellipse) -> None:
     """A constraint on its bound adds the square of its weighted shift to the merit and
     nothing to the scale that a drop is measured against."""
-    problem = _three(upper=[1.0, 1.0, 1.0], weights=[1, 2, 3])
+    problem = _three(rotating_ellipse, upper=[1.0, 1.0, 1.0], weights=[1, 2, 3])
     problem.shifts.values[:] = [0.5, 0.0, 0.0]
     raw = np.asarray([7.0, 1.0, 1.25, 0.5])
     point = _Point(problem.boundary0, np.zeros(1), **_penalized(problem, raw, raw))
@@ -189,8 +196,10 @@ def test_the_scale_of_a_drop_leaves_out_the_shifts() -> None:
     np.testing.assert_allclose(moved.size, point.size)
 
 
-def test_a_shift_moves_to_the_distance_of_its_shifted_constraint() -> None:
-    problem = _three(lower=[-1.0, 0.0, 2.0], upper=[1.0, np.inf, 2.0])
+def test_a_shift_moves_to_the_distance_of_its_shifted_constraint(
+    rotating_ellipse,
+) -> None:
+    problem = _three(rotating_ellipse, lower=[-1.0, 0.0, 2.0], upper=[1.0, np.inf, 2.0])
     values = np.asarray([1.25, 0.5, 1.75])
     # within the tolerance of 0.3 times the size of the bounds nothing moves
     assert problem.shift(values, 0.3) is None
@@ -198,7 +207,7 @@ def test_a_shift_moves_to_the_distance_of_its_shifted_constraint() -> None:
     slow = problem.shift(values, 1.0e-4)
     np.testing.assert_allclose(problem.shifts.values, [0.25, 0.0, -0.25])
     np.testing.assert_array_equal(slow, [False, False, False])
-    # the first constraint has come to a fifth of its distance, the third to a half
+    # the first constraint is at a fifth of its distance and the third is at a half
     slow = problem.shift(np.asarray([1.05, 0.5, 1.875]), 1.0e-4)
     np.testing.assert_allclose(problem.shifts.values, [0.3, 0.0, -0.375])
     np.testing.assert_array_equal(slow, [False, False, True])
@@ -208,10 +217,12 @@ def test_a_shift_moves_to_the_distance_of_its_shifted_constraint() -> None:
     np.testing.assert_allclose(problem.multipliers(), before)
 
 
-def test_a_stalled_stage_stiffens_a_constraint_that_its_steps_do_not_resolve() -> None:
-    """Of two constraints as far outside their bounds, the one whose weighted distance
-    is smaller than the residuals takes ten times its weight at the same multiplier."""
-    problem = _three(upper=[1.0, 1.0, 1.0], weights=[1.0, 100.0, 1.0])
+def test_a_stalled_stage_stiffens_a_constraint_that_its_steps_do_not_resolve(
+    rotating_ellipse,
+) -> None:
+    """When two constraints have equal violation, the one whose weighted violation is
+    smaller than the residuals takes ten times its weight at the same multiplier."""
+    problem = _three(rotating_ellipse, upper=[1.0, 1.0, 1.0], weights=[1.0, 100.0, 1.0])
     raw = np.asarray([7.0, 1.5, 1.5, 0.5])
     point = _Point(problem.boundary0, np.zeros(1), **_penalized(problem, raw, raw))
     iterate, end = _Iterate(point, 1.0e-12), Stage(1)
@@ -225,11 +236,15 @@ def test_a_stalled_stage_stiffens_a_constraint_that_its_steps_do_not_resolve() -
     assert end.shift_updates == 1
 
 
-def test_a_balanced_weight_gives_a_constraint_the_stiffness_of_the_residuals() -> None:
-    """Each weight makes the curvature of its constraint along its gradient _STIFFNESS
-    times that of the residuals, whatever the unit of the constraint, and leaves the
-    multiplier as it is."""
-    problem = _three(**WIDE)
+def test_a_balanced_weight_gives_a_constraint_the_stiffness_of_the_residuals(
+    rotating_ellipse,
+) -> None:
+    """Each balanced weight sets the constraint curvature along its gradient to
+    _STIFFNESS times the residual curvature.
+
+    The weight scales inversely with the constraint unit and preserves the multiplier.
+    """
+    problem = _three(rotating_ellipse, **WIDE)
     problem.shifts.values[:] = [0.5, 0.0, -0.25]
     before = problem.multipliers()
     _, jacobian, _ = _step_problem(problem, np.zeros(3))
@@ -248,42 +263,43 @@ def test_a_balanced_weight_gives_a_constraint_the_stiffness_of_the_residuals() -
     np.testing.assert_allclose(problem.multipliers(), before)
     # a constraint that does not depend on the coefficients keeps its weight
     assert weights[2] == 1.0
-    scaled = _three(**WIDE)
+    scaled = _three(rotating_ellipse, **WIDE)
     jacobian[13] /= 100.0
     scaled.balance(jacobian)
     np.testing.assert_allclose(scaled.shifts.weights[1], 100.0 * weights[1])
-    given = _three(**WIDE, weights=[1.0, 2.0, 3.0])
+    given = _three(rotating_ellipse, **WIDE, weights=[1.0, 2.0, 3.0])
     assert not given.balance(jacobian)
     np.testing.assert_array_equal(given.shifts.weights, [1.0, 2.0, 3.0])
 
 
-def test_bounds_that_cross_or_differ_in_number_are_refused() -> None:
+def test_bounds_that_cross_or_differ_in_number_are_refused(rotating_ellipse) -> None:
     with pytest.raises(ValueError, match="at or below"):
-        _three(lower=[0.0, 1.0, 0.0], upper=[1.0, 0.5, 1.0])
+        _three(rotating_ellipse, lower=[0.0, 1.0, 0.0], upper=[1.0, 0.5, 1.0])
     with pytest.raises(ValueError, match="as many"):
-        _three(lower=[0.0, 0.0], upper=[1.0, 1.0, 1.0])
+        _three(rotating_ellipse, lower=[0.0, 0.0], upper=[1.0, 1.0, 1.0])
 
 
-def test_constraints_without_as_many_bounds_are_refused() -> None:
-    problem = _three(lower=[0.0, 0.0])
+def test_constraints_without_as_many_bounds_are_refused(rotating_ellipse) -> None:
+    problem = _three(rotating_ellipse, lower=[0.0, 0.0])
     with pytest.raises(ValueError, match="3 constraints have 2 bounds"):
         problem.evaluate(problem.create_model(problem.boundary0), problem.boundary0)
 
 
-def test_a_start_outside_the_bounds_of_its_coefficients_is_refused() -> None:
+def test_a_start_outside_the_bounds_of_its_coefficients_is_refused(
+    rotating_ellipse,
+) -> None:
     vmec_input = rotating_ellipse(4, 4, 17)
     upper = np.full((2, 4, 9), np.inf)
     upper[0, 1, 4] = 0.1
     with pytest.raises(ValueError, match="within their bounds"):
-        _three(boundary_upper=upper)
+        _three(rotating_ellipse, boundary_upper=upper)
     # a coefficient that no stage frees may lie outside
     upper[0, 1, 4], upper[0, 3, 4] = np.inf, -1.0
     Three(vmec_input, max_mode=1, boundary_upper=upper)
 
 
 class WithIota(QuasisymmetryProblem):
-    """Quasisymmetry with its targets, the mean iota of 0.42 among them, and the mean
-    iota as a constraint as well."""
+    """Quasisymmetry with unit-weight targets and an explicit mean-iota constraint."""
 
     def constraints(self, solved, boundary):  # noqa: ARG002
         return jnp.atleast_1d(_mean_iota(solved))
@@ -298,7 +314,7 @@ BOUNDS = {
 ACTIVE = ["at 0.45", "above 0.45", "below 0.4"]
 
 
-def _quasisymmetry(kind=QuasisymmetryProblem, **options):
+def _quasisymmetry(rotating_ellipse, kind=QuasisymmetryProblem, **options):
     """The quasisymmetry problem with its targets as residuals."""
     return kind(
         rotating_ellipse(4, 4, 17),
@@ -311,25 +327,27 @@ def _quasisymmetry(kind=QuasisymmetryProblem, **options):
 
 
 @pytest.fixture(scope="module")
-def runs():
-    """The targets without bounds and with each of BOUNDS on the mean iota, and above
-    0.45 by the nested baseline."""
+def runs(rotating_ellipse):
+    """Runs with unconstrained targets and with each mean-iota bound.
+
+    Also includes the nested baseline above 0.45.
+    """
     results = {}
     for name, bounds in ({"free": None} | BOUNDS).items():
         problem = (
-            _quasisymmetry() if bounds is None else _quasisymmetry(WithIota, **bounds)
+            _quasisymmetry(rotating_ellipse)
+            if bounds is None
+            else _quasisymmetry(rotating_ellipse, WithIota, **bounds)
         )
         results[name] = (problem, optimize(problem, (1, 2)))
-    problem = _quasisymmetry(WithIota, **BOUNDS["above 0.45"])
+    problem = _quasisymmetry(rotating_ellipse, WithIota, **BOUNDS["above 0.45"])
     results["nested"] = (problem, optimize(problem, (1, 2), nested=True))
     return results
 
 
 def _linearization(problem, result):
-    """The derivative of the sum of the squares of the residuals of a result, the
-    derivatives of its constraints, both with respect to the boundary coefficients of
-    the last stage in force balance, and the drop relative to that sum which a damped
-    step along a slope in the given coefficients predicts."""
+    """Residual gradient, constraint Jacobians, damped normal matrix and predicted
+    relative drop at a converged result."""
     keys = boundary_modes(2, problem.ntor)
     model = problem.create_model(result.boundary)
     tangents = problem.state_tangents(model, result.state, keys)
@@ -354,10 +372,10 @@ def _linearization(problem, result):
 
 @pytest.mark.parametrize("name", [*ACTIVE, "nested"])
 def test_a_constraint_ends_on_its_bound(runs, name) -> None:
-    """Within the tolerance on the modes of the problem, and in a cold converged run of
-    the final boundary.
+    """An active constraint ends on its bound in the problem and in a cold converged
+    run.
 
-    The stages before the last leave the shifts as they are.
+    Stages before the last leave the shifts unchanged.
     """
     problem, result = runs[name]
     bound = problem.lower[0] if np.isfinite(problem.lower[0]) else problem.upper[0]
@@ -377,12 +395,10 @@ def test_a_constraint_ends_on_its_bound(runs, name) -> None:
 
 @pytest.mark.parametrize("name", [*ACTIVE, "nested"])
 def test_the_multiplier_of_a_constraint_balances_the_residuals(runs, name) -> None:
-    """The multiplier has the sign of its side, the targets pulling the mean iota
-    towards 0.42, and lies within 15% of the one that fits the gradient of the
-    residuals.
+    """The multiplier has the expected sign and matches the least-squares fit to the
+    residual gradient within 15%.
 
-    A damped step along what is left of that gradient predicts a drop below that at
-    which a stage stalls.
+    A damped step along the remaining gradient predicts a drop below STAGE_DROP.
     """
     problem, result = runs[name]
     _, gradient, gradients, damped, drop = _linearization(problem, result)
@@ -395,10 +411,10 @@ def test_the_multiplier_of_a_constraint_balances_the_residuals(runs, name) -> No
 
 
 def test_a_constraint_that_a_run_leaves_behind_does_not_move_its_result(runs) -> None:
-    """The start has a mean iota of 0.18, below the bound of 0.3 that the targets take
-    it past.
+    """The start has a mean iota of 0.18 and the targets pull it past the 0.3 lower
+    bound.
 
-    The run ends where the free one does, up to its path.
+    The run matches the unconstrained solution within path tolerance.
     """
     _, free = runs["free"]
     _, result = runs["above 0.3"]
@@ -411,22 +427,22 @@ def test_a_constraint_that_a_run_leaves_behind_does_not_move_its_result(runs) ->
     assert result.evaluation.parts["violation"] == 0.0
 
 
-def _bounded(runs):
-    """The free run with zbs(1, 1) kept above -0.06, which the free run passes."""
+def _bounded(rotating_ellipse, runs):
+    """Run the unconstrained problem with zbs(1, 1) held above -0.06."""
     _, free = runs["free"]
-    problem = _quasisymmetry()
+    problem = _quasisymmetry(rotating_ellipse)
     held = (1, 1, problem.ntor + 1)
     assert free.boundary[held] < -0.07
     lower = np.full(problem.boundary0.shape, -np.inf)
     lower[held] = -0.06
-    problem = _quasisymmetry(boundary_lower=lower)
+    problem = _quasisymmetry(rotating_ellipse, boundary_lower=lower)
     return problem, optimize(problem, (1, 2)), held
 
 
-def test_a_bound_holds_a_coefficient(runs) -> None:
+def test_a_bound_holds_a_coefficient(rotating_ellipse, runs) -> None:
     """The coefficient ends on its bound with the residuals still falling beyond it, and
     a damped step along the other coefficients predicts no drop."""
-    problem, result, held = _bounded(runs)
+    problem, result, held = _bounded(rotating_ellipse, runs)
     assert result.boundary[held] == -0.06
     keys, gradient, _, _, drop = _linearization(problem, result)
     index = keys.index(held)
