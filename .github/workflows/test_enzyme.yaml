@@ -101,6 +101,7 @@ jobs:
             tests/test_hessian.py \
             tests/test_external_optimizers.py \
             tests/test_joint_optimization.py \
+            tests/test_joint_constraints.py \
             tests/test_joint_quasi_isodynamic.py
 
       - name: Run exact-HVP benchmark

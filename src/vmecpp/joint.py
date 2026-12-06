@@ -17,6 +17,14 @@ the merit requires. A trial step whose ``|r|^2`` shows no clear drop takes ``dn`
 GMRES on Hessian products at its own state. The factors of the last point precondition
 GMRES. ``H`` is assembled only if that merit falls. The nested baseline converges the
 state at every step instead.
+
+A quantity ``c`` that has to stay between a lower and an upper bound joins the residuals
+as ``weight (c + shift - z)``, with ``z`` the value within the bounds closest to
+``c + shift``. Each step solves its least-squares problem for the boundary coefficients
+within their own bounds and for every ``z`` within its bounds. The stages before the
+last hold such a constraint with its weight alone. When the last stage has stalled,
+each shift moves to ``c + shift - z``, which is the multiplier update of the augmented
+Lagrangian, and the stage goes on until the shifts stop moving.
 """
 
 from __future__ import annotations
@@ -30,6 +38,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+import scipy.optimize
 
 from vmecpp import _continuation, _iteration, _qs, autodiff, geometry
 from vmecpp.cpp import _vmecpp  # type: ignore
@@ -45,6 +54,10 @@ STAGE_DROP = 1.0e-2
 
 RELAXATION_ITERATIONS = 3000
 """Largest number of descent iterations of one relaxation between steps."""
+
+CONSTRAINT_TOLERANCE = 1.0e-4
+"""Move of a shift, relative to the size of the bounds of its constraint, below which
+the constraints of a stage have converged."""
 
 _FIRST_TOLERANCE = 1.0e-6
 """Force tolerance of the first state of a run."""
@@ -76,6 +89,17 @@ _TANGENT_CHUNK = 16
 
 A fixed size compiles once.
 """
+
+_SHIFT_UPDATES = 8
+"""Largest number of updates of the shifts in one stage."""
+
+_SLOW_SHIFT = 0.25
+"""Distance of a constraint from its bounds, relative to that at the last update of its
+shift, above which it takes ten times its weight."""
+
+_STIFFNESS = 10.0
+"""Curvature that a constraint outside its bounds adds along its gradient at the start
+of a stage, relative to that of the residuals."""
 
 
 def boundary_modes(max_mode: int, ntor: int) -> list[tuple[int, int, int]]:
@@ -159,10 +183,16 @@ def _gmres(apply, precondition, rhs: np.ndarray) -> np.ndarray:
 
 @dataclass
 class Evaluation:
-    """The residual vector at one state and its named parts."""
+    """The residual vector at one state, its named parts and the values of the
+    constraints.
+
+    The residuals end with the weighted distance of each shifted constraint from its
+    bounds.
+    """
 
     residuals: np.ndarray
     parts: dict[str, float]
+    constraints: np.ndarray = field(default_factory=lambda: np.zeros(0))
 
     @property
     def merit(self) -> float:
@@ -184,6 +214,16 @@ class Costs:
 
 
 @dataclass
+class Shifts:
+    """The shift and the weight of each constraint of a problem, and the distance of
+    each from its bounds at the last update, relative to their size."""
+
+    values: np.ndarray
+    weights: np.ndarray
+    violations: np.ndarray
+
+
+@dataclass
 class JointProblem:
     """A least-squares objective over a fixed boundary and its state.
 
@@ -194,6 +234,14 @@ class JointProblem:
     differences of the force. Both cost about the same. A multigrid input runs on its
     last resolution. ``parent`` is the problem whose compiled residuals a problem on
     fewer modes shares.
+
+    A subclass that defines ``constraints`` keeps their values between ``lower`` and
+    ``upper``, each without a bound by default. ``weights`` gives the weights that the
+    constraints start with. Without it each stage starts every constraint at the weight
+    that :meth:`balance` gives it. ``boundary_lower`` and ``boundary_upper`` bound the
+    boundary coefficients, as rbc and then zbs. ``shifts`` holds the shifts and the
+    weights of the constraints, which a run moves and a further run of the same problem
+    starts from.
     """
 
     vmec_input: Any
@@ -202,6 +250,12 @@ class JointProblem:
     exact_products: bool = bool(_vmecpp.VMECPP_ENABLE_ENZYME)
     costs: Costs = field(default_factory=Costs)
     parent: Any = None
+    lower: Any = None
+    upper: Any = None
+    weights: Any = None
+    boundary_lower: Any = None
+    boundary_upper: Any = None
+    shifts: Any = None
 
     def __post_init__(self) -> None:
         if not jax.config.read("jax_enable_x64"):
@@ -214,6 +268,32 @@ class JointProblem:
         if self.max_mode >= self.mpol or self.max_mode > self.ntor:
             message = "max_mode needs mpol above it and ntor at least as high"
             raise ValueError(message)
+        given = [
+            None if bound is None else np.atleast_1d(np.asarray(bound, dtype=float))
+            for bound in (self.lower, self.upper)
+        ]
+        count = max((bound.size for bound in given if bound is not None), default=0)
+        if any(bound is not None and bound.size not in (1, count) for bound in given):
+            message = "the constraints need as many lower bounds as upper ones"
+            raise ValueError(message)
+        self.lower = np.full(count, -np.inf if given[0] is None else given[0])
+        self.upper = np.full(count, np.inf if given[1] is None else given[1])
+        if np.any(self.lower > self.upper):
+            message = "the constraints need each lower bound at or below its upper one"
+            raise ValueError(message)
+        # the size of the bounds of each constraint, or one where they are zero
+        sizes = [
+            np.where(np.isfinite(b), np.abs(b), 0.0) for b in (self.lower, self.upper)
+        ]
+        self._bound_sizes = np.maximum(*sizes)
+        self._bound_sizes[self._bound_sizes == 0.0] = 1.0
+        if self.shifts is None:
+            weights = np.ones(count) if self.weights is None else self.weights
+            self.shifts = Shifts(
+                np.zeros(count),
+                np.broadcast_to(np.asarray(weights, dtype=float), count).copy(),
+                np.full(count, np.inf),
+            )
         self.template = self.vmec_input._to_cpp_vmecindata()
         self.template.always_fix_m1_gauge = True
         self.ns = int(np.asarray(self.vmec_input.ns_array)[-1])
@@ -223,6 +303,26 @@ class JointProblem:
         self.boundary0 = np.stack(
             [np.asarray(self.vmec_input.rbc), np.asarray(self.vmec_input.zbs)]
         )
+        for name, open_bound in (
+            ("boundary_lower", -np.inf),
+            ("boundary_upper", np.inf),
+        ):
+            bound = open_bound if getattr(self, name) is None else getattr(self, name)
+            setattr(
+                self,
+                name,
+                np.broadcast_to(
+                    np.asarray(bound, dtype=float), self.boundary0.shape
+                ).copy(),
+            )
+        for key in boundary_modes(self.max_mode, self.ntor):
+            if (
+                not self.boundary_lower[key]
+                <= self.boundary0[key]
+                <= self.boundary_upper[key]
+            ):
+                message = "vmecpp.joint needs the free coefficients of the input within their bounds"
+                raise ValueError(message)
         model = self.create_model(self.boundary0)
         model.evaluate(2, 2, True)
         if model.restart_reason == _iteration.RestartReason.BAD_JACOBIAN:
@@ -266,6 +366,7 @@ class JointProblem:
             self._residuals = self.parent._residuals
             self._linearized = self.parent._linearized
             self._along = self.parent._along
+        self._last: tuple[tuple[bytes, bytes], np.ndarray] | None = None
 
     def _at_resolution(self, mpol: int, ntor: int) -> JointProblem:
         """This problem on a state of ``mpol`` and ``ntor`` below its own.
@@ -289,6 +390,8 @@ class JointProblem:
             vmec_input=reduced,
             max_mode=min(self.max_mode, mpol - 1, ntor),
             parent=self if self.parent is None else self.parent,
+            boundary_lower=_resized_boundary(self.boundary_lower, mpol, ntor),
+            boundary_upper=_resized_boundary(self.boundary_upper, mpol, ntor),
         )
 
     def _held_modes(self) -> tuple[int, int]:
@@ -332,9 +435,95 @@ class JointProblem:
         """
         raise NotImplementedError
 
+    def constraints(self, solved: geometry.Geometry, boundary: jax.Array) -> jax.Array:  # noqa: ARG002
+        """The quantities of a state that stay between ``lower`` and ``upper``."""
+        return jnp.zeros(0)
+
     def parts(self, residuals: np.ndarray) -> dict[str, float]:  # noqa: ARG002
-        """Named parts of the residual vector for the log and the result."""
+        """Named parts of the residual vector, without its constraints, for the log and
+        the result."""
         return {}
+
+    def _distance(self, constraints: np.ndarray) -> np.ndarray:
+        """The distance of each shifted constraint from its bounds."""
+        shifted = constraints + self.shifts.values
+        return shifted - np.clip(shifted, self.lower, self.upper)
+
+    def _penalized(self, raw: np.ndarray) -> np.ndarray:
+        """Residuals followed by the values of the constraints, with each constraint as
+        the weighted distance of its shifted value from its bounds."""
+        residuals = np.array(raw, dtype=float)
+        first = residuals.size - self.lower.size
+        residuals[first:] = self.shifts.weights * self._distance(residuals[first:])
+        return residuals
+
+    def _outside(self, constraints: np.ndarray) -> np.ndarray:
+        """The distance of each constraint from its bounds."""
+        return constraints - np.clip(constraints, self.lower, self.upper)
+
+    def violations(self, constraints: np.ndarray) -> np.ndarray:
+        """The distance of each constraint from its bounds, relative to their size."""
+        return np.abs(self._outside(constraints)) / self._bound_sizes
+
+    def shift(self, constraints: np.ndarray, tolerance: float) -> np.ndarray | None:
+        """Move the shift of each constraint to the distance of its shifted value from
+        its bounds.
+
+        The shifts stay as they are, and the result is None, when none would move by
+        more than the tolerance times the size of the bounds of its constraint.
+        Otherwise the result marks each constraint that lies further from its bounds
+        than the tolerance and than _SLOW_SHIFT of its distance at the last update.
+        """
+        shifts = self.shifts
+        distance = self._distance(constraints)
+        if not np.any(np.abs(distance - shifts.values) > tolerance * self._bound_sizes):
+            return None
+        violations = self.violations(constraints)
+        slow = (violations > tolerance) & (violations > _SLOW_SHIFT * shifts.violations)
+        shifts.values[:] = distance
+        shifts.violations[:] = violations
+        return slow
+
+    def stiffen(self, marked: np.ndarray) -> None:
+        """Give the marked constraints ten times their weight at the same multiplier."""
+        self.shifts.weights[marked] *= 10.0
+        self.shifts.values[marked] /= 100.0
+
+    def balance(self, jacobian: np.ndarray) -> bool:
+        """Give each constraint the weight at which it adds _STIFFNESS times the
+        curvature of the residuals along its own gradient, at the same multiplier, and
+        tell whether any weight moved.
+
+        ``jacobian`` holds the derivatives of the residuals and then of the
+        constraints. The weights stay as they are when the problem was given them, and
+        a constraint keeps its weight where it or the residuals do not depend on the
+        coefficients.
+        """
+        if self.weights is not None or not self.lower.size:
+            return False
+        first = jacobian.shape[0] - self.lower.size
+        normal = jacobian[:first].T @ jacobian[:first]
+        if not normal.any():
+            return False
+        gradients = jacobian[first:]
+        softness = np.einsum(
+            "ij,ji->i",
+            gradients,
+            np.linalg.solve(
+                normal + _FIRST_DAMPING * np.diag(_step_scale(normal)), gradients.T
+            ),
+        )
+        moved = softness > 1.0e-12 * softness.max()
+        weights = np.sqrt(_STIFFNESS / softness[moved])
+        self.shifts.values[moved] *= (self.shifts.weights[moved] / weights) ** 2
+        self.shifts.weights[moved] = weights
+        return bool(moved.any())
+
+    def multipliers(self) -> np.ndarray:
+        """The Lagrange multiplier of each constraint for the sum of the squares of the
+        residuals, as of the last update of its shift: positive at an upper bound and
+        negative at a lower one."""
+        return 2.0 * self.shifts.weights**2 * self.shifts.values
 
     def create_model(self, boundary, ftol=None, niter=None):
         indata = autodiff._make_indata(self.template, boundary)
@@ -387,7 +576,15 @@ class JointProblem:
         )
 
     def _flat_residuals(self, flat, boundary):
-        return self.residuals(self._geometry(flat), boundary)
+        """The residuals followed by the values of the constraints."""
+        solved = self._geometry(flat)
+        constraints = self.constraints(solved, boundary)
+        if constraints.shape != self.lower.shape:
+            message = (
+                f"{constraints.shape[0]} constraints have {self.lower.size} bounds"
+            )
+            raise ValueError(message)
+        return jnp.concatenate([self.residuals(solved, boundary), constraints])
 
     def _linearized_residuals(self, flat, boundary, directions, boundary_directions):
         _, linear = jax.linearize(self._flat_residuals, flat, boundary)
@@ -440,8 +637,25 @@ class JointProblem:
             )
         return self._full_flat(result)
 
-    def _evaluation(self, residuals: np.ndarray) -> Evaluation:
-        return Evaluation(residuals, self.parts(residuals))
+    def _evaluation(self, raw: np.ndarray) -> Evaluation:
+        """The evaluation of residuals followed by the values of the constraints."""
+        first = raw.size - self.lower.size
+        parts = self.parts(raw[:first])
+        if self.lower.size:
+            parts["violation"] = float(self.violations(raw[first:]).max())
+        return Evaluation(self._penalized(raw), parts, np.array(raw[first:]))
+
+    def _values(self, flat: np.ndarray, boundary: np.ndarray) -> np.ndarray:
+        """The residuals followed by the values of the constraints of a flat geometry.
+
+        The last result is kept: the merits of a trial state and the derivatives at an
+        accepted one take the residuals of the same state.
+        """
+        key = (flat.tobytes(), boundary.tobytes())
+        if self._last is None or self._last[0] != key:
+            values = np.asarray(self._residuals(flat, jnp.asarray(boundary)))
+            self._last = (key, values)
+        return self._last[1].copy()
 
     def evaluate(self, model, boundary) -> Evaluation:
         """The residuals of the state the model holds.
@@ -449,14 +663,8 @@ class JointProblem:
         The state need not be in force balance.
         """
         model.evaluate(2, 2, False)
-        return self._evaluation(
-            np.asarray(
-                self._residuals(
-                    self._flat_geometry(model),
-                    jnp.asarray(self._full_boundary(boundary)),
-                )
-            )
-        )
+        raw = self._values(self._flat_geometry(model), self._full_boundary(boundary))
+        return self._evaluation(raw)
 
     def force_jacobian(self, model, state):
         """The factored H at the state from Hessian products on one model per worker."""
@@ -493,7 +701,8 @@ class JointProblem:
         return tangents
 
     def residual_jacobian(self, model, state, boundary, keys, tangents):
-        """The evaluation and the residual derivatives along the state tangents."""
+        """The evaluation and the derivatives of the residuals, then of the constraints,
+        along the state tangents."""
         start = time.perf_counter()
         state = np.ascontiguousarray(state)
         models = self._models_at(model, state, precondition=False)
@@ -506,7 +715,7 @@ class JointProblem:
         boundary_directions = np.zeros((len(keys), *boundary.shape))
         for i, (row, m, column) in enumerate(keys):
             boundary_directions[i, row, m, column + shift] = 1.0
-        values = np.asarray(self._residuals(flat, jnp.asarray(boundary)))
+        values = self._values(flat, boundary)
 
         def linearized(first: int) -> np.ndarray:
             chunk = range(first, min(first + _TANGENT_CHUNK, len(keys)))
@@ -545,6 +754,7 @@ class JointProblem:
 
         ``r + J_x dn`` are the residuals after the normal step to first order with ``dn``
         within its radius. ``matrix`` holds the factors of this state or a nearby one.
+        The values of the constraints follow the residuals in both.
         """
         start = time.perf_counter()
         state = np.ascontiguousarray(state)
@@ -553,8 +763,9 @@ class JointProblem:
         model.evaluate(2, 2, False)
         flat = self._flat_geometry(model)
         force = np.array(model.get_forces())[self.interior]
-        wide = jnp.asarray(self._full_boundary(boundary))
-        values = np.asarray(self._residuals(flat, wide))
+        full = self._full_boundary(boundary)
+        wide = jnp.asarray(full)
+        values = self._values(flat, full)
         normal = np.zeros(state.size)
         try:
             normal[self.interior] = self._normal_step(model, state, force, matrix)
@@ -578,10 +789,23 @@ def _normal_fraction(boundary: np.ndarray, normal: np.ndarray) -> float:
     return min(1.0, radius / max(float(np.abs(normal).max()), 1.0e-300))
 
 
+def _mean_iota(solved: geometry.Geometry) -> jax.Array:
+    """The mean of iota over the half grid, from the fluxes at the axis and the edge."""
+    return (solved.poloidal_flux[-1] - solved.poloidal_flux[0]) / (
+        solved.toroidal_flux[-1] - solved.toroidal_flux[0]
+    )
+
+
 @dataclass(kw_only=True)
 class QuasisymmetryProblem(JointProblem):
-    """SIMSOPT's QuasisymmetryRatioResidual with aspect-ratio and mean-iota targets as
-    residuals of unit weight."""
+    """SIMSOPT's QuasisymmetryRatioResidual under constraints on the aspect ratio and
+    the mean iota.
+
+    ``lower`` and ``upper`` bound the aspect ratio and then the mean iota. Without
+    either, the constraints hold both at ``aspect`` and ``mean_iota``. ``targets`` takes
+    both as residuals of unit weight against ``aspect`` and ``mean_iota`` instead, with
+    no constraints.
+    """
 
     surfaces: tuple[float, ...] = tuple(np.arange(1, 11) / 10.0)
     helicity_m: int = 1
@@ -590,6 +814,12 @@ class QuasisymmetryProblem(JointProblem):
     mean_iota: float = 0.42
     ntheta: int = 32
     nphi: int = 32
+    targets: bool = False
+
+    def __post_init__(self) -> None:
+        if self.lower is None and self.upper is None and not self.targets:
+            self.lower = self.upper = [self.aspect, self.mean_iota]
+        super().__post_init__()
 
     def _aspect(self, boundary):
         """The aspect ratio of the boundary by VMEC's definition."""
@@ -610,8 +840,8 @@ class QuasisymmetryProblem(JointProblem):
         return volume / (2.0 * jnp.pi**2 * minor_radius**3)
 
     def residuals(self, solved: geometry.Geometry, boundary: jax.Array) -> jax.Array:
-        """Aspect ratio and mean iota against their targets followed by the residuals of
-        SIMSOPT's QuasisymmetryRatioResidual."""
+        """The residuals of SIMSOPT's QuasisymmetryRatioResidual, after the aspect ratio
+        and the mean iota against their targets with ``targets``."""
         quasisymmetry = _qs.quasisymmetry_residuals(
             solved,
             self.surfaces,
@@ -620,15 +850,23 @@ class QuasisymmetryProblem(JointProblem):
             ntheta=self.ntheta,
             nphi=self.nphi,
         )
-        mean_iota = (solved.poloidal_flux[-1] - solved.poloidal_flux[0]) / (
-            solved.toroidal_flux[-1] - solved.toroidal_flux[0]
+        if not self.targets:
+            return quasisymmetry
+        misses = jnp.stack(
+            [self._aspect(boundary) - self.aspect, _mean_iota(solved) - self.mean_iota]
         )
-        targets = jnp.stack(
-            [self._aspect(boundary) - self.aspect, mean_iota - self.mean_iota]
-        )
-        return jnp.concatenate([targets, quasisymmetry])
+        return jnp.concatenate([misses, quasisymmetry])
+
+    def constraints(self, solved: geometry.Geometry, boundary: jax.Array) -> jax.Array:
+        """The aspect ratio of the boundary and the mean iota, or none with
+        ``targets``."""
+        if self.targets:
+            return jnp.zeros(0)
+        return jnp.stack([self._aspect(boundary), _mean_iota(solved)])
 
     def parts(self, residuals: np.ndarray) -> dict[str, float]:
+        if not self.targets:
+            return {"quasisymmetry": float(residuals @ residuals)}
         return {
             "aspect": float(residuals[0]) + self.aspect,
             "mean_iota": float(residuals[1]) + self.mean_iota,
@@ -659,8 +897,9 @@ class Stage:
     even from the state in force balance. It is "max_steps" at the step limit.
     ``rejected_steps`` counts the trial steps refused for their merit or force residual.
     ``failed_solves`` counts those on which VMEC raised. ``tightened`` counts the
-    relaxations further for the accuracy of a merit. ``mpol`` and ``ntor`` are those of
-    the state the stage ran on.
+    relaxations further for the accuracy of a merit. ``shift_updates`` counts the
+    updates of the shifts of the constraints. ``mpol`` and ``ntor`` are those of the
+    state the stage ran on.
     """
 
     max_mode: int
@@ -670,12 +909,14 @@ class Stage:
     tightened: int = 0
     mpol: int = 0
     ntor: int = 0
+    shift_updates: int = 0
 
 
 @dataclass
 class Result:
     """The final boundary, its state relaxed to NESTED_TOLERANCE with its residuals and
-    force residual, every accepted step and how each stage ended."""
+    force residual, every accepted step, how each stage ended and the Lagrange
+    multipliers of the constraints."""
 
     boundary: np.ndarray
     state: np.ndarray
@@ -683,6 +924,7 @@ class Result:
     force_residual: float
     steps: list[Step]
     stages: list[Stage]
+    multipliers: np.ndarray
 
 
 @dataclass
@@ -692,7 +934,9 @@ class _Point:
     ``matrix`` is the factored force Jacobian of this state or of the last accepted one.
     The nested baseline takes the residuals as they are. It factors the Jacobian only for
     an accepted step. ``relaxable`` is false once a further relaxation of the point has
-    failed.
+    failed. ``constraints`` holds the values of the constraints in force balance,
+    ``plain`` those at the state as it is and ``outside`` the weighted distance of each
+    from its bounds in force balance.
     """
 
     boundary: np.ndarray
@@ -702,10 +946,31 @@ class _Point:
     normal: np.ndarray | None = None
     matrix: Any = None
     relaxable: bool = True
+    constraints: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    plain: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    outside: np.ndarray = field(default_factory=lambda: np.zeros(0))
 
     @property
     def merit(self) -> float:
         return float(self.balanced @ self.balanced)
+
+    @property
+    def size(self) -> float:
+        """The merit without the shifts of the constraints, which is the scale of a drop
+        of the merit.
+
+        The merit itself holds the square of each shift at a bound.
+        """
+        first = self.balanced.size - self.constraints.size
+        return float(
+            self.balanced[:first] @ self.balanced[:first] + self.outside @ self.outside
+        )
+
+    @property
+    def raw(self) -> np.ndarray:
+        """The residuals in force balance followed by the values of the constraints."""
+        first = self.balanced.size - self.constraints.size
+        return np.concatenate([self.balanced[:first], self.constraints])
 
     @property
     def normal_size(self) -> float:
@@ -757,19 +1022,54 @@ class _Trial:
     allowed_error: float
 
 
+def _penalized(problem: JointProblem, values, balanced) -> dict[str, Any]:
+    """The residuals and the constraints of a point as they are and in force balance,
+    from the residuals of each followed by the values of the constraints."""
+    first = balanced.size - problem.lower.size
+    return {
+        "residuals": problem._penalized(values),
+        "balanced": problem._penalized(balanced),
+        "constraints": np.array(balanced[first:]),
+        "plain": np.array(values[first:]),
+        "outside": problem.shifts.weights * problem._outside(balanced[first:]),
+    }
+
+
+def _on_shifts(problem: JointProblem, point: _Point) -> _Point:
+    """The point with its residuals on the shifts and the weights that the constraints
+    have now."""
+    first = point.balanced.size - problem.lower.size
+    values = np.concatenate([point.residuals[:first], point.plain])
+    return replace(point, **_penalized(problem, values, point.raw))
+
+
 def _joint_point(problem: JointProblem, boundary, state, matrix=None) -> _Point:
     """The point with its merit on the given factors or on its own."""
     state = np.ascontiguousarray(state)
     if matrix is None:
         matrix = problem.force_jacobian(problem.create_model(boundary), state)
     values, balanced, normal = problem.balanced_residuals(boundary, state, matrix)
-    return _Point(boundary, state, values, balanced, normal, matrix)
+    return _Point(
+        boundary,
+        state,
+        normal=normal,
+        matrix=matrix,
+        **_penalized(problem, values, balanced),
+    )
 
 
 def _nested_point(problem: JointProblem, boundary, model) -> _Point:
     state = np.ascontiguousarray(np.array(model.get_state()))
-    values = problem.evaluate(model, boundary).residuals
-    return _Point(boundary, state, values, values)
+    evaluation = problem.evaluate(model, boundary)
+    return _Point(
+        boundary,
+        state,
+        evaluation.residuals,
+        evaluation.residuals,
+        constraints=evaluation.constraints,
+        plain=evaluation.constraints,
+        outside=problem.shifts.weights * problem._outside(evaluation.constraints),
+    )
 
 
 def _relaxed_further(
@@ -794,7 +1094,7 @@ def _relaxed_further(
             point.boundary, state, point.matrix
         )
         further = replace(
-            point, state=state, residuals=values, balanced=balanced, normal=normal
+            point, state=state, normal=normal, **_penalized(problem, values, balanced)
         )
     return further if np.isfinite(further.merit) else None
 
@@ -868,6 +1168,99 @@ def _carried(
     return _joint_point(new, boundary, model.get_state())
 
 
+def _step_scale(normal: np.ndarray) -> np.ndarray:
+    """The diagonal that the damping of a step multiplies.
+
+    Its floor bounds the step in weakly coupled modes when residuals are few.
+    """
+    return np.maximum(np.diag(normal), max(1.0e-4 * np.diag(normal).max(), 1.0e-10))
+
+
+def _free_step(point: _Point, jacobian, damping: float) -> tuple[np.ndarray, float]:
+    """The damped step of the boundary coefficients of a problem without constraints or
+    bounds and the drop of the merit that it predicts."""
+    normal = jacobian.T @ jacobian
+    delta = -np.linalg.solve(
+        normal + damping * np.diag(_step_scale(normal)), jacobian.T @ point.balanced
+    )
+    return delta, point.merit - float(np.sum((point.balanced + jacobian @ delta) ** 2))
+
+
+def _ridge(
+    problem: JointProblem, point: _Point, jacobian, damping: float
+) -> np.ndarray:
+    """The damping of a step by boundary coefficient, from the residuals and the
+    constraints that lie outside their bounds."""
+    first = jacobian.shape[0] - problem.lower.size
+    slopes = problem.shifts.weights[:, None] * jacobian[first:]
+    outside = problem._distance(point.constraints) != 0.0
+    return damping * _step_scale(
+        jacobian[:first].T @ jacobian[:first] + slopes[outside].T @ slopes[outside]
+    )
+
+
+def _bounded_step(
+    problem: JointProblem, point: _Point, keys, jacobian, damping: float
+) -> tuple[np.ndarray, float]:
+    """The damped step of the boundary coefficients within their bounds and the drop of
+    the merit that it predicts.
+
+    Its least-squares problem holds each constraint with two different bounds at a value
+    between them, which it solves for with the step.
+    """
+    count, size = problem.lower.size, len(keys)
+    first = jacobian.shape[0] - count
+    weights = problem.shifts.weights
+    # the residuals and their derivatives as a triangle of the same sum of squares
+    triangle = np.asarray(
+        np.linalg.qr(
+            np.column_stack([jacobian[:first], point.balanced[:first]]), mode="r"
+        )
+    )
+    rows = triangle.shape[0]
+    between = problem.lower < problem.upper
+    held = rows + size
+    matrix = np.zeros((held + count, size + int(between.sum())))
+    target = np.zeros(held + count)
+    matrix[:rows, :size] = triangle[:, :size]
+    target[:rows] = -triangle[:, size]
+    matrix[rows:held, :size] = np.diag(
+        np.sqrt(_ridge(problem, point, jacobian, damping))
+    )
+    matrix[held:, :size] = weights[:, None] * jacobian[first:]
+    matrix[held + np.flatnonzero(between), size + np.arange(between.sum())] = -weights[
+        between
+    ]
+    target[held:] = -weights * (
+        point.constraints
+        + problem.shifts.values
+        - np.where(between, 0.0, problem.lower)
+    )
+    at = np.asarray([point.boundary[key] for key in keys])
+    solution = scipy.optimize.lsq_linear(
+        matrix,
+        target,
+        bounds=(
+            np.concatenate(
+                [
+                    np.asarray([problem.boundary_lower[key] for key in keys]) - at,
+                    problem.lower[between],
+                ]
+            ),
+            np.concatenate(
+                [
+                    np.asarray([problem.boundary_upper[key] for key in keys]) - at,
+                    problem.upper[between],
+                ]
+            ),
+        ),
+        method="bvls",
+    ).x
+    misfit = matrix @ solution - target
+    misfit[rows:held] = 0.0
+    return solution[:size], point.merit - float(misfit @ misfit)
+
+
 def _first_accepted_step(
     problem: JointProblem,
     iterate: _Iterate,
@@ -880,28 +1273,31 @@ def _first_accepted_step(
     error_fraction: float,
 ) -> _Trial | None:
     """The first trial step that holds or None after twelve."""
-    normal = jacobian.T @ jacobian
-    # the floor bounds the step in weakly coupled modes when residuals are few
-    scale = np.maximum(np.diag(normal), max(1.0e-4 * np.diag(normal).max(), 1.0e-10))
+    bounded = any(
+        np.isfinite(problem.boundary_lower[key])
+        or np.isfinite(problem.boundary_upper[key])
+        for key in keys
+    )
+    constrained = bounded or problem.lower.size > 0
 
     def proposal():
-        balanced = iterate.point.balanced
-        delta = -np.linalg.solve(
-            normal + iterate.damping * np.diag(scale), jacobian.T @ balanced
-        )
-        predicted = iterate.point.merit - float(
-            np.sum((balanced + jacobian @ delta) ** 2)
-        )
+        point = iterate.point
+        if constrained:
+            delta, predicted = _bounded_step(
+                problem, point, keys, jacobian, iterate.damping
+            )
+        else:
+            delta, predicted = _free_step(point, jacobian, iterate.damping)
         return (
             delta,
             predicted,
-            error_fraction * max(predicted, STAGE_DROP * iterate.point.merit),
+            error_fraction * max(predicted, STAGE_DROP * point.size),
         )
 
     take_normal = not nested
     for _ in range(12):
         delta, predicted, allowed = proposal()
-        if predicted < _SMALLEST_DROP * iterate.point.merit:
+        if predicted < _SMALLEST_DROP * iterate.point.size:
             return None
         if not nested and iterate.point.merit_error > allowed:
             iterate.point, iterate.tolerance = _tightened(
@@ -912,6 +1308,11 @@ def _first_accepted_step(
         trial = point.boundary.copy()
         for key, value in zip(keys, delta, strict=True):
             trial[key] += value
+            if bounded:
+                # rounding can leave a coefficient just outside the bound it reached
+                trial[key] = np.clip(
+                    trial[key], problem.boundary_lower[key], problem.boundary_upper[key]
+                )
         moved = point.state + tangents @ delta
         if take_normal:
             moved = moved + point.normal_step()
@@ -954,7 +1355,7 @@ def _first_accepted_step(
                     candidate = factored
                     gain = (point.merit - candidate.merit) / max(predicted, 1.0e-300)
             if gain > 1.0e-3:
-                drop = (point.merit - candidate.merit) / point.merit
+                drop = (point.merit - candidate.merit) / max(point.size, 1.0e-300)
                 return _Trial(candidate, force_residual, gain, drop, allowed)
             if not nested and point.relaxable and iterate.tolerance > NESTED_TOLERANCE:
                 # the merit at this tolerance need not resolve the drop
@@ -969,6 +1370,35 @@ def _first_accepted_step(
     return None
 
 
+def _moved_shifts(
+    problem: JointProblem,
+    iterate: _Iterate,
+    end: Stage,
+    tolerance: float,
+) -> bool:
+    """Whether the shifts of the constraints moved at the point of a stage that has
+    stalled.
+
+    A constraint further from its bounds than the tolerance takes ten times its weight
+    when the last update of its shift has not brought it to _SLOW_SHIFT of its distance,
+    or when its weighted distance is smaller than the residuals, so that a step of the
+    stage does not resolve it.
+    """
+    point = iterate.point
+    if end.shift_updates >= _SHIFT_UPDATES:
+        return False
+    slow = problem.shift(point.constraints, tolerance)
+    if slow is None:
+        return False
+    end.shift_updates += 1
+    first = point.balanced.size - point.constraints.size
+    faint = point.outside**2 < point.balanced[:first] @ point.balanced[:first]
+    far = problem.violations(point.constraints) > tolerance
+    problem.stiffen(slow | (far & faint))
+    iterate.point = _on_shifts(problem, point)
+    return True
+
+
 @autodiff._BLAS.wrap(limits=autodiff._BLAS_THREADS, user_api="blas")
 def optimize(
     problem: JointProblem,
@@ -978,6 +1408,7 @@ def optimize(
     error_fraction: float = 0.01,
     max_steps: int = 120,
     margin: int | None = None,
+    constraint_tolerance: float = CONSTRAINT_TOLERANCE,
     log=None,
 ) -> Result:
     """Levenberg-Marquardt on the boundary and the state with boundary modes added stage
@@ -991,8 +1422,10 @@ def optimize(
     step to NESTED_TOLERANCE and takes the residuals as they are. With ``margin``, every
     stage but the last runs on a state whose ``mpol`` and ``ntor`` are that many above
     the highest mode of its boundary, up to the input's, and the last on the input's.
-    BLAS runs on one thread during the run. Residuals that are not finite at the first
-    state raise a ValueError.
+    The last stage, once it has stalled, moves the shifts of the constraints of the
+    problem and goes on, until none moves by more than ``constraint_tolerance`` times
+    the size of the bounds of its constraint. BLAS runs on one thread during the run.
+    Residuals that are not finite at the first state raise a ValueError.
     """
     if max(stages) > problem.max_mode:
         message = f"stage {max(stages)} is above max_mode {problem.max_mode}"
@@ -1056,6 +1489,7 @@ def optimize(
         keys = boundary_modes(max_mode, active.ntor)
         slow = 0
         restored = False
+        weighed = False
         for _ in range(max_steps):
             point = iterate.point
             model = active.create_model(point.boundary)
@@ -1063,6 +1497,11 @@ def optimize(
             _, jacobian = active.residual_jacobian(
                 model, point.state, point.boundary, keys, tangents
             )
+            if not weighed:
+                # the modes of a stage decide how stiff a weight makes a constraint
+                if active.balance(jacobian):
+                    iterate.point = _on_shifts(active, point)
+                weighed = True
             refused = end.rejected_steps + end.failed_solves
             trial = _first_accepted_step(
                 active,
@@ -1080,6 +1519,13 @@ def optimize(
                     or restored
                     or refused == (end.rejected_steps + end.failed_solves)
                 ):
+                    if last and _moved_shifts(
+                        active, iterate, end, constraint_tolerance
+                    ):
+                        restored = False
+                        slow = 0
+                        iterate.damping = _FIRST_DAMPING
+                        continue
                     end.stopped = "no_step"
                     break
                 # the merit of a loose state can hide a drop smaller than its error
@@ -1109,7 +1555,7 @@ def optimize(
                         min(10.0 * iterate.tolerance, iterate.ceiling),
                     )
                 )
-            evaluation = active._evaluation(trial.point.balanced)
+            evaluation = active._evaluation(trial.point.raw)
             steps.append(
                 Step(
                     max_mode,
@@ -1135,14 +1581,18 @@ def optimize(
             elif not limited:
                 slow += 1
             if slow >= 3:
+                if last and _moved_shifts(active, iterate, end, constraint_tolerance):
+                    slow = 0
+                    continue
                 end.stopped = "stalled"
                 break
         if log is not None:
+            shifts = f", {end.shift_updates} shift updates" if active.lower.size else ""
             log(
                 f"modes {max_mode} stopped: {end.stopped},"
                 f" {end.rejected_steps} rejected steps,"
                 f" {end.failed_solves} failed solves,"
-                f" {end.tightened} tightened"
+                f" {end.tightened} tightened{shifts}"
             )
     point = iterate.point
     try:
@@ -1159,6 +1609,7 @@ def optimize(
         force_residual,
         steps,
         ends,
+        active.multipliers(),
     )
 
 
@@ -1178,6 +1629,7 @@ def converged_input(problem: JointProblem, boundary, *, pin_gauge: bool, ns: int
 
 
 __all__ = [
+    "CONSTRAINT_TOLERANCE",
     "LOOSEST_TOLERANCE",
     "NESTED_TOLERANCE",
     "RELAXATION_ITERATIONS",
@@ -1187,6 +1639,7 @@ __all__ = [
     "JointProblem",
     "QuasisymmetryProblem",
     "Result",
+    "Shifts",
     "Stage",
     "Step",
     "boundary_modes",
