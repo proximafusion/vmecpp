@@ -40,7 +40,7 @@ import jax.numpy as jnp
 import numpy as np
 import scipy.optimize
 
-from vmecpp import _continuation, _iteration, _qs, autodiff, geometry
+from vmecpp import _iteration, _qs, autodiff, geometry
 from vmecpp.cpp import _vmecpp  # type: ignore
 
 NESTED_TOLERANCE = 1.0e-12
@@ -114,34 +114,6 @@ def boundary_modes(max_mode: int, ntor: int) -> list[tuple[int, int, int]]:
         for n in range(-max_mode, max_mode + 1)
         if m > 0 or n > 0
     ]
-
-
-def _resized(
-    values: np.ndarray, ns: int, old: tuple[int, int], new: tuple[int, int]
-) -> np.ndarray:
-    """Blocks of (ns, mpol, ntor + 1) coefficients along the last axis on other modes.
-
-    The modes that ``new`` adds to ``old`` are zero.
-    """
-    lead = values.shape[:-1]
-    blocks = values.reshape(*lead, -1, ns, old[0], old[1] + 1)
-    resized = np.zeros((*blocks.shape[:-2], new[0], new[1] + 1))
-    mpol, columns = min(old[0], new[0]), min(old[1], new[1]) + 1
-    resized[..., :mpol, :columns] = blocks[..., :mpol, :columns]
-    return resized.reshape(*lead, -1)
-
-
-def _resized_boundary(boundary: np.ndarray, mpol: int, ntor: int) -> np.ndarray:
-    """Boundary coefficients of shape (..., mpol, 2 ntor + 1) on other modes."""
-    boundary = np.asarray(boundary)
-    resized = np.zeros((*boundary.shape[:-2], mpol, 2 * ntor + 1))
-    rows = min(mpol, boundary.shape[-2])
-    old_ntor = (boundary.shape[-1] - 1) // 2
-    span = min(ntor, old_ntor)
-    resized[..., :rows, ntor - span : ntor + span + 1] = boundary[
-        ..., :rows, old_ntor - span : old_ntor + span + 1
-    ]
-    return resized
 
 
 def _gmres(apply, precondition, rhs: np.ndarray) -> np.ndarray:
@@ -232,8 +204,7 @@ class JointProblem:
     default is one per processor. ``exact_products`` takes the Hessian products of the
     force Jacobian from Enzyme in a build that has it. Otherwise they are central
     differences of the force. Both cost about the same. A multigrid input runs on its
-    last resolution. ``parent`` is the problem whose compiled residuals a problem on
-    fewer modes shares.
+    last resolution.
 
     A subclass that defines ``constraints`` keeps their values between ``lower`` and
     ``upper``, each without a bound by default. ``weights`` gives the weights that the
@@ -249,7 +220,6 @@ class JointProblem:
     workers: int = field(default_factory=lambda: os.cpu_count() or 1)
     exact_products: bool = bool(_vmecpp.VMECPP_ENABLE_ENZYME)
     costs: Costs = field(default_factory=Costs)
-    parent: Any = None
     lower: Any = None
     upper: Any = None
     weights: Any = None
@@ -357,76 +327,10 @@ class JointProblem:
                 for block in range(12)
             ]
         )
-        if self.parent is None:
-            self._residuals = jax.jit(self._flat_residuals)
-            self._linearized = jax.jit(self._linearized_residuals)
-            self._along = jax.jit(self._residuals_along)
-        else:
-            # the residuals compile once, for the modes of the parent
-            self._residuals = self.parent._residuals
-            self._linearized = self.parent._linearized
-            self._along = self.parent._along
+        self._residuals = jax.jit(self._flat_residuals)
+        self._linearized = jax.jit(self._linearized_residuals)
+        self._along = jax.jit(self._residuals_along)
         self._last: tuple[tuple[bytes, bytes], np.ndarray] | None = None
-
-    def _at_resolution(self, mpol: int, ntor: int) -> JointProblem:
-        """This problem on a state of ``mpol`` and ``ntor`` below its own.
-
-        They hold every nonzero mode of the boundary. The angular grid is VMEC's default
-        for them. The residuals are those of this problem, with zeros in the modes its
-        state adds.
-        """
-        boundary = _resized_boundary(self.boundary0, mpol, ntor)
-        reduced = _continuation._step_input(
-            self.vmec_input.model_copy(update={"rbc": boundary[0], "zbs": boundary[1]}),
-            self.ns,
-            mpol,
-            ntor,
-            float(np.asarray(self.vmec_input.ftol_array)[-1]),
-            int(np.asarray(self.vmec_input.niter_array)[-1]),
-        )
-        reduced.ntheta, reduced.nzeta = 0, 0
-        return replace(
-            self,
-            vmec_input=reduced,
-            max_mode=min(self.max_mode, mpol - 1, ntor),
-            parent=self if self.parent is None else self.parent,
-            boundary_lower=_resized_boundary(self.boundary_lower, mpol, ntor),
-            boundary_upper=_resized_boundary(self.boundary_upper, mpol, ntor),
-        )
-
-    def _held_modes(self) -> tuple[int, int]:
-        """The highest m and abs(n) that are nonzero in the input's boundary."""
-        used = np.any(self.boundary0 != 0.0, axis=0)
-        rows = np.flatnonzero(np.any(used, axis=1))
-        columns = np.flatnonzero(np.any(used, axis=0))
-        return (
-            int(rows.max()) if rows.size else 0,
-            int(np.abs(columns - self.ntor).max()) if columns.size else 0,
-        )
-
-    def _full_flat(self, flat: np.ndarray) -> np.ndarray:
-        """Flat geometries along the last axis on the modes the residuals compile on."""
-        if self.parent is None:
-            return flat
-        head = 2 * self.ns
-        return np.concatenate(
-            [
-                flat[..., :head],
-                _resized(
-                    flat[..., head:],
-                    self.ns,
-                    (self.mpol, self.ntor),
-                    (self.parent.mpol, self.parent.ntor),
-                ),
-            ],
-            axis=-1,
-        )
-
-    def _full_boundary(self, boundary) -> np.ndarray:
-        """Boundary coefficients on the modes of the compiled residuals."""
-        if self.parent is None:
-            return np.asarray(boundary)
-        return _resized_boundary(boundary, self.parent.mpol, self.parent.ntor)
 
     def residuals(self, solved: geometry.Geometry, boundary: jax.Array) -> jax.Array:
         """The residual vector of a state.
@@ -596,10 +500,8 @@ class JointProblem:
         )[1]
 
     def _flat_geometry(self, model) -> np.ndarray:
-        return self._full_flat(
-            autodiff._cpp_geometry_flat(
-                model.get_geometry(), self.ns, self.mpol, self.ntor
-            )
+        return autodiff._cpp_geometry_flat(
+            model.get_geometry(), self.ns, self.mpol, self.ntor
         )
 
     def _poloidal_flux_along(self, model, state, direction) -> np.ndarray:
@@ -635,7 +537,7 @@ class JointProblem:
                 models,
                 range(count),
             )
-        return self._full_flat(result)
+        return result
 
     def _evaluation(self, raw: np.ndarray) -> Evaluation:
         """The evaluation of residuals followed by the values of the constraints."""
@@ -663,7 +565,7 @@ class JointProblem:
         The state need not be in force balance.
         """
         model.evaluate(2, 2, False)
-        raw = self._values(self._flat_geometry(model), self._full_boundary(boundary))
+        raw = self._values(self._flat_geometry(model), np.asarray(boundary))
         return self._evaluation(raw)
 
     def force_jacobian(self, model, state):
@@ -710,11 +612,10 @@ class JointProblem:
         model.set_state(state)
         model.evaluate(2, 2, False)
         flat = self._flat_geometry(model)
-        boundary = self._full_boundary(boundary)
-        shift = (boundary.shape[-1] - 1) // 2 - self.ntor
+        boundary = np.asarray(boundary)
         boundary_directions = np.zeros((len(keys), *boundary.shape))
-        for i, (row, m, column) in enumerate(keys):
-            boundary_directions[i, row, m, column + shift] = 1.0
+        for i, key in enumerate(keys):
+            boundary_directions[(i, *key)] = 1.0
         values = self._values(flat, boundary)
 
         def linearized(first: int) -> np.ndarray:
@@ -763,7 +664,7 @@ class JointProblem:
         model.evaluate(2, 2, False)
         flat = self._flat_geometry(model)
         force = np.array(model.get_forces())[self.interior]
-        full = self._full_boundary(boundary)
+        full = np.asarray(boundary)
         wide = jnp.asarray(full)
         values = self._values(flat, full)
         normal = np.zeros(state.size)
@@ -898,8 +799,7 @@ class Stage:
     ``rejected_steps`` counts the trial steps refused for their merit or force residual.
     ``failed_solves`` counts those on which VMEC raised. ``tightened`` counts the
     relaxations further for the accuracy of a merit. ``shift_updates`` counts the
-    updates of the shifts of the constraints. ``mpol`` and ``ntor`` are those of the
-    state the stage ran on.
+    updates of the shifts of the constraints.
     """
 
     max_mode: int
@@ -907,8 +807,6 @@ class Stage:
     rejected_steps: int = 0
     failed_solves: int = 0
     tightened: int = 0
-    mpol: int = 0
-    ntor: int = 0
     shift_updates: int = 0
 
 
@@ -1138,34 +1036,6 @@ def _restored(problem: JointProblem, point: _Point, end: Stage) -> _Point:
     end.tightened += 1
     restored = _joint_point(problem, point.boundary, model.get_state())
     return restored if np.isfinite(restored.merit) else point
-
-
-def _carried(
-    old: JointProblem,
-    new: JointProblem,
-    point: _Point,
-    tolerance: float,
-    *,
-    nested: bool,
-) -> _Point:
-    """The point on the modes of another problem, relaxed there to the tolerance."""
-    boundary = _resized_boundary(point.boundary, new.mpol, new.ntor)
-    sizes = (old.mpol, old.ntor), (new.mpol, new.ntor)
-    niter = None if nested or tolerance <= NESTED_TOLERANCE else RELAXATION_ITERATIONS
-    model = None
-    for state in (point.state + point.normal_step(), point.state):
-        try:
-            model = new.relax(
-                boundary, _resized(state, new.ns, *sizes), tolerance, niter
-            )
-            break
-        except RuntimeError:  # the state crosses flux surfaces on the new modes
-            continue
-    if model is None:
-        model = new.relax(boundary, ftol=tolerance, niter=niter)
-    if nested:
-        return _nested_point(new, boundary, model)
-    return _joint_point(new, boundary, model.get_state())
 
 
 def _step_scale(normal: np.ndarray) -> np.ndarray:
@@ -1407,7 +1277,6 @@ def optimize(
     nested: bool = False,
     error_fraction: float = 0.01,
     max_steps: int = 120,
-    margin: int | None = None,
     constraint_tolerance: float = CONSTRAINT_TOLERANCE,
     log=None,
 ) -> Result:
@@ -1419,46 +1288,25 @@ def optimize(
     the merit. The force tolerance stays between NESTED_TOLERANCE and LOOSEST_TOLERANCE.
     The last stage starts in force balance and relaxes every step to NESTED_TOLERANCE.
     The final state is relaxed to NESTED_TOLERANCE. ``nested`` instead converges every
-    step to NESTED_TOLERANCE and takes the residuals as they are. With ``margin``, every
-    stage but the last runs on a state whose ``mpol`` and ``ntor`` are that many above
-    the highest mode of its boundary, up to the input's, and the last on the input's.
-    The last stage, once it has stalled, moves the shifts of the constraints of the
-    problem and goes on, until none moves by more than ``constraint_tolerance`` times
-    the size of the bounds of its constraint. BLAS runs on one thread during the run.
-    Residuals that are not finite at the first state raise a ValueError.
+    step to NESTED_TOLERANCE and takes the residuals as they are. The last stage, once
+    it has stalled, moves the shifts of the constraints of the problem and goes on,
+    until none moves by more than ``constraint_tolerance`` times the size of the bounds
+    of its constraint. BLAS runs on one thread during the run. Residuals that are not
+    finite at the first state raise a ValueError.
     """
     if max(stages) > problem.max_mode:
         message = f"stage {max(stages)} is above max_mode {problem.max_mode}"
         raise ValueError(message)
-    if margin is not None and margin < 1:
-        message = f"margin needs to be at least 1, but is {margin}"
-        raise ValueError(message)
     start = time.perf_counter()
-    reduced: dict[tuple[int, int], JointProblem] = {}
-
-    def staged(index: int) -> JointProblem:
-        """The problem on the modes of a stage."""
-        if margin is None or index == len(stages) - 1:
-            return problem
-        held_m, held_n = problem._held_modes()
-        mpol = min(problem.mpol, max(stages[index], held_m) + margin)
-        ntor = min(problem.ntor, max(stages[index], held_n) + margin)
-        if (mpol, ntor) == (problem.mpol, problem.ntor):
-            return problem
-        if (mpol, ntor) not in reduced:
-            reduced[mpol, ntor] = problem._at_resolution(mpol, ntor)
-        return reduced[mpol, ntor]
-
-    active = staged(0)
-    boundary = active.boundary0.copy()
-    model = active.relax(boundary, ftol=_FIRST_TOLERANCE)
+    boundary = problem.boundary0.copy()
+    model = problem.relax(boundary, ftol=_FIRST_TOLERANCE)
     if nested:
-        first = _nested_point(active, boundary, model)
+        first = _nested_point(problem, boundary, model)
         if np.isfinite(first.merit):
-            first = _relaxed_further(active, first, NESTED_TOLERANCE) or first
+            first = _relaxed_further(problem, first, NESTED_TOLERANCE) or first
         iterate = _Iterate(first, NESTED_TOLERANCE)
     else:
-        first = _joint_point(active, boundary, model.get_state())
+        first = _joint_point(problem, boundary, model.get_state())
         iterate = _Iterate(first, _FIRST_TOLERANCE)
     if not np.isfinite(iterate.point.merit):
         message = "the residuals are not finite at the first state"
@@ -1467,44 +1315,33 @@ def optimize(
     ends: list[Stage] = []
     for index, max_mode in enumerate(stages):
         last = index == len(stages) - 1
-        following = staged(index)
-        end = Stage(max_mode, mpol=following.mpol, ntor=following.ntor)
+        end = Stage(max_mode)
         ends.append(end)
         iterate.damping = _FIRST_DAMPING
         iterate.ceiling = LOOSEST_TOLERANCE
-        if following is not active:
-            iterate.point = _carried(
-                active,
-                following,
-                iterate.point,
-                NESTED_TOLERANCE if nested or last else iterate.tolerance,
-                nested=nested,
-            )
-            active = following
-        elif not nested and last:
-            # the last stage takes its derivatives in force balance
-            iterate.point = _restored(active, iterate.point, end)
         if not nested and last:
+            # the last stage takes its derivatives in force balance
+            iterate.point = _restored(problem, iterate.point, end)
             iterate.tolerance = iterate.ceiling = NESTED_TOLERANCE
-        keys = boundary_modes(max_mode, active.ntor)
+        keys = boundary_modes(max_mode, problem.ntor)
         slow = 0
         restored = False
         weighed = False
         for _ in range(max_steps):
             point = iterate.point
-            model = active.create_model(point.boundary)
-            tangents = active.state_tangents(model, point.state, keys, point.matrix)
-            _, jacobian = active.residual_jacobian(
+            model = problem.create_model(point.boundary)
+            tangents = problem.state_tangents(model, point.state, keys, point.matrix)
+            _, jacobian = problem.residual_jacobian(
                 model, point.state, point.boundary, keys, tangents
             )
             if not weighed:
                 # the modes of a stage decide how stiff a weight makes a constraint
-                if active.balance(jacobian):
-                    iterate.point = _on_shifts(active, point)
+                if problem.balance(jacobian):
+                    iterate.point = _on_shifts(problem, point)
                 weighed = True
             refused = end.rejected_steps + end.failed_solves
             trial = _first_accepted_step(
-                active,
+                problem,
                 iterate,
                 keys,
                 tangents,
@@ -1520,7 +1357,7 @@ def optimize(
                     or refused == (end.rejected_steps + end.failed_solves)
                 ):
                     if last and _moved_shifts(
-                        active, iterate, end, constraint_tolerance
+                        problem, iterate, end, constraint_tolerance
                     ):
                         restored = False
                         slow = 0
@@ -1529,7 +1366,7 @@ def optimize(
                     end.stopped = "no_step"
                     break
                 # the merit of a loose state can hide a drop smaller than its error
-                iterate.point = _restored(active, iterate.point, end)
+                iterate.point = _restored(problem, iterate.point, end)
                 iterate.tolerance = NESTED_TOLERANCE
                 iterate.damping = _FIRST_DAMPING
                 restored = True
@@ -1555,7 +1392,7 @@ def optimize(
                         min(10.0 * iterate.tolerance, iterate.ceiling),
                     )
                 )
-            evaluation = active._evaluation(trial.point.raw)
+            evaluation = problem._evaluation(trial.point.raw)
             steps.append(
                 Step(
                     max_mode,
@@ -1581,13 +1418,15 @@ def optimize(
             elif not limited:
                 slow += 1
             if slow >= 3:
-                if last and _moved_shifts(active, iterate, end, constraint_tolerance):
+                if last and _moved_shifts(problem, iterate, end, constraint_tolerance):
                     slow = 0
                     continue
                 end.stopped = "stalled"
                 break
         if log is not None:
-            shifts = f", {end.shift_updates} shift updates" if active.lower.size else ""
+            shifts = (
+                f", {end.shift_updates} shift updates" if problem.lower.size else ""
+            )
             log(
                 f"modes {max_mode} stopped: {end.stopped},"
                 f" {end.rejected_steps} rejected steps,"
@@ -1596,20 +1435,20 @@ def optimize(
             )
     point = iterate.point
     try:
-        model = active.relax(
+        model = problem.relax(
             point.boundary, point.state + point.normal_step(), NESTED_TOLERANCE
         )
     except RuntimeError:  # the normal step crossed flux surfaces
-        model = active.relax(point.boundary, point.state, NESTED_TOLERANCE)
+        model = problem.relax(point.boundary, point.state, NESTED_TOLERANCE)
     force_residual = model.fsqr + model.fsqz + model.fsql
     return Result(
         point.boundary,
         np.array(model.get_state()),
-        active.evaluate(model, point.boundary),
+        problem.evaluate(model, point.boundary),
         force_residual,
         steps,
         ends,
-        active.multipliers(),
+        problem.multipliers(),
     )
 
 
