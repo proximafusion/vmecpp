@@ -10,12 +10,17 @@
 #include <pybind11/stl/filesystem.h>
 
 #include <Eigen/Dense>
+#include <atomic>
+#include <exception>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <type_traits>  // std::is_same_v
 #include <utility>      // std::move
+#include <vector>
 
 #include "vmecpp/common/magnetic_configuration_lib/magnetic_configuration_lib.h"
 #include "vmecpp/common/makegrid_lib/makegrid_lib.h"
@@ -755,6 +760,7 @@ class VmecModel {
     const int gS = static_cast<int>(model.r1_e.size());
     if (exact_dgeom_.size() != static_cast<Eigen::Index>(20 * gS)) {
       exact_dgeom_.setZero(20 * gS);
+      exact_dgeom_surfaces_.clear();
     }
     // The primal geometry depends only on the current state, not on v, so cache
     // it: a Krylov solve calls this many times at the same state. SetState
@@ -770,8 +776,9 @@ class VmecModel {
     }
     vmec_->physical_x_backup_[0]->setZero();
     UnflattenActive(*vmec_->physical_x_backup_[0], vmec_->s_, v);
-    model.packGeometry(*vmec_->physical_x_backup_[0], *vmec_->physical_x_[0],
-                       exact_dgeom_.data(), gS, /*primal=*/false);
+    model.packGeometryTangent(*vmec_->physical_x_backup_[0],
+                              *vmec_->physical_x_[0], exact_dgeom_.data(), gS,
+                              exact_dgeom_surfaces_);
     model.applyExactForceJacobian(
         exact_primal_.data(), exact_dgeom_.data(), gS, *vmec_->physical_f_[0],
         *vmec_->decomposed_f_[0], always_fix_m1_gauge);
@@ -965,6 +972,21 @@ class VmecModel {
 #endif
   }
 
+  Eigen::VectorXd ForceProduct(const Eigen::VectorXd &v, bool exact,
+                               double eps_rel) {
+#ifdef VMECPP_ENABLE_ENZYME
+    if (exact) {
+      return ExactHessianVectorProduct(v, /*always_fix_m1_gauge=*/true);
+    }
+#else
+    if (exact) {
+      throw std::runtime_error(
+          "exact_hessian_vector_product requires an Enzyme-enabled build");
+    }
+#endif
+    return HessianVectorProduct(v, eps_rel);
+  }
+
   std::unique_ptr<vmecpp::Vmec> vmec_;
 
   // Cached primal geometry for the exact force-Jacobian transpose: it depends
@@ -973,9 +995,10 @@ class VmecModel {
   mutable Eigen::VectorXd exact_primal_;
   mutable bool exact_primal_valid_ = false;
 
-  // The geometry tangent of the exact product is zeroed once. packGeometry
-  // writes the same entries on every call.
+  // The geometry tangent of the exact product is zeroed once. Each call zeroes
+  // the surfaces of the last one in exact_dgeom_surfaces_ before writing.
   Eigen::VectorXd exact_dgeom_;
+  std::vector<int> exact_dgeom_surfaces_;
 
   // Preconditioner / Nestor update bookkeeping, mirroring the like-named Vmec
   // members; the Python loop drives the iteration counters via Evaluate, so the
@@ -983,6 +1006,154 @@ class VmecModel {
   int last_preconditioner_update_ = 0;
   int last_full_update_nestor_ = 0;
   bool last_need_restart_ = false;
+};
+
+template <typename Fn>
+void RunOnWorkers(int num_workers, int num_items, Fn &&fn) {
+  if (num_items <= 0) {
+    return;
+  }
+  if (num_workers <= 1 || num_items == 1) {
+    for (int item = 0; item < num_items; ++item) {
+      fn(0, item);
+    }
+    return;
+  }
+  const int threads_to_run = std::min(num_workers, num_items);
+  std::atomic<int> next_item{0};
+  std::mutex error_mutex;
+  std::exception_ptr first_error = nullptr;
+  auto worker_loop = [&](int worker_id) {
+    while (true) {
+      const int item = next_item.fetch_add(1, std::memory_order_relaxed);
+      if (item >= num_items) {
+        break;
+      }
+      try {
+        fn(worker_id, item);
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(error_mutex);
+        if (!first_error) {
+          first_error = std::current_exception();
+        }
+        next_item.store(num_items, std::memory_order_relaxed);
+        break;
+      }
+    }
+  };
+  std::vector<std::thread> pool;
+  pool.reserve(threads_to_run - 1);
+  for (int w = 1; w < threads_to_run; ++w) {
+    pool.emplace_back(worker_loop, w);
+  }
+  worker_loop(0);
+  for (std::thread &t : pool) {
+    t.join();
+  }
+  if (first_error) {
+    std::rethrow_exception(first_error);
+  }
+}
+
+void AssembleBlockTridiagonalOnModels(
+    const std::vector<VmecModel *> &models, int state_size,
+    const Eigen::Ref<const Eigen::VectorXi> &group_offsets,
+    const Eigen::Ref<const Eigen::VectorXi> &group_indices,
+    const Eigen::Ref<const Eigen::VectorXi> &row_offsets,
+    const Eigen::Ref<const Eigen::VectorXi> &row_gather,
+    const Eigen::Ref<const Eigen::VectorXi> &row_targets,
+    py::array_t<double, py::array::c_style> m_blocks_flat, bool exact,
+    double eps_rel) {
+  if (models.empty()) {
+    throw std::runtime_error("assemble_block_tridiagonal requires a model");
+  }
+  double *flat = m_blocks_flat.mutable_data();
+  const int num_groups = static_cast<int>(group_offsets.size()) - 1;
+  const int num_workers = static_cast<int>(models.size());
+  py::gil_scoped_release release;
+  std::vector<Eigen::VectorXd> probes(
+      std::min(num_workers, std::max(1, num_groups)),
+      Eigen::VectorXd::Zero(state_size));
+  RunOnWorkers(num_workers, num_groups, [&](int worker_id, int g) {
+    Eigen::VectorXd &probe = probes[worker_id];
+    const int p_begin = group_offsets[g];
+    const int p_end = group_offsets[g + 1];
+    for (int p = p_begin; p < p_end; ++p) {
+      probe[group_indices[p]] = 1.0;
+    }
+    const Eigen::VectorXd product =
+        models[worker_id]->ForceProduct(probe, exact, eps_rel);
+    for (int p = p_begin; p < p_end; ++p) {
+      probe[group_indices[p]] = 0.0;
+    }
+    const int r_begin = row_offsets[g];
+    const int r_end = row_offsets[g + 1];
+    for (int r = r_begin; r < r_end; ++r) {
+      const double value = product[row_gather[r]];
+      if (value != 0.0) {
+        flat[row_targets[r]] = value;
+      }
+    }
+  });
+}
+
+class BlockTridiagonalFactors {
+ public:
+  BlockTridiagonalFactors(std::vector<Eigen::MatrixXd> lu,
+                          std::vector<Eigen::VectorXi> piv,
+                          std::vector<Eigen::MatrixXd> lower,
+                          std::vector<Eigen::MatrixXd> upper,
+                          std::vector<Eigen::VectorXi> members)
+      : ns_(static_cast<int>(members.size())),
+        lu_(std::move(lu)),
+        piv_(std::move(piv)),
+        lower_(std::move(lower)),
+        upper_(std::move(upper)),
+        members_(std::move(members)) {}
+
+  Eigen::VectorXd SolveVector(
+      const Eigen::Ref<const Eigen::VectorXd> &rhs) const {
+    std::vector<Eigen::VectorXd> solved(ns_);
+    for (int j = 0; j < ns_; ++j) {
+      const Eigen::VectorXi &idx = members_[j];
+      Eigen::VectorXd forward(idx.size());
+      for (Eigen::Index r = 0; r < idx.size(); ++r) {
+        forward[r] = rhs[idx[r]];
+      }
+      if (j > 0) {
+        forward.noalias() -= lower_[j] * solved[j - 1];
+      }
+      const Eigen::VectorXi &piv = piv_[j];
+      for (Eigen::Index i = 0; i < piv.size(); ++i) {
+        if (piv[i] != i) {
+          std::swap(forward[i], forward[piv[i]]);
+        }
+      }
+      lu_[j].triangularView<Eigen::UnitLower>().solveInPlace(forward);
+      lu_[j].triangularView<Eigen::Upper>().solveInPlace(forward);
+      solved[j] = std::move(forward);
+    }
+    Eigen::VectorXd result = Eigen::VectorXd::Zero(rhs.size());
+    for (int j = ns_ - 1; j >= 0; --j) {
+      const Eigen::VectorXi &idx = members_[j];
+      Eigen::VectorXd &x_j = solved[j];
+      if (j + 1 < ns_) {
+        x_j.noalias() -= upper_[j] * solved[j + 1];
+      }
+      for (Eigen::Index r = 0; r < idx.size(); ++r) {
+        result[idx[r]] = x_j[r];
+      }
+    }
+    return result;
+  }
+
+ private:
+  int ns_;
+  std::vector<Eigen::MatrixXd> lu_;
+  std::vector<Eigen::VectorXi> piv_;
+  std::vector<Eigen::MatrixXd> lower_;
+  std::vector<Eigen::MatrixXd> upper_;
+  std::vector<Eigen::VectorXi> members_;
 };
 
 }  // anonymous namespace
@@ -1922,12 +2093,16 @@ PYBIND11_MODULE(_vmecpp, m) {
   // Single-resolution iteration model: exposes the forward model and the
   // time-step / restart primitives so the equilibrium iteration can be driven
   // from Python (see vmecpp._iteration).
+  // The calls that do the work release the GIL. Models on separate Python
+  // threads then run them concurrently.
   py::class_<VmecModel>(m, "VmecModel")
       .def_static("create", &VmecModel::Create, py::arg("indata"),
-                  py::arg("ns"), py::arg("initial_state") = std::nullopt)
+                  py::arg("ns"), py::arg("initial_state") = std::nullopt,
+                  py::call_guard<py::gil_scoped_release>())
       .def("evaluate", &VmecModel::Evaluate, py::arg("iter1"), py::arg("iter2"),
            py::arg("precondition") = true,
-           py::arg("always_fix_m1_gauge") = true)
+           py::arg("always_fix_m1_gauge") = true,
+           py::call_guard<py::gil_scoped_release>())
       .def_property_readonly("need_restart", &VmecModel::need_restart)
       .def_property_readonly("have_to_flip_theta",
                              &VmecModel::have_to_flip_theta)
@@ -1943,7 +2118,7 @@ PYBIND11_MODULE(_vmecpp, m) {
       .def("reinitialize", &VmecModel::Reinitialize)
       .def("refine_to", &VmecModel::RefineTo, py::arg("new_ns"),
            py::arg("interpolation") = py::none())
-      .def("solve", &VmecModel::Solve)
+      .def("solve", &VmecModel::Solve, py::call_guard<py::gil_scoped_release>())
       .def_property_readonly(
           "always_fix_m1_gauge", &VmecModel::always_fix_m1_gauge,
           "indata.always_fix_m1_gauge: zero the m=1 gauge force from the first "
@@ -1955,25 +2130,29 @@ PYBIND11_MODULE(_vmecpp, m) {
       .def("get_state", &VmecModel::GetState)
       .def("set_state", &VmecModel::SetState, py::arg("state"))
       .def("get_forces", &VmecModel::GetForces)
-      .def("get_geometry", &VmecModel::GetGeometry)
+      .def("get_geometry", &VmecModel::GetGeometry,
+           py::call_guard<py::gil_scoped_release>())
       .def("geometry_state_vjp", &VmecModel::GeometryStateVjp,
            py::arg("coefficient_bar"),
            py::arg("poloidal_flux_bar") = Eigen::VectorXd())
       .def("apply_preconditioner", &VmecModel::ApplyPreconditioner,
            py::arg("v"))
       .def("hessian_vector_product", &VmecModel::HessianVectorProduct,
-           py::arg("v"), py::arg("eps_rel") = 1e-7)
+           py::arg("v"), py::arg("eps_rel") = 1e-7,
+           py::call_guard<py::gil_scoped_release>())
 #ifdef VMECPP_ENABLE_ENZYME
       // Both directions are required: the reverse adjoint needs H^T, and
       // deflating the augmented Hessian's structural null space needs both a
       // row and a column probe.
       .def("exact_hessian_vector_product",
            &VmecModel::ExactHessianVectorProduct, py::arg("v"),
-           py::arg("always_fix_m1_gauge") = true)
+           py::arg("always_fix_m1_gauge") = true,
+           py::call_guard<py::gil_scoped_release>())
       .def("exact_hessian_vector_product_transpose",
            &VmecModel::ExactHessianVectorProductTranspose, py::arg("w"),
            py::arg("always_fix_m1_gauge") = true)
-      .def("chip_state_vjp", &VmecModel::ChipStateVjp, py::arg("chip_bar"))
+      .def("chip_state_vjp", &VmecModel::ChipStateVjp, py::arg("chip_bar"),
+           py::call_guard<py::gil_scoped_release>())
       .def("profile_vjp", &VmecModel::ProfileVjp, py::arg("force_bar"),
            py::arg("poloidal_flux_bar"))
 #endif  // VMECPP_ENABLE_ENZYME
@@ -2011,4 +2190,19 @@ PYBIND11_MODULE(_vmecpp, m) {
       .def_property_readonly("raxis_c", &VmecModel::raxis_c)
       .def_property_readonly("chip_h", &VmecModel::chip_h)
       .def_static("openmp_enabled", &VmecModel::openmp_enabled);
+
+  py::class_<BlockTridiagonalFactors>(m, "BlockTridiagonalFactors")
+      .def(py::init<std::vector<Eigen::MatrixXd>, std::vector<Eigen::VectorXi>,
+                    std::vector<Eigen::MatrixXd>, std::vector<Eigen::MatrixXd>,
+                    std::vector<Eigen::VectorXi>>(),
+           py::arg("lu"), py::arg("piv"), py::arg("lower"), py::arg("upper"),
+           py::arg("members"))
+      .def("solve_vector", &BlockTridiagonalFactors::SolveVector,
+           py::arg("rhs"), py::call_guard<py::gil_scoped_release>());
+
+  m.def("assemble_block_tridiagonal", &AssembleBlockTridiagonalOnModels,
+        py::arg("models"), py::arg("state_size"), py::arg("group_offsets"),
+        py::arg("group_indices"), py::arg("row_offsets"), py::arg("row_gather"),
+        py::arg("row_targets"), py::arg("blocks_flat"), py::arg("exact"),
+        py::arg("eps_rel"));
 }  // NOLINT(readability/fn_size)
