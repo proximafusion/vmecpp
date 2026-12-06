@@ -1,16 +1,13 @@
 # SPDX-FileCopyrightText: 2024-present Proxima Fusion GmbH <info@proximafusion.com>
 #
 # SPDX-License-Identifier: MIT
-"""Quasi-axisymmetry from a rotating ellipse by SIMSOPT, nested VMEC and vmecpp.joint.
-
-The aspect ratio and the mean iota are held as constraints in nested and joint and as
-quadratic targets in SIMSOPT's LeastSquaresProblem. A cold converged run read by SIMSOPT
-checks each final boundary.
-"""
+"""Quasi-axisymmetry from a rotating ellipse by SIMSOPT, nested VMEC and
+vmecpp.joint."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import multiprocessing
 import os
 import tempfile
@@ -40,20 +37,11 @@ from vmecpp.simsopt_compat import Vmec as SimsoptVmec
 jax.config.update("jax_enable_x64", True)
 
 CTH_LIKE = Path(__file__).parent / "data" / "cth_like_fixed_bdy.json"
-
 SIMSOPT_STAGE_EVALUATIONS = 25
-"""Largest number of base evaluations of one SIMSOPT stage."""
-
 _SIMSOPT_ABS_STEP = 1.0e-7
-"""Absolute finite-difference step for SIMSOPT boundary modes."""
-
 _SIMSOPT_REL_STEP = 1.0e-5
-"""Relative finite-difference step for SIMSOPT boundary modes."""
-
 _SIMSOPT_FAILURE_RESIDUAL = 1.0e6
-"""Residual returned to SciPy when a trial equilibrium fails to converge."""
-
-_WORKER_STATE: list[Any] = []
+_WORKER: list[Any] = []
 
 
 class _CountingVmec(SimsoptVmec):
@@ -61,9 +49,7 @@ class _CountingVmec(SimsoptVmec):
 
     def __init__(self, filename: str, **kwargs: Any) -> None:
         super().__init__(filename, **kwargs)
-        self.force_evaluations = 0
-        self.solves = 0
-        self.failed_solves = 0
+        self.counts = np.zeros(3, dtype=int)
 
     def run(
         self,
@@ -74,107 +60,63 @@ class _CountingVmec(SimsoptVmec):
             return
         try:
             super().run(restart_from=restart_from, max_threads=max_threads)
-            self.solves += 1
+            self.counts[1] += 1
             if self.wout is not None:
-                self.force_evaluations += int(self.wout.itfsq)
+                self.counts[0] += int(self.wout.itfsq)
         except ObjectiveFailure:
-            self.failed_solves += 1
+            self.counts[2] += 1
             raise
 
 
-def _configure_simsopt_stage(
-    vmec_obj: _CountingVmec,
-    rbc: np.ndarray,
-    zbs: np.ndarray,
-    max_mode: int,
-) -> None:
-    mpol, ncols = rbc.shape
-    for m in range(mpol):
-        for n in range(ncols):
-            vmec_obj.boundary.rc[m, n] = rbc[m, n]
-            vmec_obj.boundary.zs[m, n] = zbs[m, n]
-    vmec_obj.boundary.local_full_x = vmec_obj.boundary.get_dofs()
-    surface = vmec_obj.boundary
-    surface.fix_all()
-    surface.fixed_range(
-        mmin=0, mmax=max_mode, nmin=-max_mode, nmax=max_mode, fixed=False
-    )
-    surface.fix("rc(0,0)")
+class _SimsoptEvaluator:
+    """Stage-aware evaluator of SIMSOPT's LeastSquaresProblem."""
+
+    def __init__(self, input_path: str, kwargs: dict[str, Any]) -> None:
+        self.vmec = _CountingVmec(
+            input_path, verbose=False, ntheta=kwargs["ntheta"], nphi=kwargs["nphi"]
+        )
+        self.qs = QuasisymmetryRatioResidual(self.vmec, **kwargs["qs"])
+        tuples: Any = [
+            (self.qs.residuals, 0.0, 1.0),
+            (self.vmec.aspect, kwargs["aspect"], 1.0),
+            (self.vmec.mean_iota, kwargs["mean_iota"], 1.0),
+        ]
+        self.problem = LeastSquaresProblem.from_tuples(tuples)
+        self.stage_index: int | None = None
+
+    def set_stage(self, rbc: np.ndarray, zbs: np.ndarray, max_mode: int) -> None:
+        mpol, ncols = rbc.shape
+        self.vmec.boundary.rc[:mpol, :ncols] = rbc
+        self.vmec.boundary.zs[:mpol, :ncols] = zbs
+        self.vmec.boundary.local_full_x = self.vmec.boundary.get_dofs()
+        self.vmec.boundary.fix_all()
+        self.vmec.boundary.fixed_range(
+            mmin=0, mmax=max_mode, nmin=-max_mode, nmax=max_mode, fixed=False
+        )
+        self.vmec.boundary.fix("rc(0,0)")
+
+    def evaluate_delta(
+        self, payload: tuple[int, int, np.ndarray, np.ndarray, np.ndarray, int]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        stage_index, max_mode, rbc, zbs, x, size = payload
+        if self.stage_index != stage_index:
+            self.set_stage(rbc, zbs, max_mode)
+            self.stage_index = stage_index
+        before = self.vmec.counts.copy()
+        try:
+            residuals = np.asarray(self.problem.residuals(x), dtype=float)
+        except Exception:
+            residuals = np.full(size, _SIMSOPT_FAILURE_RESIDUAL)
+        return residuals, self.vmec.counts - before
 
 
-def _make_simsopt_problem(
-    input_path: str,
-    surfaces: tuple[float, ...],
-    helicity_m: int,
-    helicity_n: int,
-    ntheta: int,
-    nphi: int,
-    aspect: float,
-    mean_iota: float,
-) -> tuple[_CountingVmec, QuasisymmetryRatioResidual, LeastSquaresProblem]:
-    vmec_obj = _CountingVmec(input_path, verbose=False, ntheta=ntheta, nphi=nphi)
-    qs = QuasisymmetryRatioResidual(
-        vmec_obj,
-        np.asarray(surfaces),
-        helicity_m=helicity_m,
-        helicity_n=helicity_n,
-        ntheta=ntheta,
-        nphi=nphi,
-    )
-    tuples: Any = [
-        (qs.residuals, 0.0, 1.0),
-        (vmec_obj.aspect, aspect, 1.0),
-        (vmec_obj.mean_iota, mean_iota, 1.0),
-    ]
-    least_squares_problem = LeastSquaresProblem.from_tuples(tuples)
-    return vmec_obj, qs, least_squares_problem
-
-
-def _init_simsopt_worker(
-    input_path: str,
-    surfaces: tuple[float, ...],
-    helicity_m: int,
-    helicity_n: int,
-    ntheta: int,
-    nphi: int,
-    aspect: float,
-    mean_iota: float,
-) -> None:
+def _init_worker(input_path: str, kwargs: dict[str, Any]) -> None:
     os.environ["OMP_NUM_THREADS"] = "1"
-    vmec_obj, _, least_squares_problem = _make_simsopt_problem(
-        input_path,
-        surfaces,
-        helicity_m,
-        helicity_n,
-        ntheta,
-        nphi,
-        aspect,
-        mean_iota,
-    )
-    _WORKER_STATE[:] = [vmec_obj, least_squares_problem, None]
+    _WORKER[:] = [_SimsoptEvaluator(input_path, kwargs)]
 
 
-def _eval_simsopt_worker(
-    payload: tuple[int, int, np.ndarray, np.ndarray, np.ndarray, int],
-) -> tuple[np.ndarray, int, int, int]:
-    stage_index, max_mode, rbc, zbs, x, size = payload
-    vmec_obj, least_squares_problem, current_stage = _WORKER_STATE
-    if current_stage != stage_index:
-        _configure_simsopt_stage(vmec_obj, rbc, zbs, max_mode)
-        _WORKER_STATE[2] = stage_index
-    before_evals = vmec_obj.force_evaluations
-    before_solves = vmec_obj.solves
-    before_failed = vmec_obj.failed_solves
-    try:
-        residuals = np.asarray(least_squares_problem.residuals(x), dtype=float)
-    except Exception:
-        residuals = np.full(size, _SIMSOPT_FAILURE_RESIDUAL)
-    return (
-        residuals,
-        vmec_obj.force_evaluations - before_evals,
-        vmec_obj.solves - before_solves,
-        vmec_obj.failed_solves - before_failed,
-    )
+def _call_worker(payload: Any) -> tuple[np.ndarray, np.ndarray]:
+    return _WORKER[0].evaluate_delta(payload)
 
 
 def rotating_ellipse(mpol: int, ntor: int, ns: int, nfp: int = 2) -> vmecpp.VmecInput:
@@ -202,118 +144,99 @@ def rotating_ellipse(mpol: int, ntor: int, ns: int, nfp: int = 2) -> vmecpp.Vmec
 
 
 def in_processes(run_fn, cases, processes: int) -> None:
-    """Print the lines that ``run_fn`` returns for each case in order.
-
-    Up to ``processes`` cases run concurrently in separate processes.
-    """
-    context = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(processes, mp_context=context) as pool:
+    """Print the lines that ``run_fn`` returns for each case in order."""
+    ctx = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(processes, mp_context=ctx) as pool:
         for lines in [pool.submit(run_fn, *case) for case in cases]:
             print("\n".join(lines.result()), flush=True)
 
 
 def check(problem: QuasisymmetryProblem, boundary: np.ndarray) -> str:
-    """The QS error, aspect ratio, mean iota and constraint misses of a cold run."""
-    wout = vmecpp.run(
-        converged_input(problem, boundary, pin_gauge=True),
-        verbose=False,
-        max_threads=1,
-    ).wout
+    """Cold converged verification run read by SIMSOPT."""
+    indata = converged_input(problem, boundary, pin_gauge=True)
+    wout = vmecpp.run(indata, verbose=False, max_threads=1).wout
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "wout_check.nc"
         wout.save(path)
-        quasisymmetry = QuasisymmetryRatioResidual(
+        qs = QuasisymmetryRatioResidual(
             Vmec(str(path)),
             np.asarray(problem.surfaces),
             helicity_m=problem.helicity_m,
             helicity_n=problem.helicity_n,
         ).total()
     mean_iota = float(np.mean(np.asarray(wout.iotas)[1:]))
-    force_residual = max(float(wout.fsqr), float(wout.fsqz), float(wout.fsql))
+    fsq = max(float(wout.fsqr), float(wout.fsqz), float(wout.fsql))
     return (
-        f"  converged run on {wout.ns} surfaces: force residual"
-        f" {force_residual:.1e}, QS {quasisymmetry:.3e},"
-        f" aspect {wout.aspect:.6f} ({wout.aspect - problem.aspect:+.1e}),"
+        f"  converged run on {wout.ns} surfaces: force residual {fsq:.1e},"
+        f" QS {qs:.3e}, aspect {wout.aspect:.6f} ({wout.aspect - problem.aspect:+.1e}),"
         f" mean iota {mean_iota:.6f} ({mean_iota - problem.mean_iota:+.1e})"
     )
 
 
 def _run_simsopt_stage(
-    main_vmec: _CountingVmec,
-    main_problem: LeastSquaresProblem,
-    pool: ProcessPoolExecutor | None,
+    main_eval: _SimsoptEvaluator,
+    map_fn: Any,
     stage_index: int,
     max_mode: int,
     max_nfev: int,
-) -> tuple[Any, float, int, int, int]:
-    main_vmec.set_indata()
-    assert main_vmec.indata is not None
-    rbc = np.array(main_vmec.indata.rbc, copy=True)
-    zbs = np.array(main_vmec.indata.zbs, copy=True)
-    _configure_simsopt_stage(main_vmec, rbc, zbs, max_mode)
-    x0 = np.copy(main_problem.x)
-    t_eval = time.perf_counter()
-    f0 = np.asarray(main_problem.residuals(x0), dtype=float)
-    solve_seconds = time.perf_counter() - t_eval
+) -> tuple[Any, float, np.ndarray]:
+    main_eval.vmec.set_indata()
+    assert main_eval.vmec.indata is not None
+    rbc = np.array(main_eval.vmec.indata.rbc, copy=True)
+    zbs = np.array(main_eval.vmec.indata.zbs, copy=True)
+    main_eval.set_stage(rbc, zbs, max_mode)
+    x0 = np.copy(main_eval.problem.x)
+    t0 = time.perf_counter()
+    f0 = np.asarray(main_eval.problem.residuals(x0), dtype=float)
+    solve_seconds = time.perf_counter() - t0
     if not np.all(np.isfinite(f0)):
         message = "residuals are not finite at the stage start"
         raise ValueError(message)
     size = f0.size
-    last_x = [np.copy(x0)]
-    last_f = [f0]
-    worker_evals = 0
-    worker_solves = 0
-    worker_failed = 0
+    last_x, last_f = [np.copy(x0)], [f0]
+    counts = np.zeros(3, dtype=int)
 
     def fun(x: np.ndarray) -> np.ndarray:
         nonlocal solve_seconds
         t_call = time.perf_counter()
         try:
-            residuals = np.asarray(main_problem.residuals(x), dtype=float)
+            residuals = np.asarray(main_eval.problem.residuals(x), dtype=float)
         except Exception:
             residuals = np.full(size, _SIMSOPT_FAILURE_RESIDUAL)
         solve_seconds += time.perf_counter() - t_call
-        last_x[0] = np.copy(x)
-        last_f[0] = residuals
+        last_x[0], last_f[0] = np.copy(x), residuals
         return residuals
 
     def jac(x: np.ndarray) -> np.ndarray:
-        nonlocal solve_seconds, worker_evals, worker_solves, worker_failed
+        nonlocal solve_seconds
         base = last_f[0] if np.array_equal(x, last_x[0]) else fun(x)
         steps = cast(Any, finite_difference_steps)(
             x, abs_step=_SIMSOPT_ABS_STEP, rel_step=_SIMSOPT_REL_STEP
         )
-        payloads = []
-        for j in range(x.size):
-            perturbed = np.copy(x)
-            perturbed[j] += steps[j]
-            payloads.append((stage_index, max_mode, rbc, zbs, perturbed, size))
+        unit = np.eye(x.size) * steps[:, None]
+        payloads = [
+            (stage_index, max_mode, rbc, zbs, x + unit[j], size) for j in range(x.size)
+        ]
         t_jac = time.perf_counter()
-        if pool is not None:
-            columns = list(pool.map(_eval_simsopt_worker, payloads))
-        else:
-            columns = [_eval_simsopt_worker(item) for item in payloads]
+        cols = list(map_fn(_call_worker, payloads))
         solve_seconds += time.perf_counter() - t_jac
-        jacobian = np.empty((size, x.size), dtype=float)
-        for j, (fp, evals, solves, failed) in enumerate(columns):
-            jacobian[:, j] = (fp - base) / steps[j]
-            worker_evals += evals
-            worker_solves += solves
-            worker_failed += failed
-        return jacobian
+        counts[:] += sum((c for _, c in cols), np.zeros(3, dtype=int))
+        return np.column_stack(
+            [(fp - base) / steps[j] for j, (fp, _) in enumerate(cols)]
+        )
 
-    result = scipy.optimize.least_squares(
+    res = scipy.optimize.least_squares(
         fun,
         x0,
         jac=cast(Any, jac),
-        bounds=main_problem.bounds,
+        bounds=main_eval.problem.bounds,
         ftol=STAGE_DROP,
         xtol=1.0e-5,
         gtol=1.0e-8,
         max_nfev=max_nfev,
     )
-    main_problem.x = result.x
-    return result, solve_seconds, worker_evals, worker_solves, worker_failed
+    main_eval.problem.x = res.x
+    return res, solve_seconds, counts
 
 
 def run_simsopt(
@@ -324,99 +247,90 @@ def run_simsopt(
 ) -> tuple[np.ndarray | None, list[str]]:
     """Run SIMSOPT's finite-difference LeastSquaresProblem across mode stages."""
     lines: list[str] = []
-    vmec_input = problem.vmec_input.model_copy(
+    indata = problem.vmec_input.model_copy(
         update={"ftol_array": np.asarray([NESTED_TOLERANCE])}
     )
+    kwargs: dict[str, Any] = {
+        "ntheta": problem.ntheta,
+        "nphi": problem.nphi,
+        "aspect": problem.aspect,
+        "mean_iota": problem.mean_iota,
+        "qs": {
+            "surfaces": np.asarray(problem.surfaces),
+            "helicity_m": problem.helicity_m,
+            "helicity_n": problem.helicity_n,
+            "ntheta": problem.ntheta,
+            "nphi": problem.nphi,
+        },
+    }
     start = time.perf_counter()
     solve_seconds = 0.0
-    worker_evals = 0
-    worker_solves = 0
-    worker_failed = 0
+    counts = np.zeros(3, dtype=int)
     total_steps = 0
 
-    with tempfile.TemporaryDirectory() as folder:
-        input_path = Path(folder) / "input.rotating_ellipse.json"
-        vmec_input.save(input_path)
-        init_args = (
-            str(input_path),
-            problem.surfaces,
-            problem.helicity_m,
-            problem.helicity_n,
-            problem.ntheta,
-            problem.nphi,
-            problem.aspect,
-            problem.mean_iota,
-        )
-        main_vmec, main_qs, main_problem = _make_simsopt_problem(*init_args)
-        pool: ProcessPoolExecutor | None = None
+    with tempfile.TemporaryDirectory() as folder, contextlib.ExitStack() as stack:
+        input_path = str(Path(folder) / "input.rotating_ellipse.json")
+        indata.save(input_path)
+        main_eval = _SimsoptEvaluator(input_path, kwargs)
         if workers > 1:
-            context = multiprocessing.get_context("spawn")
-            pool = ProcessPoolExecutor(
-                workers,
-                mp_context=context,
-                initializer=_init_simsopt_worker,
-                initargs=init_args,
-            )
-        else:
-            _init_simsopt_worker(*init_args)
-        try:
-            for stage_index, max_mode in enumerate(stages):
-                try:
-                    result, stage_s, s_evals, s_solves, s_failed = _run_simsopt_stage(
-                        main_vmec,
-                        main_problem,
-                        pool,
-                        stage_index,
-                        max_mode,
-                        max_nfev,
-                    )
-                except ValueError as exc:
-                    elapsed = time.perf_counter() - start
-                    force_evaluations = main_vmec.force_evaluations + worker_evals
-                    lines.append(
-                        f"simsopt: failed at modes {max_mode} after {elapsed:.1f} s"
-                        f" ({force_evaluations} force evaluations): {exc}"
-                    )
-                    return None, lines
-                solve_seconds += stage_s
-                worker_evals += s_evals
-                worker_solves += s_solves
-                worker_failed += s_failed
-                total_steps += int(result.njev)
-                lines.append(
-                    f"modes {max_mode} stopped: nfev {result.nfev},"
-                    f" njev {result.njev}, objective {2.0 * result.cost:.4e}"
+            ctx = multiprocessing.get_context("spawn")
+            pool = stack.enter_context(
+                ProcessPoolExecutor(
+                    workers,
+                    mp_context=ctx,
+                    initializer=_init_worker,
+                    initargs=(input_path, kwargs),
                 )
-        finally:
-            if pool is not None:
-                pool.shutdown(wait=True)
+            )
+            map_fn: Any = pool.map
+        else:
+            _init_worker(input_path, kwargs)
+            map_fn = map
+
+        for stage_index, max_mode in enumerate(stages):
+            try:
+                res, stage_s, stage_c = _run_simsopt_stage(
+                    main_eval, map_fn, stage_index, max_mode, max_nfev
+                )
+            except ValueError as exc:
+                elapsed = time.perf_counter() - start
+                evals = int(main_eval.vmec.counts[0] + counts[0])
+                lines.append(
+                    f"simsopt: failed at modes {max_mode} after {elapsed:.1f} s"
+                    f" ({evals} force evaluations): {exc}"
+                )
+                return None, lines
+            solve_seconds += stage_s
+            counts += stage_c
+            total_steps += int(res.njev)
+            lines.append(
+                f"modes {max_mode} stopped: nfev {res.nfev}, njev {res.njev},"
+                f" objective {2.0 * res.cost:.4e}"
+            )
 
         elapsed = time.perf_counter() - start
-        force_evaluations = main_vmec.force_evaluations + worker_evals
-        solves = main_vmec.solves + worker_solves
-        failed = main_vmec.failed_solves + worker_failed
-        main_vmec.set_indata()
-        assert main_vmec.indata is not None
+        evals, solves, failed = (main_eval.vmec.counts + counts).tolist()
+        main_eval.vmec.set_indata()
+        assert main_eval.vmec.indata is not None
         boundary = np.stack(
-            [np.asarray(main_vmec.indata.rbc), np.asarray(main_vmec.indata.zbs)]
-        )
-        aspect = main_vmec.aspect()
-        mean_iota = main_vmec.mean_iota()
-        qs_total = main_qs.total()
-        lines.append(
-            f"simsopt: {total_steps} steps, {force_evaluations} force evaluations,"
-            f" {elapsed:.1f} s, of which {solves} solves ({failed} failed)"
-            f" {solve_seconds:.1f} s"
+            [
+                np.asarray(main_eval.vmec.indata.rbc),
+                np.asarray(main_eval.vmec.indata.zbs),
+            ]
         )
         lines.append(
-            f"  targets: QS {qs_total:.4e}, aspect {aspect:.8f},"
-            f" mean iota {mean_iota:.8f}"
+            f"simsopt: {total_steps} steps, {evals} force evaluations, {elapsed:.1f} s,"
+            f" of which {solves} solves ({failed} failed) {solve_seconds:.1f} s"
+        )
+        lines.append(
+            f"  targets: QS {main_eval.qs.total():.4e}, aspect {main_eval.vmec.aspect():.8f},"
+            f" mean iota {main_eval.vmec.mean_iota():.8f}"
         )
         return boundary, lines
 
 
 def run(name: str, workers: int, args: argparse.Namespace) -> list[str]:
-    """The log of the run of one method, its costs and its check."""
+    """Run one method on the rotating-ellipse problem and verify the final boundary."""
     vmec_input = rotating_ellipse(args.mpol, args.mpol, args.ns, args.nfp)
     vmec_input.pres_scale = args.pressure
     vmec_input.am = np.asarray([1.0, -1.0, 0.0])
@@ -449,9 +363,10 @@ def run(name: str, workers: int, args: argparse.Namespace) -> list[str]:
         )
         if not args.targets:
             aspect, mean_iota = result.evaluation.constraints
+            shifts = sum(stage.shift_updates for stage in result.stages)
             lines.append(
                 f"  constraints: aspect {aspect:.8f}, mean iota {mean_iota:.8f},"
-                f" {sum(stage.shift_updates for stage in result.stages)} shift updates"
+                f" {shifts} shift updates"
             )
         boundary = result.boundary
     if boundary is not None:
@@ -471,39 +386,19 @@ def main() -> None:
     parser.add_argument("--aspect", type=float, default=6.0)
     parser.add_argument("--iota", type=float, default=0.42)
     parser.add_argument("--pressure", type=float, default=0.0, help="on axis")
-    parser.add_argument(
-        "--constraint-tolerance",
-        type=float,
-        default=1.0e-6,
-        help="relative shift move at which the constraints hold",
-    )
-    parser.add_argument(
-        "--targets",
-        action="store_true",
-        help="the aspect ratio and the mean iota as residuals of unit weight",
-    )
+    parser.add_argument("--constraint-tolerance", type=float, default=1.0e-6)
+    parser.add_argument("--targets", action="store_true")
     parser.add_argument(
         "--methods",
         nargs="+",
         choices=("simsopt", "nested", "joint"),
         default=["simsopt", "nested", "joint"],
-        help="methods to compare on the problem",
     )
-    parser.add_argument(
-        "--processes",
-        type=int,
-        default=2,
-        help="concurrent method runs sharing the processors; 1 gives each all of them",
-    )
-    parser.add_argument(
-        "--save",
-        default=None,
-        help="prefix of the files that hold the final boundary of each method",
-    )
+    parser.add_argument("--processes", type=int, default=2)
+    parser.add_argument("--save", default=None)
     args = parser.parse_args()
     workers = max(1, (os.cpu_count() or 1) // args.processes)
-    cases = [(method, workers, args) for method in args.methods]
-    in_processes(run, cases, args.processes)
+    in_processes(run, [(m, workers, args) for m in args.methods], args.processes)
 
 
 if __name__ == "__main__":

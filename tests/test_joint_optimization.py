@@ -24,6 +24,7 @@ from vmecpp.joint import (
     Stage,
     _gmres,
     _joint_point,
+    _mean_iota,
     _relaxed_further,
     _tightened,
     boundary_modes,
@@ -39,13 +40,63 @@ needs_exact_products = pytest.mark.skipif(
 )
 
 PRESSURE = 6000.0
-"""The pressure on axis of the finite-beta case.
-
-It gives beta 0.66% and moves the axis by 0.47 of the minor radius.
-"""
-
 TIGHT = 1.0e-6
-"""Constraint tolerance matching examples/joint_optimization.py for the ellipse runs."""
+
+
+class MeanIota(JointProblem):
+    """Mean iota against 0.3 as the only residual."""
+
+    def residuals(self, solved, boundary):  # noqa: ARG002
+        return jnp.atleast_1d(_mean_iota(solved) - 0.3)
+
+
+class Constant(JointProblem):
+    """Constant residual with zero derivative."""
+
+    value = 1.0
+
+    def residuals(self, solved, boundary):  # noqa: ARG002
+        return jnp.full(1, self.value)
+
+
+def _central_difference(fn, step: float) -> np.ndarray:
+    return (np.asarray(fn(step)) - np.asarray(fn(-step))) / (2.0 * step)
+
+
+def _perturbed_boundary(boundary: np.ndarray, keys, delta) -> np.ndarray:
+    out = boundary.copy()
+    for key, value in zip(keys, delta, strict=True):
+        out[key] += value
+    return out
+
+
+def _tangent_move(
+    problem: JointProblem, keys, state: np.ndarray, tangents: np.ndarray, seed: int
+) -> tuple[np.ndarray, np.ndarray]:
+    delta = 1.0e-3 * np.random.default_rng(seed).standard_normal(len(keys))
+    return _perturbed_boundary(problem.boundary0, keys, delta), state + tangents @ delta
+
+
+def _model_at(
+    problem: JointProblem,
+    boundary: np.ndarray,
+    state: np.ndarray,
+    *,
+    precondition=False,
+):
+    model = problem.create_model(boundary)
+    model.set_state(np.ascontiguousarray(state))
+    model.evaluate(2, 2, precondition)
+    return model
+
+
+def _wout_constraints(wout) -> list[float]:
+    return [float(wout.aspect), float(np.mean(np.asarray(wout.iotas)[1:]))]
+
+
+@pytest.fixture
+def mean_iota_problem(rotating_ellipse) -> MeanIota:
+    return MeanIota(rotating_ellipse(4, 4, 17), max_mode=1)
 
 
 @pytest.fixture(scope="module", params=[0.0, PRESSURE], ids=["vacuum", "pressure"])
@@ -79,27 +130,19 @@ def linearization(problem, keys, solved):
 
 @pytest.fixture(scope="module")
 def loose(problem, keys):
-    """A state far from force balance and its tangents."""
     state = np.array(problem.relax(problem.boundary0, ftol=1.0e-5).get_state())
-    model = problem.create_model(problem.boundary0)
-    return state, problem.state_tangents(model, state, keys)
+    return state, problem.state_tangents(
+        problem.create_model(problem.boundary0), state, keys
+    )
 
 
 @pytest.fixture(scope="module")
 def moved(problem, keys, loose):
-    """A perturbed boundary and the state moved along the tangents from the loose
-    state."""
-    state, tangents = loose
-    delta = 1.0e-3 * np.random.default_rng(5).standard_normal(len(keys))
-    boundary = problem.boundary0.copy()
-    for key, value in zip(keys, delta, strict=True):
-        boundary[key] += value
-    return boundary, state + tangents @ delta
+    return _tangent_move(problem, keys, loose[0], loose[1], seed=5)
 
 
 @pytest.fixture(scope="module")
 def template(problem):
-    """A converged wout of the problem's sizes for constructing hot restarts."""
     return vmecpp.run(problem.vmec_input, verbose=False, max_threads=1).wout
 
 
@@ -110,22 +153,14 @@ def _input_at(problem, boundary):
 
 
 def _output_at(problem, boundary, state, template):
-    """The wout that VMEC++'s output stage writes for a state that need not be in force
-    balance.
-
-    A hot restart from the state takes one step of length 1e-20.
-    """
-    model = problem.create_model(boundary)
-    model.set_state(np.ascontiguousarray(state))
-    model.evaluate(2, 2, False)
+    model = _model_at(problem, boundary, state)
     vmec_input = _input_at(problem, boundary)
     quantities = autodiff_wout.wout_quantities(
         geometry.from_cpp(model.get_geometry()), vmec_input
     )
     restart = template.model_copy(
         update={
-            name: np.asarray(quantities[name])
-            for name in ("rmnc", "zmns", "lmns", "lmns_full")
+            k: np.asarray(quantities[k]) for k in ("rmnc", "zmns", "lmns", "lmns_full")
         }
     )
     single = vmec_input.model_copy(
@@ -151,25 +186,18 @@ def _simsopt_objective(problem, wout, tmp_path, **grid) -> QuasisymmetryRatioRes
     )
 
 
-def _simsopt_quasisymmetry(problem, wout, tmp_path) -> float:
-    return _simsopt_objective(problem, wout, tmp_path).total()
-
-
 def test_constraints_and_quasisymmetry_match_the_wout_and_simsopt(
     problem, linearization, tmp_path
 ) -> None:
-    """Aspect ratio, mean iota and QS error of a converged state against the wout."""
     evaluation = linearization[2]
     pinned = problem.vmec_input.model_copy(update={"ftol_array": np.asarray([1.0e-14])})
     wout = vmecpp.run(pinned, verbose=False, max_threads=1).wout
     np.testing.assert_allclose(
-        evaluation.constraints,
-        [wout.aspect, np.mean(np.asarray(wout.iotas)[1:])],
-        rtol=1.0e-8,
+        evaluation.constraints, _wout_constraints(wout), rtol=1.0e-8
     )
     np.testing.assert_allclose(
         evaluation.parts["quasisymmetry"],
-        _simsopt_quasisymmetry(problem, wout, tmp_path),
+        _simsopt_objective(problem, wout, tmp_path).total(),
         rtol=1.0e-2,
     )
 
@@ -177,8 +205,6 @@ def test_constraints_and_quasisymmetry_match_the_wout_and_simsopt(
 def test_targets_take_the_aspect_ratio_and_the_mean_iota_as_residuals(
     problem, solved
 ) -> None:
-    """With ``targets`` the misses of the aspect ratio and the mean iota come before the
-    QS residuals, and the problem has no constraints."""
     targets = QuasisymmetryProblem(
         problem.vmec_input, ntheta=24, nphi=24, max_mode=1, targets=True
     )
@@ -197,99 +223,78 @@ def test_targets_take_the_aspect_ratio_and_the_mean_iota_as_residuals(
 def test_a_state_away_from_force_balance_reaches_the_output_stage_unchanged(
     problem, moved, template
 ) -> None:
-    """The wout of a moved state holds that state, and a hot restart from it reloads the
-    state and its force residual."""
     boundary, state = moved
     wout = _output_at(problem, boundary, state, template)
     indata = _input_at(problem, boundary)._to_cpp_vmecindata()
-    restart = _vmecpp.HotRestartState(wout=wout._to_cpp_wout(), indata=indata)
-    reloaded = _vmecpp.VmecModel.create(indata, problem.ns, restart)
+    reloaded = _vmecpp.VmecModel.create(
+        indata,
+        problem.ns,
+        _vmecpp.HotRestartState(wout=wout._to_cpp_wout(), indata=indata),
+    )
     np.testing.assert_allclose(
         reloaded.get_state(), state, rtol=0.0, atol=1.0e-15 * np.abs(state).max()
     )
-    model = problem.create_model(boundary)
-    model.set_state(np.ascontiguousarray(state))
-    residuals = []
-    for at in (model, reloaded):
-        at.evaluate(2, 2, True)
-        residuals.append([at.fsqr, at.fsqz, at.fsql])
-    np.testing.assert_allclose(residuals[1], residuals[0], rtol=1.0e-10)
-    assert min(residuals[0]) > 1.0e3 * NESTED_TOLERANCE
+    model = _model_at(problem, boundary, state, precondition=True)
+    reloaded.evaluate(2, 2, True)
+    first = [model.fsqr, model.fsqz, model.fsql]
+    np.testing.assert_allclose(
+        [reloaded.fsqr, reloaded.fsqz, reloaded.fsql], first, rtol=1.0e-10
+    )
+    assert min(first) > 1.0e3 * NESTED_TOLERANCE
 
 
 @pytest.mark.parametrize("where", ["loose", "moved"])
 def test_constraints_away_from_force_balance_match_the_output_stage(
     problem, loose, moved, template, where
 ) -> None:
-    """The aspect ratio and the mean iota of a state far from force balance against the
-    wout that the C++ output stage writes for it."""
     boundary, state = (problem.boundary0, loose[0]) if where == "loose" else moved
-    model = problem.create_model(boundary)
-    model.set_state(np.ascontiguousarray(state))
-    evaluation = problem.evaluate(model, boundary)
+    ev = problem.evaluate(_model_at(problem, boundary, state), boundary)
     wout = _output_at(problem, boundary, state, template)
-    np.testing.assert_allclose(
-        evaluation.constraints,
-        [wout.aspect, np.mean(np.asarray(wout.iotas)[1:])],
-        rtol=1.0e-12,
-    )
+    np.testing.assert_allclose(ev.constraints, _wout_constraints(wout), rtol=1.0e-12)
 
 
 @pytest.mark.parametrize("index", [0, 5])
 def test_constraint_derivatives_away_from_force_balance_match_the_output_stage(
     problem, keys, loose, template, index
 ) -> None:
-    """Tangent derivatives of the aspect ratio and the mean iota away from force balance
-    against central differences of the C++ output.
-
-    Each derivative is normalized by the largest derivative of its constraint.
-    """
     state, tangents = loose
-    model = problem.create_model(problem.boundary0)
     _, jacobian = problem.residual_jacobian(
-        model, state, problem.boundary0, keys, tangents
+        problem.create_model(problem.boundary0),
+        state,
+        problem.boundary0,
+        keys,
+        tangents,
     )
     step = 1.0e-6 / np.abs(tangents[:, index]).max()
-    sides = []
-    for sign in (1.0, -1.0):
-        boundary = problem.boundary0.copy()
-        boundary[keys[index]] += sign * step
-        wout = _output_at(
-            problem, boundary, state + sign * step * tangents[:, index], template
+
+    def at(shift: float) -> list[float]:
+        bdy = _perturbed_boundary(problem.boundary0, [keys[index]], [shift])
+        return _wout_constraints(
+            _output_at(problem, bdy, state + shift * tangents[:, index], template)
         )
-        sides.append(np.asarray([wout.aspect, np.mean(np.asarray(wout.iotas)[1:])]))
-    difference = (sides[0] - sides[1]) / (2.0 * step)
+
+    diff = _central_difference(at, step)
     scales = np.abs(jacobian[-2:]).max(axis=1)
     np.testing.assert_allclose(
-        jacobian[-2:, index] / scales, difference / scales, rtol=0.0, atol=1.0e-6
+        jacobian[-2:, index] / scales, diff / scales, rtol=0.0, atol=1.0e-6
     )
 
 
 def test_quasisymmetry_away_from_force_balance_approaches_simsopt_with_ns(
     rotating_ellipse, tmp_path
 ) -> None:
-    """QS residuals at ftol 1e-5 against SIMSOPT reading the C++ wout on the same
-    angular grid.
-
-    The radial interpolation difference decreases as ns increases.
-    """
     differences = []
     for ns in (33, 65):
-        problem = QuasisymmetryProblem(
+        prob = QuasisymmetryProblem(
             rotating_ellipse(4, 4, ns), ntheta=24, nphi=24, max_mode=1
         )
-        model = problem.relax(problem.boundary0, ftol=1.0e-5)
-        state = np.array(model.get_state())
-        wout = _output_at(
-            problem,
-            problem.boundary0,
-            state,
-            vmecpp.run(problem.vmec_input, verbose=False, max_threads=1).wout,
-        )
-        ours = problem.evaluate(model, problem.boundary0).residuals[:-2]
+        model = prob.relax(prob.boundary0, ftol=1.0e-5)
+        ref_wout = vmecpp.run(prob.vmec_input, verbose=False, max_threads=1).wout
+        wout = _output_at(prob, prob.boundary0, np.array(model.get_state()), ref_wout)
+        ours = prob.evaluate(model, prob.boundary0).residuals[:-2]
         theirs = np.asarray(
             _simsopt_objective(
-                problem, wout, tmp_path, ntheta=problem.ntheta, nphi=problem.nphi
+                prob, wout, tmp_path, ntheta=prob.ntheta, nphi=prob.nphi
             ).residuals()
         )
         differences.append(np.abs(theirs - ours).max() / np.abs(ours).max())
@@ -301,30 +306,22 @@ def test_quasisymmetry_away_from_force_balance_approaches_simsopt_with_ns(
 def test_state_tangents_keep_the_force_balance(
     problem, keys, linearization, loose, balance
 ) -> None:
-    """H t vanishes on the interior by the exact product and by a difference of the
-    force at the solved state and away from force balance."""
-    state, tangents = (
-        linearization[:2] if balance == "converged" else (loose[0], loose[1])
-    )
+    state, tangents = linearization[:2] if balance == "converged" else loose
     model = problem.create_model(problem.boundary0)
-    for i in range(len(keys)):
-        products = [(model.hessian_vector_product, 1.0e-5)]
-        if problem.exact_products:
-            products.append((model.exact_hessian_vector_product, 1.0e-10))
-        for product, tolerance in products:
-            model.set_state(np.ascontiguousarray(state))
-            model.evaluate(2, 2, True)
-            tangent = np.asarray(product(np.ascontiguousarray(tangents[:, i])))
-            model.set_state(np.ascontiguousarray(state))
-            model.evaluate(2, 2, True)
-            reference = np.asarray(
-                product(np.ascontiguousarray(problem.boundary_map[keys[i]]))
-            )
+
+    def apply(product, vector: np.ndarray) -> np.ndarray:
+        model.set_state(np.ascontiguousarray(state))
+        model.evaluate(2, 2, True)
+        return np.asarray(product(np.ascontiguousarray(vector)))[problem.interior]
+
+    checks = [(model.hessian_vector_product, 1.0e-5)]
+    if problem.exact_products:
+        checks.append((model.exact_hessian_vector_product, 1.0e-10))
+    for i, key in enumerate(keys):
+        for product, tol in checks:
+            scale = np.linalg.norm(apply(product, problem.boundary_map[key]))
             np.testing.assert_allclose(
-                tangent[problem.interior],
-                0.0,
-                atol=tolerance * np.linalg.norm(reference[problem.interior]),
-                equal_nan=False,
+                apply(product, tangents[:, i]), 0.0, atol=tol * scale, equal_nan=False
             )
 
 
@@ -332,23 +329,20 @@ def test_state_tangents_keep_the_force_balance(
 def test_residual_jacobian_matches_converged_solves(
     problem, keys, linearization, index
 ) -> None:
-    """The total derivative against central differences of re-converged equilibria."""
     state, tangents, _, jacobian = linearization
-    step = 1.0e-5
-    sides = []
-    for sign in (1.0, -1.0):
-        boundary = problem.boundary0.copy()
-        boundary[keys[index]] += sign * step
-        model = problem.relax(
-            boundary, state + sign * step * tangents[:, index], ftol=1.0e-15
-        )
-        sides.append(problem.evaluate(model, boundary).residuals)
-    difference = (sides[0] - sides[1]) / (2.0 * step)
+
+    def at(shift: float) -> np.ndarray:
+        bdy = _perturbed_boundary(problem.boundary0, [keys[index]], [shift])
+        return problem.evaluate(
+            problem.relax(bdy, state + shift * tangents[:, index], ftol=1.0e-15), bdy
+        ).residuals
+
+    diff = _central_difference(at, 1.0e-5)
     np.testing.assert_allclose(
         jacobian[:, index],
-        difference,
+        diff,
         rtol=0.0,
-        atol=1.0e-4 * np.linalg.norm(difference),
+        atol=1.0e-4 * np.linalg.norm(diff),
         equal_nan=False,
     )
 
@@ -357,29 +351,28 @@ def test_residual_jacobian_matches_converged_solves(
 def test_residual_jacobian_holds_at_an_unconverged_state(
     problem, keys, loose, index
 ) -> None:
-    """The residual derivative along a tangent against a difference of the residuals of
-    the two displaced states away from force balance."""
     state, tangents = loose
-    model = problem.create_model(problem.boundary0)
     _, jacobian = problem.residual_jacobian(
-        model, state, problem.boundary0, keys, tangents
+        problem.create_model(problem.boundary0),
+        state,
+        problem.boundary0,
+        keys,
+        tangents,
     )
     step = 1.0e-6 / np.abs(tangents[:, index]).max()
-    sides = []
-    for sign in (1.0, -1.0):
-        boundary = problem.boundary0.copy()
-        boundary[keys[index]] += sign * step
-        displaced = problem.create_model(boundary)
-        displaced.set_state(
-            np.ascontiguousarray(state + sign * step * tangents[:, index])
-        )
-        sides.append(problem.evaluate(displaced, boundary).residuals)
-    difference = (sides[0] - sides[1]) / (2.0 * step)
+
+    def at(shift: float) -> np.ndarray:
+        bdy = _perturbed_boundary(problem.boundary0, [keys[index]], [shift])
+        return problem.evaluate(
+            _model_at(problem, bdy, state + shift * tangents[:, index]), bdy
+        ).residuals
+
+    diff = _central_difference(at, step)
     np.testing.assert_allclose(
         jacobian[:, index],
-        difference,
+        diff,
         rtol=0.0,
-        atol=1.0e-6 * np.linalg.norm(difference),
+        atol=1.0e-6 * np.linalg.norm(diff),
         equal_nan=False,
     )
 
@@ -387,60 +380,50 @@ def test_residual_jacobian_holds_at_an_unconverged_state(
 def test_geometry_directions_match_a_difference_through_the_model(
     problem, loose
 ) -> None:
-    """The coefficient map and the difference of chi against a central difference of the
-    whole geometry through the model."""
     state, tangents = loose
     model = problem.create_model(problem.boundary0)
     directions = problem._geometry_directions([model], state, tangents[:, :3])
     for i in range(3):
         step = 1.0e-7 / max(np.abs(tangents[:, i]).max(), 1.0e-3)
-        sides = []
-        for sign in (1.0, -1.0):
-            model.set_state(np.ascontiguousarray(state + sign * step * tangents[:, i]))
+
+        def geom_at(shift: float, col: int = i) -> np.ndarray:
+            model.set_state(np.ascontiguousarray(state + shift * tangents[:, col]))
             model.evaluate(2, 2, False)
-            sides.append(problem._flat_geometry(model))
-        difference = (sides[0] - sides[1]) / (2.0 * step)
+            return problem._flat_geometry(model)
+
+        diff = _central_difference(geom_at, step)
         np.testing.assert_allclose(
             directions[i],
-            difference,
+            diff,
             rtol=0.0,
-            atol=1.0e-8 * np.abs(difference).max(),
+            atol=1.0e-8 * np.abs(diff).max(),
             equal_nan=False,
         )
 
 
 def test_balanced_residuals_match_the_converged_state(problem, solved) -> None:
-    """The residuals of a state away from force balance against those of the converged
-    state.
-
-    The force residual is removed to first order.
-    """
     boundary = problem.boundary0
     state = np.array(problem.relax(boundary, ftol=1.0e-10).get_state())
     matrix = problem.force_jacobian(problem.create_model(boundary), state)
     values, balanced, _ = problem.balanced_residuals(boundary, state, matrix)
-    reference = problem.evaluate(solved, boundary).residuals
-    plain = problem._penalized(values) - reference
-    removed = problem._penalized(balanced) - reference
-    assert np.linalg.norm(removed) < 0.1 * np.linalg.norm(plain)
+    ref = problem.evaluate(solved, boundary).residuals
+    assert np.linalg.norm(problem._penalized(balanced) - ref) < 0.1 * np.linalg.norm(
+        problem._penalized(values) - ref
+    )
 
 
 def test_the_residuals_of_a_state_are_evaluated_once(
     problem, solved, linearization, monkeypatch
 ) -> None:
-    """The residuals of a model, the merit of its state and the residuals of the model
-    again take one evaluation, and another state takes its own."""
-    state = linearization[0]
-    boundary = problem.boundary0
+    state, boundary = linearization[0], problem.boundary0
     matrix = problem.force_jacobian(problem.create_model(boundary), state)
     calls = []
     compiled = problem._residuals
-
-    def counted(flat, wide):
-        calls.append(1)
-        return compiled(flat, wide)
-
-    monkeypatch.setattr(problem, "_residuals", counted)
+    monkeypatch.setattr(
+        problem,
+        "_residuals",
+        lambda flat, wide: calls.append(1) or compiled(flat, wide),
+    )
     monkeypatch.setattr(problem, "_last", None)
     first = problem.evaluate(solved, boundary)
     values, _, _ = problem.balanced_residuals(boundary, state, matrix)
@@ -455,42 +438,31 @@ def test_the_residuals_of_a_state_are_evaluated_once(
 
 
 def test_a_step_satisfies_the_linearized_force_balance(problem, keys, loose) -> None:
-    """A difference of the force shows F + H dx vanishing on the interior for dx = -H^-1
-    F + T db away from force balance."""
     state, tangents = loose
     boundary = problem.boundary0
     matrix = problem.force_jacobian(problem.create_model(boundary), state)
     _, _, normal = problem.balanced_residuals(boundary, state, matrix)
     delta = 1.0e-3 * np.random.default_rng(2).standard_normal(len(keys))
-    model = problem.create_model(boundary)
-    model.set_state(np.ascontiguousarray(state))
-    model.evaluate(2, 2, False)
-    force = np.array(model.get_forces())[problem.interior]
+    force = np.array(_model_at(problem, boundary, state).get_forces())[problem.interior]
+    step_vec = np.ascontiguousarray(normal + tangents @ delta)
     product = np.asarray(
-        model.hessian_vector_product(np.ascontiguousarray(normal + tangents @ delta))
+        _model_at(problem, boundary, state).hessian_vector_product(step_vec)
     )[problem.interior]
     np.testing.assert_allclose(
-        force + product,
-        0.0,
-        atol=1.0e-2 * np.linalg.norm(force),
-        equal_nan=False,
+        force + product, 0.0, atol=1.0e-2 * np.linalg.norm(force), equal_nan=False
     )
 
 
 def test_normal_steps_restore_force_balance(problem, keys, linearization) -> None:
-    """Newton steps on the force from the state of a tangential step converge."""
-    state, tangents, _, _ = linearization
-    delta = 1.0e-3 * np.random.default_rng(3).standard_normal(len(keys))
-    boundary = problem.boundary0.copy()
-    for key, value in zip(keys, delta, strict=True):
-        boundary[key] += value
-    moved = state + tangents @ delta
+    boundary, moved = _tangent_move(
+        problem, keys, linearization[0], linearization[1], 3
+    )
     norms = []
     for _ in range(3):
-        model = problem.create_model(boundary)
-        model.set_state(np.ascontiguousarray(moved))
-        model.evaluate(2, 2, False)
-        norms.append(np.linalg.norm(np.array(model.get_forces())[problem.interior]))
+        forces = np.array(_model_at(problem, boundary, moved).get_forces())[
+            problem.interior
+        ]
+        norms.append(np.linalg.norm(forces))
         matrix = problem.force_jacobian(problem.create_model(boundary), moved)
         moved = moved + problem.balanced_residuals(boundary, moved, matrix)[2]
     assert norms[1] < 1.0e-2 * norms[0]
@@ -500,14 +472,8 @@ def test_normal_steps_restore_force_balance(problem, keys, linearization) -> Non
 def test_a_normal_step_on_the_factors_of_another_state_matches_its_own(
     problem, keys, linearization
 ) -> None:
-    """The residuals with the normal step at a moved state by GMRES preconditioned with
-    the factors of the state it left and with its own."""
-    state, tangents, _, _ = linearization
-    delta = 1.0e-3 * np.random.default_rng(4).standard_normal(len(keys))
-    boundary = problem.boundary0.copy()
-    for key, value in zip(keys, delta, strict=True):
-        boundary[key] += value
-    moved = state + tangents @ delta
+    state, tangents = linearization[:2]
+    boundary, moved = _tangent_move(problem, keys, state, tangents, 4)
     last = problem.force_jacobian(problem.create_model(problem.boundary0), state)
     own = problem.force_jacobian(problem.create_model(boundary), moved)
     values, on_last, _ = problem.balanced_residuals(boundary, moved, last)
@@ -521,59 +487,46 @@ def test_a_normal_step_on_the_factors_of_another_state_matches_its_own(
     )
 
 
-def test_gmres_stops_on_the_estimated_error_or_at_its_limit() -> None:
-    """A preconditioner that is wrong along the softest mode leaves the error above the
-    residual.
+def _spd_system(rng, size: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    rot, _ = np.linalg.qr(rng.standard_normal((size, size)))
+    spec = np.logspace(-4.0, 2.0, size)
+    return rot, rot @ np.diag(spec) @ rot.T, rng.standard_normal(size)
 
-    GMRES iterates until the preconditioned residual meets the tolerance. The identity
-    on an ill-conditioned matrix keeps the last iterate. That iterate lowers the
-    residual.
-    """
-    generator = np.random.default_rng(0)
-    size = 40
-    rotation, _ = np.linalg.qr(generator.standard_normal((size, size)))
-    spectrum = np.logspace(-4.0, 2.0, size)
-    guess = spectrum * np.exp(generator.uniform(-0.2, 0.2, size))
-    guess[0] = 0.1 * spectrum[0]
-    matrix = rotation @ np.diag(spectrum) @ rotation.T
-    nearby = rotation @ np.diag(1.0 / guess) @ rotation.T
-    rhs = generator.standard_normal(size)
+
+def test_gmres_stops_on_the_estimated_error_or_at_its_limit() -> None:
+    rng = np.random.default_rng(0)
+    rot, matrix, rhs = _spd_system(rng, 40)
+    guess = np.logspace(-4.0, 2.0, 40) * np.exp(rng.uniform(-0.2, 0.2, 40))
+    guess[0] *= 0.1
+    nearby = rot @ np.diag(1.0 / guess) @ rot.T
     products = []
 
-    def apply(vector: np.ndarray) -> np.ndarray:
+    def apply(v: np.ndarray) -> np.ndarray:
         products.append(1)
-        return matrix @ vector
+        return matrix @ v
 
-    solution = _gmres(apply, lambda vector: nearby @ vector, rhs)
+    sol = _gmres(apply, lambda v: nearby @ v, rhs)
     exact = np.linalg.solve(matrix, rhs)
     assert len(products) < _NORMAL_ITERATIONS
     assert np.linalg.norm(
-        nearby @ (rhs - matrix @ solution)
-    ) <= _NORMAL_ERROR * np.linalg.norm(solution)
-    assert np.linalg.norm(solution - exact) <= _NORMAL_ERROR * np.linalg.norm(exact)
-    size = 100
-    rotation, _ = np.linalg.qr(generator.standard_normal((size, size)))
-    matrix = rotation @ np.diag(np.logspace(-4.0, 2.0, size)) @ rotation.T
-    rhs = generator.standard_normal(size)
+        nearby @ (rhs - matrix @ sol)
+    ) <= _NORMAL_ERROR * np.linalg.norm(sol)
+    assert np.linalg.norm(sol - exact) <= _NORMAL_ERROR * np.linalg.norm(exact)
+
+    _, matrix, rhs = _spd_system(rng, 100)
     products.clear()
-    solution = _gmres(apply, lambda vector: vector, rhs)
+    sol = _gmres(apply, lambda v: v, rhs)
     assert len(products) == _NORMAL_ITERATIONS
-    assert np.linalg.norm(matrix @ solution - rhs) < np.linalg.norm(rhs)
+    assert np.linalg.norm(matrix @ sol - rhs) < np.linalg.norm(rhs)
 
 
 def test_gmres_at_zero_force_returns_zero() -> None:
-    """A zero right-hand side returns zero without applying the operator, and a
-    non-finite right-hand side raises."""
     called = []
-    zero = _gmres(
-        lambda vector: called.append(1) or vector,
-        lambda vector: vector,
-        np.zeros(8),
-    )
+    zero = _gmres(lambda v: called.append(1) or v, lambda v: v, np.zeros(8))
     assert not called
     np.testing.assert_array_equal(zero, 0.0)
     with pytest.raises(ValueError, match="not finite"):
-        _gmres(lambda vector: vector, lambda vector: vector, np.full(4, np.nan))
+        _gmres(lambda v: v, lambda v: v, np.full(4, np.nan))
 
 
 def test_a_normal_step_with_a_product_that_is_not_finite_has_no_merit(
@@ -583,7 +536,7 @@ def test_a_normal_step_with_a_product_that_is_not_finite_has_no_merit(
     matrix = problem.force_jacobian(problem.create_model(problem.boundary0), state)
     monkeypatch.setattr(
         "vmecpp.joint.autodiff._force_product",
-        lambda _model, vector, **_kwargs: np.full(vector.size, np.nan),
+        lambda _m, v, **_kw: np.full(v.size, np.nan),
     )
     _, balanced, normal = problem.balanced_residuals(problem.boundary0, state, matrix)
     assert np.all(np.isnan(balanced))
@@ -594,19 +547,18 @@ def test_a_normal_step_with_a_product_that_is_not_finite_has_no_merit(
 def test_differenced_products_match_the_exact_ones(
     problem, keys, linearization
 ) -> None:
-    """The structural set and the residual derivatives of a build without Enzyme."""
     state, _, _, jacobian = linearization
-    differenced = QuasisymmetryProblem(
+    diff_prob = QuasisymmetryProblem(
         problem.vmec_input, ntheta=24, nphi=24, max_mode=1, exact_products=False
     )
-    np.testing.assert_array_equal(differenced.interior, problem.interior)
-    model = differenced.create_model(differenced.boundary0)
-    tangents = differenced.state_tangents(model, state, keys)
-    _, approximate = differenced.residual_jacobian(
-        model, state, differenced.boundary0, keys, tangents
+    np.testing.assert_array_equal(diff_prob.interior, problem.interior)
+    model = diff_prob.create_model(diff_prob.boundary0)
+    tangents = diff_prob.state_tangents(model, state, keys)
+    _, approx = diff_prob.residual_jacobian(
+        model, state, diff_prob.boundary0, keys, tangents
     )
     np.testing.assert_allclose(
-        approximate,
+        approx,
         jacobian,
         rtol=0.0,
         atol=1.0e-4 * np.abs(jacobian).max(),
@@ -616,29 +568,22 @@ def test_differenced_products_match_the_exact_ones(
 
 @needs_exact_products
 def test_exact_derivatives_hold_at_an_unconverged_state(problem) -> None:
-    """The exact product against a directional difference of the force away from
-    balance."""
-    model = problem.relax(problem.boundary0, ftol=1.0e-5)
-    state = np.array(model.get_state())
-    direction = np.random.default_rng(0).standard_normal(state.size)
-    direction[problem.prescribed] = 0.0
-    direction /= np.linalg.norm(direction)
-    model.set_state(np.ascontiguousarray(state))
-    model.evaluate(2, 2, True)
+    state = np.array(problem.relax(problem.boundary0, ftol=1.0e-5).get_state())
+    d = np.random.default_rng(0).standard_normal(state.size)
+    d[problem.prescribed] = 0.0
+    d = np.ascontiguousarray(d / np.linalg.norm(d))
     exact = np.asarray(
-        model.exact_hessian_vector_product(np.ascontiguousarray(direction))
+        _model_at(
+            problem, problem.boundary0, state, precondition=True
+        ).exact_hessian_vector_product(d)
     )
-    model.set_state(np.ascontiguousarray(state))
-    model.evaluate(2, 2, True)
-    difference = np.asarray(
-        model.hessian_vector_product(np.ascontiguousarray(direction))
+    diff = np.asarray(
+        _model_at(
+            problem, problem.boundary0, state, precondition=True
+        ).hessian_vector_product(d)
     )
     np.testing.assert_allclose(
-        exact,
-        difference,
-        rtol=0.0,
-        atol=1.0e-7 * np.linalg.norm(difference),
-        equal_nan=False,
+        exact, diff, rtol=0.0, atol=1.0e-7 * np.linalg.norm(diff), equal_nan=False
     )
 
 
@@ -646,37 +591,26 @@ def test_exact_derivatives_hold_at_an_unconverged_state(problem) -> None:
 def test_force_is_the_energy_gradient_at_an_unconverged_state(
     rotating_ellipse, pressure: float
 ) -> None:
-    """The raw force against a difference of the MHD energy at fixed flux functions.
-
-    The displacement leaves the axis, the first surface, the boundary and the m = 1
-    gauge.
-    """
     ns = 17
-    vmec_input = rotating_ellipse(4, 4, ns)
-    vmec_input.tcon0 = 0.0
-    vmec_input.ncurr = 0
-    vmec_input.ai = np.asarray([0.2, 0.0, 0.0])
-    vmec_input.pres_scale = pressure
-    vmec_input.am = np.asarray([1.0, -1.0, 0.0])
-    model = _vmecpp.VmecModel.create(vmec_input._to_cpp_vmecindata(), ns)
+    vi = rotating_ellipse(4, 4, ns)
+    vi.tcon0, vi.ncurr, vi.pres_scale = 0.0, 0, pressure
+    vi.ai, vi.am = np.asarray([0.2, 0.0, 0.0]), np.asarray([1.0, -1.0, 0.0])
+    model = _vmecpp.VmecModel.create(vi._to_cpp_vmecindata(), ns)
     model.evaluate(2, 2, False)
     state = np.array(model.get_state())
-    shape = (state.size // (ns * 4 * 5), ns, 4, 5)
-    direction = np.random.default_rng(1).standard_normal(shape)
-    direction[4:] = 0.0
-    direction[:, [0, 1, ns - 1]] = 0.0
-    direction[:, :, 1] = 0.0
-    direction = direction.ravel() / np.linalg.norm(direction)
+    d = np.random.default_rng(1).standard_normal((state.size // (ns * 20), ns, 4, 5))
+    d[4:], d[:, [0, 1, ns - 1]], d[:, :, 1] = 0.0, 0.0, 0.0
+    direction = d.ravel() / np.linalg.norm(d)
     force = np.asarray(model.get_forces()).copy()
-    energies = []
-    step = 1.0e-5
-    for sign in (1.0, -1.0):
-        model.set_state(np.ascontiguousarray(state + sign * step * direction))
+
+    def energy_at(shift: float) -> float:
+        model.set_state(np.ascontiguousarray(state + shift * direction))
         model.evaluate(2, 2, False)
-        energies.append(model.mhd_energy)
+        return float(model.mhd_energy)
+
     np.testing.assert_allclose(
         force @ direction,
-        (energies[0] - energies[1]) / (2.0 * step) * (ns - 1),
+        float(_central_difference(energy_at, 1.0e-5)) * (ns - 1),
         rtol=1.0e-4,
     )
 
@@ -684,29 +618,19 @@ def test_force_is_the_energy_gradient_at_an_unconverged_state(
 def test_gradient_at_a_loose_state_points_along_the_converged_one(
     problem, keys, linearization
 ) -> None:
-    """The merit gradient of a state far from force balance against the converged
-    gradient."""
     _, _, evaluation, jacobian = linearization
-    reference = jacobian.T @ evaluation.residuals
-    model = problem.relax(problem.boundary0, ftol=1.0e-6)
-    state = np.array(model.get_state())
+    ref = jacobian.T @ evaluation.residuals
+    state = np.array(problem.relax(problem.boundary0, ftol=1.0e-6).get_state())
     fresh = problem.create_model(problem.boundary0)
     tangents = problem.state_tangents(fresh, state, keys)
-    loose, loose_jacobian = problem.residual_jacobian(
+    loose_ev, loose_jac = problem.residual_jacobian(
         fresh, state, problem.boundary0, keys, tangents
     )
-    gradient = loose_jacobian.T @ loose.residuals
-    cosine = (
-        gradient @ reference / (np.linalg.norm(gradient) * np.linalg.norm(reference))
-    )
-    assert cosine > 0.99
+    grad = loose_jac.T @ loose_ev.residuals
+    assert grad @ ref / (np.linalg.norm(grad) * np.linalg.norm(ref)) > 0.99
 
 
 def test_a_relaxation_rolls_back_to_its_starting_state(problem, linearization) -> None:
-    """A tolerance already met takes no iterations.
-
-    The backup is then still the first.
-    """
     state = linearization[0]
     model = problem.relax(problem.boundary0, state, ftol=1.0e-5)
     model.restore_backup()
@@ -714,32 +638,20 @@ def test_a_relaxation_rolls_back_to_its_starting_state(problem, linearization) -
 
 
 def test_threads_reproduce_one_thread(rotating_ellipse) -> None:
-    """Tangents and residual derivatives do not depend on the number of workers at a
-    boundary other than the one the extra models start from."""
     results = []
     for workers in (1, 3):
-        problem = QuasisymmetryProblem(
-            rotating_ellipse(4, 4, 17),
-            ntheta=24,
-            nphi=24,
-            max_mode=1,
-            workers=workers,
+        prob = QuasisymmetryProblem(
+            rotating_ellipse(4, 4, 17), ntheta=24, nphi=24, max_mode=1, workers=workers
         )
-        keys = boundary_modes(1, problem.ntor)
-        boundary = problem.boundary0.copy()
-        boundary[keys[2]] += 1.0e-2
-        state = np.array(problem.relax(boundary, ftol=1.0e-8).get_state())
-        model = problem.create_model(boundary)
-        tangents = problem.state_tangents(model, state, keys)
-        results.append(
-            (
-                state,
-                tangents,
-                problem.residual_jacobian(model, state, boundary, keys, tangents)[1],
-            )
-        )
-    for one_thread, threads in zip(*results, strict=True):
-        np.testing.assert_array_equal(one_thread, threads)
+        m_keys = boundary_modes(1, prob.ntor)
+        bdy = _perturbed_boundary(prob.boundary0, [m_keys[2]], [1.0e-2])
+        state = np.array(prob.relax(bdy, ftol=1.0e-8).get_state())
+        model = prob.create_model(bdy)
+        tangents = prob.state_tangents(model, state, m_keys)
+        jac = prob.residual_jacobian(model, state, bdy, m_keys, tangents)[1]
+        results.append((state, tangents, jac))
+    for single, threaded in zip(*results, strict=True):
+        np.testing.assert_array_equal(single, threaded)
 
 
 def test_single_precision_is_refused(rotating_ellipse) -> None:
@@ -759,25 +671,26 @@ def test_single_precision_is_refused(rotating_ellipse) -> None:
 def test_inputs_outside_the_method_are_refused(
     rotating_ellipse, update, max_mode: int
 ) -> None:
-    vmec_input = rotating_ellipse(4, 4, 17).model_copy(update=update)
     with pytest.raises(ValueError, match="needs"):
-        JointProblem(vmec_input, max_mode=max_mode)
+        JointProblem(
+            rotating_ellipse(4, 4, 17).model_copy(update=update), max_mode=max_mode
+        )
 
 
 def test_an_axis_guess_outside_the_boundary_finds_the_same_interior(
     rotating_ellipse,
 ) -> None:
-    """The surfaces of the model's first state then cross, and it has no force."""
     inside = JointProblem(rotating_ellipse(4, 4, 17), max_mode=1)
-    vmec_input = rotating_ellipse(4, 4, 17)
-    vmec_input.raxis_c = 1.3 * np.eye(1, 5)[0]
-    outside = JointProblem(vmec_input, max_mode=1)
-    np.testing.assert_array_equal(outside.interior, inside.interior)
+    vi = rotating_ellipse(4, 4, 17)
+    vi.raxis_c = 1.3 * np.eye(1, 5)[0]
+    np.testing.assert_array_equal(
+        JointProblem(vi, max_mode=1).interior, inside.interior
+    )
 
 
 def test_a_multigrid_input_runs_on_its_last_resolution(rotating_ellipse) -> None:
     single = rotating_ellipse(4, 4, 17)
-    multigrid = single.model_copy(
+    multi = single.model_copy(
         update={
             "ns_array": np.asarray([9, 17]),
             "ftol_array": np.asarray([1.0e-6, 1.0e-11]),
@@ -785,76 +698,47 @@ def test_a_multigrid_input_runs_on_its_last_resolution(rotating_ellipse) -> None
         }
     )
     states = []
-    for vmec_input in (single, multigrid):
-        problem = JointProblem(vmec_input, max_mode=1)
-        model = problem.relax(problem.boundary0, ftol=1.0e-7)
+    for vi in (single, multi):
+        prob = JointProblem(vi, max_mode=1)
+        model = prob.relax(prob.boundary0, ftol=1.0e-7)
         assert max(model.fsqr, model.fsqz, model.fsql) <= 1.0e-7
         states.append(np.array(model.get_state()))
     np.testing.assert_array_equal(states[0], states[1])
 
 
-class MeanIota(JointProblem):
-    """Mean iota against a target as the only residual."""
-
-    def residuals(self, solved, boundary):  # noqa: ARG002
-        mean_iota = (solved.poloidal_flux[-1] - solved.poloidal_flux[0]) / (
-            solved.toroidal_flux[-1] - solved.toroidal_flux[0]
-        )
-        return jnp.atleast_1d(mean_iota - 0.3)
-
-
-def test_another_objective_runs_on_the_same_driver(rotating_ellipse) -> None:
-    problem = MeanIota(rotating_ellipse(4, 4, 17), max_mode=1)
-    result = optimize(problem, (1,))
-    wout = vmecpp.run(
-        converged_input(problem, result.boundary, pin_gauge=True, ns=problem.ns),
-        verbose=False,
-        max_threads=1,
-    ).wout
+def test_another_objective_runs_on_the_same_driver(mean_iota_problem) -> None:
+    res = optimize(mean_iota_problem, (1,))
+    indata = converged_input(
+        mean_iota_problem, res.boundary, pin_gauge=True, ns=mean_iota_problem.ns
+    )
+    wout = vmecpp.run(indata, verbose=False, max_threads=1).wout
     np.testing.assert_allclose(np.mean(np.asarray(wout.iotas)[1:]), 0.3, atol=1.0e-2)
-
-
-class Constant(JointProblem):
-    """Residuals with no derivative.
-
-    No trial step lowers the merit.
-    """
-
-    value = 1.0
-
-    def residuals(self, solved, boundary):  # noqa: ARG002
-        return jnp.full(1, self.value)
 
 
 def test_a_stage_reports_how_it_ended(rotating_ellipse) -> None:
     limited = optimize(
         QuasisymmetryProblem(rotating_ellipse(4, 4, 17), max_mode=1), (1,), max_steps=1
     )
-    assert [stage.stopped for stage in limited.stages] == ["max_steps"]
+    assert [s.stopped for s in limited.stages] == ["max_steps"]
     stuck = optimize(Constant(rotating_ellipse(4, 4, 17), max_mode=1), (1,))
-    assert [stage.stopped for stage in stuck.stages] == ["no_step"]
+    assert [s.stopped for s in stuck.stages] == ["no_step"]
     assert stuck.steps == []
 
 
 def test_a_run_holds_blas_on_its_threads_and_restores_the_pool(
     rotating_ellipse,
 ) -> None:
-    def threads() -> list[int]:
-        return [
-            library["num_threads"]
-            for library in autodiff._BLAS.info()
-            if library["user_api"] == "blas"
-        ]
-
-    before = threads()
-    during = []
+    threads = lambda: [  # noqa: E731
+        lib["num_threads"] for lib in autodiff._BLAS.info() if lib["user_api"] == "blas"
+    ]
+    before, during = threads(), []
     optimize(
         Constant(rotating_ellipse(4, 4, 17), max_mode=1),
         (1,),
-        log=lambda line: during.append(threads()),  # noqa: ARG005
+        log=lambda _line: during.append(threads()),
     )
     assert during
-    assert all(counts == [autodiff._BLAS_THREADS] * len(before) for counts in during)
+    assert all(c == [autodiff._BLAS_THREADS] * len(before) for c in during)
     assert threads() == before
 
 
@@ -872,175 +756,169 @@ def test_a_solve_that_raises_counts_its_force_evaluations(
         def solve(self) -> None:
             raise RuntimeError
 
-    problem = Constant(rotating_ellipse(4, 4, 17), max_mode=1)
-    monkeypatch.setattr(problem, "create_model", lambda *_args: Raises())
+    prob = Constant(rotating_ellipse(4, 4, 17), max_mode=1)
+    monkeypatch.setattr(prob, "create_model", lambda *_a: Raises())
     with pytest.raises(RuntimeError):
-        problem.relax(problem.boundary0, ftol=1.0e-6)
-    assert problem.costs.force_evaluations == 7
+        prob.relax(prob.boundary0, ftol=1.0e-6)
+    assert prob.costs.force_evaluations == 7
 
 
-class RaisesOnEveryStep(MeanIota):
-    """VMEC raises at every boundary other than the first."""
+def test_steps_on_which_vmec_raises_end_the_stage(
+    mean_iota_problem, monkeypatch
+) -> None:
+    base_relax = mean_iota_problem.relax
 
-    def relax(self, boundary, state=None, ftol=None, niter=None):
-        if not np.array_equal(boundary, self.boundary0):
+    def relax(bdy, *args, **kwargs):
+        if not np.array_equal(bdy, mean_iota_problem.boundary0):
             raise RuntimeError
-        return super().relax(boundary, state, ftol, niter)
+        return base_relax(bdy, *args, **kwargs)
 
-
-def test_steps_on_which_vmec_raises_end_the_stage(rotating_ellipse) -> None:
-    result = optimize(
-        RaisesOnEveryStep(rotating_ellipse(4, 4, 17), max_mode=1),
-        (1,),
-        error_fraction=0.3,
-    )
-    assert result.steps == []
-    assert result.stages[0].stopped == "no_step"
-    assert result.stages[0].failed_solves == 24
-    assert result.stages[0].tightened == 2
-    assert result.stages[0].rejected_steps == 0
-
-
-class RaisesOnTheLastNormalStep(MeanIota):
-    """VMEC raises once in the last relaxation.
-
-    It is the first relaxation without an iteration limit.
-    """
-
-    raised = False
-
-    def relax(self, boundary, state=None, ftol=None, niter=None):
-        if state is not None and niter is None and not self.raised:
-            self.raised = True
-            raise RuntimeError
-        return super().relax(boundary, state, ftol, niter)
+    monkeypatch.setattr(mean_iota_problem, "relax", relax)
+    res = optimize(mean_iota_problem, (1,), error_fraction=0.3)
+    stage = res.stages[0]
+    assert res.steps == []
+    assert (
+        stage.stopped,
+        stage.failed_solves,
+        stage.tightened,
+        stage.rejected_steps,
+    ) == ("no_step", 24, 2, 0)
 
 
 def test_a_run_keeps_its_result_when_the_last_normal_step_fails(
-    rotating_ellipse,
+    mean_iota_problem, monkeypatch
 ) -> None:
-    problem = RaisesOnTheLastNormalStep(rotating_ellipse(4, 4, 17), max_mode=1)
-    result = optimize(problem, (1,), max_steps=1)
-    assert problem.raised
-    assert result.force_residual <= 3.0 * NESTED_TOLERANCE
+    base_relax = mean_iota_problem.relax
+    raised = []
 
+    def relax(bdy, state=None, ftol=None, niter=None):
+        if state is not None and niter is None and not raised:
+            raised.append(1)
+            raise RuntimeError
+        return base_relax(bdy, state, ftol, niter)
 
-class WorseOnEveryStep(MeanIota):
-    """The residuals rise at every boundary other than the first."""
-
-    def evaluate(self, model, boundary):
-        evaluation = super().evaluate(model, boundary)
-        if not np.array_equal(boundary, self.boundary0):
-            evaluation.residuals = evaluation.residuals + 1.0
-        return evaluation
+    monkeypatch.setattr(mean_iota_problem, "relax", relax)
+    res = optimize(mean_iota_problem, (1,), max_steps=1)
+    assert raised
+    assert res.force_residual <= 3.0 * NESTED_TOLERANCE
 
 
 def test_a_rise_of_the_residuals_refuses_a_step_before_its_force_jacobian(
-    rotating_ellipse,
+    mean_iota_problem, monkeypatch
 ) -> None:
-    problem = WorseOnEveryStep(rotating_ellipse(4, 4, 17), max_mode=1)
-    result = optimize(problem, (1,))
-    assert result.steps == []
-    assert result.stages[0].stopped == "no_step"
-    assert result.stages[0].rejected_steps == 24
-    assert problem.costs.assemblies == 3
+    base_eval = mean_iota_problem.evaluate
 
+    def evaluate(model, bdy):
+        ev = base_eval(model, bdy)
+        if not np.array_equal(bdy, mean_iota_problem.boundary0):
+            ev.residuals = ev.residuals + 1.0
+        return ev
 
-class HigherMeritOnEveryStep(MeanIota):
-    """At every boundary other than the first, the residuals keep their first value and
-    the merit rises."""
-
-    first = None
-
-    def evaluate(self, model, boundary):
-        evaluation = super().evaluate(model, boundary)
-        if not np.array_equal(boundary, self.boundary0):
-            evaluation.residuals = self.first.copy()
-        return evaluation
-
-    def balanced_residuals(self, boundary, state, matrix):
-        values, balanced, normal = super().balanced_residuals(boundary, state, matrix)
-        if np.array_equal(boundary, self.boundary0):
-            self.first = values
-        else:
-            balanced = balanced + 1.0
-        return values, balanced, normal
+    monkeypatch.setattr(mean_iota_problem, "evaluate", evaluate)
+    res = optimize(mean_iota_problem, (1,))
+    assert res.steps == []
+    assert (
+        res.stages[0].stopped,
+        res.stages[0].rejected_steps,
+        mean_iota_problem.costs.assemblies,
+    ) == ("no_step", 24, 3)
 
 
 def test_a_step_refused_on_its_merit_assembles_no_force_jacobian(
-    rotating_ellipse,
+    mean_iota_problem, monkeypatch
 ) -> None:
-    problem = HigherMeritOnEveryStep(rotating_ellipse(4, 4, 17), max_mode=1)
-    result = optimize(problem, (1,))
-    assert result.steps == []
-    assert result.stages[0].stopped == "no_step"
-    assert result.stages[0].rejected_steps == 24
-    assert problem.costs.assemblies == 3
+    base_eval = mean_iota_problem.evaluate
+    base_bal = mean_iota_problem.balanced_residuals
+    first: list[np.ndarray] = []
+
+    def evaluate(model, bdy):
+        ev = base_eval(model, bdy)
+        if not np.array_equal(bdy, mean_iota_problem.boundary0):
+            ev.residuals = first[0].copy()
+        return ev
+
+    def balanced(bdy, state, matrix):
+        vals, bal, normal = base_bal(bdy, state, matrix)
+        if np.array_equal(bdy, mean_iota_problem.boundary0):
+            first[:] = [vals]
+        else:
+            bal = bal + 1.0
+        return vals, bal, normal
+
+    monkeypatch.setattr(mean_iota_problem, "evaluate", evaluate)
+    monkeypatch.setattr(mean_iota_problem, "balanced_residuals", balanced)
+    res = optimize(mean_iota_problem, (1,))
+    assert res.steps == []
+    assert (
+        res.stages[0].stopped,
+        res.stages[0].rejected_steps,
+        mean_iota_problem.costs.assemblies,
+    ) == ("no_step", 24, 3)
 
 
-class LowerMeritOnlyOnOtherFactors(MeanIota):
-    """At every boundary other than the first, the merit falls on the factors of another
-    state and rises on the state's own."""
+def test_the_merit_on_its_own_factors_decides_a_step(
+    mean_iota_problem, monkeypatch
+) -> None:
+    base_fj = mean_iota_problem.force_jacobian
+    base_bal = mean_iota_problem.balanced_residuals
+    tags: dict[int, bytes] = {}
 
-    def force_jacobian(self, model, state):
-        matrix = super().force_jacobian(model, state)
-        matrix.state = np.array(state)
-        return matrix
+    def fj(model, state):
+        mat = base_fj(model, state)
+        tags[id(mat)] = np.ascontiguousarray(state).tobytes()
+        return mat
 
-    def balanced_residuals(self, boundary, state, matrix):
-        values, balanced, normal = super().balanced_residuals(boundary, state, matrix)
-        if not np.array_equal(boundary, self.boundary0):
-            own = np.array_equal(matrix.state, state)
-            balanced = balanced + 1.0 if own else 0.5 * balanced
-        return values, balanced, normal
+    def balanced(bdy, state, matrix):
+        vals, bal, normal = base_bal(bdy, state, matrix)
+        if not np.array_equal(bdy, mean_iota_problem.boundary0):
+            own = tags.get(id(matrix)) == np.ascontiguousarray(state).tobytes()
+            bal = bal + 1.0 if own else 0.5 * bal
+        return vals, bal, normal
 
-
-def test_the_merit_on_its_own_factors_decides_a_step(rotating_ellipse) -> None:
-    problem = LowerMeritOnlyOnOtherFactors(rotating_ellipse(4, 4, 17), max_mode=1)
-    result = optimize(problem, (1,))
-    assert result.steps == []
-    assert result.stages[0].rejected_steps > 0
-    assert problem.costs.assemblies > 2
+    monkeypatch.setattr(mean_iota_problem, "force_jacobian", fj)
+    monkeypatch.setattr(mean_iota_problem, "balanced_residuals", balanced)
+    res = optimize(mean_iota_problem, (1,))
+    assert res.steps == []
+    assert res.stages[0].rejected_steps > 0
+    assert mean_iota_problem.costs.assemblies > 2
 
 
 def test_a_state_that_cannot_be_relaxed_further_stays(
-    rotating_ellipse, monkeypatch
+    mean_iota_problem, monkeypatch
 ) -> None:
-    problem = MeanIota(rotating_ellipse(4, 4, 17), max_mode=1)
-    state = problem.relax(problem.boundary0, ftol=1.0e-5).get_state()
-    point = _joint_point(problem, problem.boundary0, state)
-    assert _relaxed_further(problem, point, 1.0e-6) is not None
+    state = mean_iota_problem.relax(
+        mean_iota_problem.boundary0, ftol=1.0e-5
+    ).get_state()
+    point = _joint_point(mean_iota_problem, mean_iota_problem.boundary0, state)
+    assert _relaxed_further(mean_iota_problem, point, 1.0e-6) is not None
     relaxations = []
 
-    def raises(*_args, **_kwargs):
+    def raises(*_a, **_kw):
         relaxations.append(1)
         raise RuntimeError
 
-    monkeypatch.setattr(problem, "relax", raises)
-    assert _relaxed_further(problem, point, 1.0e-6) is None
+    monkeypatch.setattr(mean_iota_problem, "relax", raises)
+    assert _relaxed_further(mean_iota_problem, point, 1.0e-6) is None
     relaxations.clear()
     end = Stage(1)
     for _ in range(2):
-        point, tolerance = _tightened(problem, point, 1.0e-5, 0.0, end)
-        assert tolerance == 1.0e-5
-    assert len(relaxations) == 1
-    assert end.tightened == 0
+        point, tol = _tightened(mean_iota_problem, point, 1.0e-5, 0.0, end)
+        assert tol == 1.0e-5
+    assert (len(relaxations), end.tightened) == (1, 0)
 
 
 def test_a_start_with_a_nearly_singular_force_jacobian_meets_the_constraints(
     rotating_ellipse,
 ) -> None:
-    """The normal step of the first state is ten times the major radius."""
-    vmec_input = rotating_ellipse(5, 5, 25)
-    vmec_input.rbc[1, 5] = vmec_input.zbs[1, 5] = 0.12
-    vmec_input.rbc[1, 6], vmec_input.zbs[1, 6] = 0.02, -0.02
-    vmec_input.pres_scale = 10000.0
-    vmec_input.am = np.asarray([1.0, -1.0, 0.0])
-    problem = QuasisymmetryProblem(vmec_input, max_mode=1)
-    result = optimize(problem, (1,))
+    vi = rotating_ellipse(5, 5, 25)
+    vi.rbc[1, 5] = vi.zbs[1, 5] = 0.12
+    vi.rbc[1, 6], vi.zbs[1, 6] = 0.02, -0.02
+    vi.pres_scale, vi.am = 10000.0, np.asarray([1.0, -1.0, 0.0])
+    prob = QuasisymmetryProblem(vi, max_mode=1)
+    res = optimize(prob, (1,))
     np.testing.assert_allclose(
-        result.evaluation.constraints,
-        [problem.aspect, problem.mean_iota],
+        res.evaluation.constraints,
+        [prob.aspect, prob.mean_iota],
         rtol=10.0 * CONSTRAINT_TOLERANCE,
     )
 
@@ -1048,17 +926,13 @@ def test_a_start_with_a_nearly_singular_force_jacobian_meets_the_constraints(
 def test_the_merit_takes_the_normal_step_within_its_radius(
     problem, loose, monkeypatch
 ) -> None:
-    """The change of the residuals scales with the part of the normal step within its
-    radius.
-
-    The error estimate keeps the whole step.
-    """
     boundary = problem.boundary0
     size = _joint_point(problem, boundary, loose[0]).normal_size
     changes, steps, errors = [], [], []
     for fraction in (0.2, 0.1):
-        radius = fraction * size / np.abs(boundary[0]).max()
-        monkeypatch.setattr("vmecpp.joint._NORMAL_RADIUS", radius)
+        monkeypatch.setattr(
+            "vmecpp.joint._NORMAL_RADIUS", fraction * size / np.abs(boundary[0]).max()
+        )
         point = _joint_point(problem, boundary, loose[0])
         changes.append(point.balanced - point.residuals)
         steps.append(np.abs(point.normal_step()).max())
@@ -1069,76 +943,60 @@ def test_the_merit_takes_the_normal_step_within_its_radius(
 
 
 def test_residuals_that_are_not_finite_raise(rotating_ellipse) -> None:
-    problem = Constant(rotating_ellipse(4, 4, 17), max_mode=1)
-    problem.value = np.nan
+    prob = Constant(rotating_ellipse(4, 4, 17), max_mode=1)
+    prob.value = np.nan
     with pytest.raises(ValueError, match="not finite"):
-        optimize(problem, (1,))
+        optimize(prob, (1,))
 
 
 @pytest.fixture(scope="module")
 def nested_and_joint(rotating_ellipse):
     results = {}
     for name in ("nested", "joint"):
-        problem = QuasisymmetryProblem(
+        prob = QuasisymmetryProblem(
             rotating_ellipse(4, 4, 17), ntheta=24, nphi=24, max_mode=2
         )
         results[name] = (
-            problem,
-            optimize(
-                problem, (1, 2), nested=name == "nested", constraint_tolerance=TIGHT
-            ),
+            prob,
+            optimize(prob, (1, 2), nested=name == "nested", constraint_tolerance=TIGHT),
         )
     return results
-
-
-def _meets_the_constraints(problem, result, tmp_path) -> None:
-    """Check the constraints of a result and of a cold converged run read by SIMSOPT.
-
-    The cold run relaxes the slow near-axis modes left at the run's tolerance.
-    """
-    np.testing.assert_allclose(
-        result.evaluation.constraints,
-        [problem.aspect, problem.mean_iota],
-        rtol=10.0 * TIGHT,
-    )
-    wout = vmecpp.run(
-        converged_input(problem, result.boundary, pin_gauge=True, ns=problem.ns),
-        verbose=False,
-        max_threads=1,
-    ).wout
-    assert max(wout.fsqr, wout.fsqz, wout.fsql) <= wout.ftolv
-    np.testing.assert_allclose(wout.aspect, problem.aspect, rtol=10.0 * TIGHT)
-    np.testing.assert_allclose(
-        np.mean(np.asarray(wout.iotas)[1:]), problem.mean_iota, rtol=1.0e-4
-    )
-    assert _simsopt_quasisymmetry(problem, wout, tmp_path) < 5.0e-3
 
 
 @pytest.mark.parametrize("name", ["nested", "joint"])
 def test_both_methods_meet_the_constraints_from_the_ellipse(
     nested_and_joint, name, tmp_path
 ) -> None:
-    problem, result = nested_and_joint[name]
-    _meets_the_constraints(problem, result, tmp_path)
+    prob, res = nested_and_joint[name]
+    np.testing.assert_allclose(
+        res.evaluation.constraints, [prob.aspect, prob.mean_iota], rtol=10.0 * TIGHT
+    )
+    indata = converged_input(prob, res.boundary, pin_gauge=True, ns=prob.ns)
+    wout = vmecpp.run(indata, verbose=False, max_threads=1).wout
+    assert max(wout.fsqr, wout.fsqz, wout.fsql) <= wout.ftolv
+    np.testing.assert_allclose(wout.aspect, prob.aspect, rtol=10.0 * TIGHT)
+    np.testing.assert_allclose(
+        np.mean(np.asarray(wout.iotas)[1:]), prob.mean_iota, rtol=1.0e-4
+    )
+    assert _simsopt_objective(prob, wout, tmp_path).total() < 5.0e-3
 
 
 @pytest.mark.parametrize("name", ["nested", "joint"])
 def test_a_run_ends_in_force_balance_at_its_last_merit(nested_and_joint, name) -> None:
-    _, result = nested_and_joint[name]
-    assert result.force_residual <= 3.0 * NESTED_TOLERANCE
+    _, res = nested_and_joint[name]
+    assert res.force_residual <= 3.0 * NESTED_TOLERANCE
     np.testing.assert_allclose(
-        result.evaluation.merit, result.steps[-1].evaluation.merit, rtol=5.0e-2
+        res.evaluation.merit, res.steps[-1].evaluation.merit, rtol=5.0e-2
     )
 
 
 def test_joint_uses_fewer_force_evaluations_for_the_same_error(
     nested_and_joint,
 ) -> None:
-    nested_problem, nested = nested_and_joint["nested"]
-    joint_problem, joint = nested_and_joint["joint"]
+    nested_prob, nested = nested_and_joint["nested"]
+    joint_prob, joint = nested_and_joint["joint"]
     assert (
-        joint_problem.costs.force_evaluations
-        < 0.85 * nested_problem.costs.force_evaluations
+        joint_prob.costs.force_evaluations < 0.85 * nested_prob.costs.force_evaluations
     )
     assert (
         joint.steps[-1].evaluation.parts["quasisymmetry"]
@@ -1149,14 +1007,16 @@ def test_joint_uses_fewer_force_evaluations_for_the_same_error(
 def test_simsopt_baseline_reduces_quasisymmetry_from_the_ellipse(
     joint_example, rotating_ellipse
 ) -> None:
-    problem = QuasisymmetryProblem(
+    prob = QuasisymmetryProblem(
         rotating_ellipse(3, 3, 13), ntheta=16, nphi=16, max_mode=1
     )
-    start_model = problem.relax(problem.boundary0, ftol=NESTED_TOLERANCE)
-    start_qs = problem.evaluate(start_model, problem.boundary0).parts["quasisymmetry"]
-    boundary, lines = joint_example.run_simsopt(problem, (1,), workers=1, max_nfev=4)
+    start_qs = prob.evaluate(
+        prob.relax(prob.boundary0, ftol=NESTED_TOLERANCE), prob.boundary0
+    ).parts["quasisymmetry"]
+    boundary, lines = joint_example.run_simsopt(prob, (1,), workers=1, max_nfev=4)
     assert boundary is not None
-    end_model = problem.relax(boundary, ftol=NESTED_TOLERANCE)
-    end_qs = problem.evaluate(end_model, boundary).parts["quasisymmetry"]
+    end_qs = prob.evaluate(prob.relax(boundary, ftol=NESTED_TOLERANCE), boundary).parts[
+        "quasisymmetry"
+    ]
     assert end_qs < start_qs
     assert any(line.startswith("simsopt:") for line in lines)
