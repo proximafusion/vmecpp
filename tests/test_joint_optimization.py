@@ -519,8 +519,6 @@ def test_gmres_stops_on_the_estimated_error_or_at_its_limit() -> None:
     assert len(products) == _NORMAL_ITERATIONS
     assert np.linalg.norm(matrix @ sol - rhs) < np.linalg.norm(rhs)
 
-
-def test_gmres_at_zero_force_returns_zero() -> None:
     called = []
     zero = _gmres(lambda v: called.append(1) or v, lambda v: v, np.zeros(8))
     assert not called
@@ -654,27 +652,29 @@ def test_threads_reproduce_one_thread(rotating_ellipse) -> None:
         np.testing.assert_array_equal(single, threaded)
 
 
-def test_single_precision_is_refused(rotating_ellipse) -> None:
+def test_inputs_and_stages_outside_the_method_are_refused(rotating_ellipse) -> None:
+    for update, max_mode in [
+        ({"lasym": True}, 1),
+        ({"lfreeb": True}, 1),
+        ({}, 4),
+        ({"ntor": 2}, 3),
+    ]:
+        with pytest.raises(ValueError, match="needs"):
+            JointProblem(
+                rotating_ellipse(4, 4, 17).model_copy(update=update), max_mode=max_mode
+            )
+    with pytest.raises(ValueError, match="above max_mode"):
+        optimize(Constant(rotating_ellipse(4, 4, 17), max_mode=1), (1, 2))
+    prob = Constant(rotating_ellipse(4, 4, 17), max_mode=1)
+    prob.value = np.nan
+    with pytest.raises(ValueError, match="not finite"):
+        optimize(prob, (1,))
     jax.config.update("jax_enable_x64", False)
     try:
         with pytest.raises(ValueError, match="jax_enable_x64"):
             JointProblem(rotating_ellipse(4, 4, 17))
     finally:
         jax.config.update("jax_enable_x64", True)
-
-
-@pytest.mark.parametrize(
-    ("update", "max_mode"),
-    [({"lasym": True}, 1), ({"lfreeb": True}, 1), ({}, 4), ({"ntor": 2}, 3)],
-    ids=["asymmetric", "free boundary", "max_mode at mpol", "max_mode above ntor"],
-)
-def test_inputs_outside_the_method_are_refused(
-    rotating_ellipse, update, max_mode: int
-) -> None:
-    with pytest.raises(ValueError, match="needs"):
-        JointProblem(
-            rotating_ellipse(4, 4, 17).model_copy(update=update), max_mode=max_mode
-        )
 
 
 def test_an_axis_guess_outside_the_boundary_finds_the_same_interior(
@@ -742,11 +742,6 @@ def test_a_run_holds_blas_on_its_threads_and_restores_the_pool(
     assert threads() == before
 
 
-def test_a_stage_above_max_mode_is_refused(rotating_ellipse) -> None:
-    with pytest.raises(ValueError, match="above max_mode"):
-        optimize(Constant(rotating_ellipse(4, 4, 17), max_mode=1), (1, 2))
-
-
 def test_a_solve_that_raises_counts_its_force_evaluations(
     rotating_ellipse, monkeypatch
 ) -> None:
@@ -803,29 +798,9 @@ def test_a_run_keeps_its_result_when_the_last_normal_step_fails(
     assert res.force_residual <= 3.0 * NESTED_TOLERANCE
 
 
-def test_a_rise_of_the_residuals_refuses_a_step_before_its_force_jacobian(
-    mean_iota_problem, monkeypatch
-) -> None:
-    base_eval = mean_iota_problem.evaluate
-
-    def evaluate(model, bdy):
-        ev = base_eval(model, bdy)
-        if not np.array_equal(bdy, mean_iota_problem.boundary0):
-            ev.residuals = ev.residuals + 1.0
-        return ev
-
-    monkeypatch.setattr(mean_iota_problem, "evaluate", evaluate)
-    res = optimize(mean_iota_problem, (1,))
-    assert res.steps == []
-    assert (
-        res.stages[0].stopped,
-        res.stages[0].rejected_steps,
-        mean_iota_problem.costs.assemblies,
-    ) == ("no_step", 24, 3)
-
-
-def test_a_step_refused_on_its_merit_assembles_no_force_jacobian(
-    mean_iota_problem, monkeypatch
+@pytest.mark.parametrize("gate", ["plain", "merit"])
+def test_step_refusal_skips_force_jacobian_assembly(
+    mean_iota_problem, monkeypatch, gate: str
 ) -> None:
     base_eval = mean_iota_problem.evaluate
     base_bal = mean_iota_problem.balanced_residuals
@@ -834,7 +809,7 @@ def test_a_step_refused_on_its_merit_assembles_no_force_jacobian(
     def evaluate(model, bdy):
         ev = base_eval(model, bdy)
         if not np.array_equal(bdy, mean_iota_problem.boundary0):
-            ev.residuals = first[0].copy()
+            ev.residuals = ev.residuals + 1.0 if gate == "plain" else first[0].copy()
         return ev
 
     def balanced(bdy, state, matrix):
@@ -846,7 +821,8 @@ def test_a_step_refused_on_its_merit_assembles_no_force_jacobian(
         return vals, bal, normal
 
     monkeypatch.setattr(mean_iota_problem, "evaluate", evaluate)
-    monkeypatch.setattr(mean_iota_problem, "balanced_residuals", balanced)
+    if gate == "merit":
+        monkeypatch.setattr(mean_iota_problem, "balanced_residuals", balanced)
     res = optimize(mean_iota_problem, (1,))
     assert res.steps == []
     assert (
@@ -942,13 +918,6 @@ def test_the_merit_takes_the_normal_step_within_its_radius(
     np.testing.assert_allclose(errors[1], errors[0])
 
 
-def test_residuals_that_are_not_finite_raise(rotating_ellipse) -> None:
-    prob = Constant(rotating_ellipse(4, 4, 17), max_mode=1)
-    prob.value = np.nan
-    with pytest.raises(ValueError, match="not finite"):
-        optimize(prob, (1,))
-
-
 @pytest.fixture(scope="module")
 def nested_and_joint(rotating_ellipse):
     results = {}
@@ -979,11 +948,6 @@ def test_both_methods_meet_the_constraints_from_the_ellipse(
         np.mean(np.asarray(wout.iotas)[1:]), prob.mean_iota, rtol=1.0e-4
     )
     assert _simsopt_objective(prob, wout, tmp_path).total() < 5.0e-3
-
-
-@pytest.mark.parametrize("name", ["nested", "joint"])
-def test_a_run_ends_in_force_balance_at_its_last_merit(nested_and_joint, name) -> None:
-    _, res = nested_and_joint[name]
     assert res.force_residual <= 3.0 * NESTED_TOLERANCE
     np.testing.assert_allclose(
         res.evaluation.merit, res.steps[-1].evaluation.merit, rtol=5.0e-2

@@ -251,18 +251,18 @@ class JointProblem:
         self._worker_pool: ThreadPoolExecutor | None = None
         self._worker_pool_size = 0
         self._chip_cache: tuple[bytes, np.ndarray, np.ndarray] | None = None
+        self._last: tuple[tuple[bytes, bytes], np.ndarray] | None = None
         self._residuals = jax.jit(self._flat_residuals)
         self._linearized = jax.jit(
-            lambda flat, bdy, dirs, b_dirs: jax.vmap(
-                jax.linearize(self._flat_residuals, flat, bdy)[1]
-            )(dirs, b_dirs)
+            lambda f, b, d, bd: jax.vmap(jax.linearize(self._flat_residuals, f, b)[1])(
+                d, bd
+            )
         )
         self._along = jax.jit(
-            lambda flat, bdy, d: jax.jvp(
-                lambda at: self._flat_residuals(at, bdy), (flat,), (d,)
-            )[1]
+            lambda f, b, d: jax.jvp(lambda at: self._flat_residuals(at, b), (f,), (d,))[
+                1
+            ]
         )
-        self._last: tuple[tuple[bytes, bytes], np.ndarray] | None = None
 
     def _init_linear_maps(self) -> None:
         model = self.create_model(self.boundary0)
@@ -840,20 +840,16 @@ def _joint_point(problem: JointProblem, boundary, state, matrix=None) -> _Point:
     state = np.ascontiguousarray(state)
     if matrix is None:
         matrix = problem.force_jacobian(problem.create_model(boundary), state)
-    values, balanced, normal = problem.balanced_residuals(boundary, state, matrix)
+    vals, bal, normal = problem.balanced_residuals(boundary, state, matrix)
     return _Point(
-        boundary,
-        state,
-        normal=normal,
-        matrix=matrix,
-        **_penalized(problem, values, balanced),
+        boundary, state, normal=normal, matrix=matrix, **_penalized(problem, vals, bal)
     )
 
 
 def _nested_point(problem: JointProblem, boundary, model) -> _Point:
     state = np.ascontiguousarray(np.array(model.get_state()))
     ev = problem.evaluate(model, boundary)
-    outside = problem.shifts.weights * problem._outside(ev.constraints)
+    out = problem.shifts.weights * problem._outside(ev.constraints)
     return _Point(
         boundary,
         state,
@@ -861,7 +857,7 @@ def _nested_point(problem: JointProblem, boundary, model) -> _Point:
         ev.residuals,
         constraints=ev.constraints,
         plain=ev.constraints,
-        outside=outside,
+        outside=out,
     )
 
 
@@ -887,24 +883,28 @@ def _relaxed_further(
     return further if np.isfinite(further.merit) else None
 
 
-def _decade_tighter(
-    problem: JointProblem, point: _Point, tolerance: float, end: Stage
-) -> tuple[_Point, float]:
-    tighter = max(tolerance / 10.0, NESTED_TOLERANCE)
-    further = _relaxed_further(problem, point, tighter)
-    if further is None:
-        return replace(point, relaxable=False), tolerance
-    end.tightened += 1
-    return further, tighter
-
-
 def _tightened(
-    problem: JointProblem, point: _Point, tolerance: float, allowed: float, end: Stage
+    problem: JointProblem,
+    point: _Point,
+    tolerance: float,
+    allowed: float,
+    end: Stage,
+    *,
+    single_decade: bool = False,
 ) -> tuple[_Point, float]:
     while (
-        point.relaxable and point.merit_error > allowed and tolerance > NESTED_TOLERANCE
+        point.relaxable
+        and tolerance > NESTED_TOLERANCE
+        and (single_decade or point.merit_error > allowed)
     ):
-        point, tolerance = _decade_tighter(problem, point, tolerance, end)
+        tighter = max(tolerance / 10.0, NESTED_TOLERANCE)
+        further = _relaxed_further(problem, point, tighter)
+        if further is None:
+            return replace(point, relaxable=False), tolerance
+        end.tightened += 1
+        point, tolerance = further, tighter
+        if single_decade:
+            break
     return point, tolerance
 
 
@@ -1099,8 +1099,8 @@ def _first_accepted_step(
                 drop = (point.merit - candidate.merit) / max(point.size, 1.0e-300)
                 return _Trial(candidate, force_residual, gain, drop, allowed)
             if not nested and point.relaxable and iterate.tolerance > NESTED_TOLERANCE:
-                iterate.point, iterate.tolerance = _decade_tighter(
-                    problem, point, iterate.tolerance, end
+                iterate.point, iterate.tolerance = _tightened(
+                    problem, point, iterate.tolerance, 0.0, end, single_decade=True
                 )
                 if iterate.point.relaxable:
                     iterate.ceiling = iterate.tolerance

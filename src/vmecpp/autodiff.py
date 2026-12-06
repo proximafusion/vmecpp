@@ -474,14 +474,10 @@ class _BlockTridiagonal:
         )
 
     def solve(self, rhs: np.ndarray) -> np.ndarray:
-        if rhs.ndim == 1:
-            vector = np.ascontiguousarray(rhs, dtype=np.float64)
-            return np.asarray(self._factors.solve_vector(vector), dtype=np.float64)
-        if rhs.shape[1] == 1:
-            vector = np.ascontiguousarray(rhs[:, 0], dtype=np.float64)
-            return np.asarray(self._factors.solve_vector(vector), dtype=np.float64)[
-                :, None
-            ]
+        if rhs.ndim == 1 or rhs.shape[1] == 1:
+            vec = np.ascontiguousarray(rhs.ravel(), dtype=np.float64)
+            out = np.asarray(self._factors.solve_vector(vec), dtype=np.float64)
+            return out if rhs.ndim == 1 else out[:, None]
         solved: list[np.ndarray] = []
         for j, members in enumerate(self.members):
             forward = rhs[members].copy()
@@ -564,33 +560,27 @@ def _build_assembly_plan(
             start.append(((band * ns + solved_surface) * width + local_index) * width)
         probed.append(column_surface + 1)
     groups = np.split(order, boundaries)
-    group_offsets = [0]
-    group_parts = []
-    row_offsets = [0]
-    gather_parts = []
-    target_parts = []
+    group_parts, gather_parts, target_parts = [], [], []
     for group in groups:
         color, probed_mode = divmod(int(group_key[group[0]]), n_modes)
-        indices = solved[group].astype(np.int32)
-        group_parts.append(indices)
-        group_offsets.append(group_offsets[-1] + indices.size)
+        group_parts.append(solved[group].astype(np.int32))
         column = entry[probed[color], probed_mode]
         rows = np.flatnonzero(column >= 0)
-        gather = solved[rows].astype(np.int32)
-        targets = (start[color][rows] + stride * local_index[column[rows]]).astype(
-            np.int32
+        gather_parts.append(solved[rows].astype(np.int32))
+        target_parts.append(
+            (start[color][rows] + stride * local_index[column[rows]]).astype(np.int32)
         )
-        gather_parts.append(gather)
-        target_parts.append(targets)
-        row_offsets.append(row_offsets[-1] + rows.size)
+    group_offsets = np.cumsum([0, *(p.size for p in group_parts)], dtype=np.int32)
+    row_offsets = np.cumsum([0, *(p.size for p in gather_parts)], dtype=np.int32)
+    empty = np.zeros(0, dtype=np.int32)
     return _AssemblyPlan(
         solved_surface,
         state_size,
-        np.asarray(group_offsets, dtype=np.int32),
-        np.concatenate(group_parts) if group_parts else np.zeros(0, dtype=np.int32),
-        np.asarray(row_offsets, dtype=np.int32),
-        np.concatenate(gather_parts) if gather_parts else np.zeros(0, dtype=np.int32),
-        np.concatenate(target_parts) if target_parts else np.zeros(0, dtype=np.int32),
+        group_offsets,
+        np.concatenate(group_parts) if group_parts else empty,
+        row_offsets,
+        np.concatenate(gather_parts) if gather_parts else empty,
+        np.concatenate(target_parts) if target_parts else empty,
     )
 
 
