@@ -338,6 +338,7 @@ class QuasiIsodynamicProblem(QuasisymmetryProblem):
     """
 
     surfaces: tuple[float, ...] = ()
+    targets: bool = True
     aspect: float = 10.0
     mean_iota: float = 0.82
     mirror: float = 0.2
