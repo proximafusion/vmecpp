@@ -107,7 +107,6 @@ def run(name: str, nested: bool, workers: int, args: argparse.Namespace) -> list
         problem,
         tuple(args.stages),
         nested=nested,
-        margin=args.margin,
         constraint_tolerance=args.constraint_tolerance,
         log=lines.append,
     )
@@ -150,12 +149,6 @@ def main() -> None:
         "--targets",
         action="store_true",
         help="the aspect ratio and the mean iota as residuals of unit weight",
-    )
-    parser.add_argument(
-        "--margin",
-        type=int,
-        default=None,
-        help="mpol and ntor of every stage but the last above its boundary modes",
     )
     parser.add_argument(
         "--processes",
