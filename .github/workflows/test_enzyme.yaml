@@ -40,7 +40,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: enzyme-build
-          key: enzyme-${{ env.ENZYME_REF }}-llvm${{ env.LLVM_VERSION }}
+          # This key is no prefix of the keys of .github/actions/build-enzyme-objects.
+          key: enzyme-smoke-${{ env.ENZYME_REF }}-llvm${{ env.LLVM_VERSION }}
 
       - name: Build the ClangEnzyme plugin (pinned ${{ env.ENZYME_REF }})
         if: steps.enzyme-cache.outputs.cache-hit != 'true'

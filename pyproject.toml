@@ -202,3 +202,9 @@ venv = ".venv"
 
 [tool.docformatter]
 black = true  # Enables mode that plays nice with black, e.g. sets line length to 88.
+
+[tool.rumdl]
+enable = ["MD073"]
+
+[tool.rumdl.MD073]
+enabled = true

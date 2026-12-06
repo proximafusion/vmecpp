@@ -46,6 +46,7 @@ See [below](#differences-with-respect-to-parvmecvmec2000) for more details.
 
 ## Table of Contents
 
+<!-- toc -->
 - [Usage](#usage)
   - [As a Python package](#as-a-python-package)
   - [With SIMSOPT](#with-simsopt)
@@ -53,18 +54,21 @@ See [below](#differences-with-respect-to-parvmecvmec2000) for more details.
   - [As a command line tool](#as-a-command-line-tool)
   - [As a Docker image](#as-a-docker-image)
 - [Installation](#installation)
-  - [Ubuntu](#ubuntudebian)
-  - [Arch](#arch-linux)
+  - [Ubuntu/Debian](#ubuntudebian)
+  - [Arch Linux](#arch-linux)
   - [Fedora](#fedora)
   - [MacOS](#macos)
-  - [With Nix](#with-nix)
+  - [With Nix (Community support)](#with-nix-community-support)
   - [As part of a conda environment](#as-part-of-a-conda-environment)
   - [C++ build from source](#c-build-from-source)
 - [Hot restart](#hot-restart)
+  - [Example](#example)
+- [Full tests and validation against the reference Fortran VMEC v8.52](#full-tests-and-validation-against-the-reference-fortran-vmec-v852)
 - [Differences with respect to PARVMEC/VMEC2000](#differences-with-respect-to-parvmecvmec2000)
-- [Roadmap](#roadmap)
+  - [Limitations with respect to the Fortran implementations](#limitations-with-respect-to-the-fortran-implementations)
 - [Related repositories](#related-repositories)
 - [License](#license)
+<!-- tocstop -->
 
 <!-- SPHINX-START1 -->
 
