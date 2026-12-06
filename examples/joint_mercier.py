@@ -29,13 +29,12 @@ from vmecpp import autodiff_wout
 from vmecpp.joint import QuasisymmetryProblem, converged_input, optimize
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from joint_optimization import (  # type: ignore
-    CONSTRAINT_TOLERANCE,
-    in_processes,
-    rotating_ellipse,
-)
+from joint_optimization import in_processes, rotating_ellipse  # type: ignore
 
 jax.config.update("jax_enable_x64", True)
+
+TARGET_TOLERANCE = 1.0e-3
+"""Largest miss of the aspect ratio or the mean iota that counts as met."""
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -47,6 +46,7 @@ class MercierStableProblem(QuasisymmetryProblem):
     None leaves ``DMerc`` free.
     """
 
+    targets: bool = True
     mercier: float | None = 0.0
     stable: tuple[float, float] = (0.1, 0.9)
 
@@ -104,7 +104,7 @@ def check(problem: MercierStableProblem, boundary: np.ndarray) -> str:
         "aspect": wout.aspect - problem.aspect,
         "mean iota": mean_iota - problem.mean_iota,
     }
-    unmet = [name for name, miss in misses.items() if abs(miss) > CONSTRAINT_TOLERANCE]
+    unmet = [name for name, miss in misses.items() if abs(miss) > TARGET_TOLERANCE]
     found = stability(problem, wout)
     return (
         f"  converged run: force residual {max(wout.fsqr, wout.fsqz, wout.fsql):.1e},"
