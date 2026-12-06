@@ -495,9 +495,7 @@ def run(name: str, nested: bool, workers: int, args: argparse.Namespace) -> list
         workers=workers,
     )
     lines: list[str] = []
-    result = optimize(
-        problem, tuple(args.stages), nested=nested, margin=args.margin, log=lines.append
-    )
+    result = optimize(problem, tuple(args.stages), nested=nested, log=lines.append)
     costs = problem.costs
     lines.append(
         f"{name}: {len(result.steps)} steps, {costs.force_evaluations} force"
@@ -524,12 +522,6 @@ def main() -> None:
         type=int,
         default=8,
         help="mpol and ntor of the converged run that checks a result",
-    )
-    parser.add_argument(
-        "--margin",
-        type=int,
-        default=None,
-        help="mpol and ntor of every stage but the last above its boundary modes",
     )
     parser.add_argument(
         "--processes",
