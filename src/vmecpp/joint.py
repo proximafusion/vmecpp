@@ -285,8 +285,8 @@ class JointProblem:
         sizes = [
             np.where(np.isfinite(b), np.abs(b), 0.0) for b in (self.lower, self.upper)
         ]
-        self.scales = np.maximum(*sizes)
-        self.scales[self.scales == 0.0] = 1.0
+        self._bound_sizes = np.maximum(*sizes)
+        self._bound_sizes[self._bound_sizes == 0.0] = 1.0
         if self.shifts is None:
             weights = np.ones(count) if self.weights is None else self.weights
             self.shifts = Shifts(
@@ -463,7 +463,7 @@ class JointProblem:
 
     def violations(self, constraints: np.ndarray) -> np.ndarray:
         """The distance of each constraint from its bounds, relative to their size."""
-        return np.abs(self._outside(constraints)) / self.scales
+        return np.abs(self._outside(constraints)) / self._bound_sizes
 
     def shift(self, constraints: np.ndarray, tolerance: float) -> np.ndarray | None:
         """Move the shift of each constraint to the distance of its shifted value from
@@ -476,7 +476,7 @@ class JointProblem:
         """
         shifts = self.shifts
         distance = self._distance(constraints)
-        if not np.any(np.abs(distance - shifts.values) > tolerance * self.scales):
+        if not np.any(np.abs(distance - shifts.values) > tolerance * self._bound_sizes):
             return None
         violations = self.violations(constraints)
         slow = (violations > tolerance) & (violations > _SLOW_SHIFT * shifts.violations)
@@ -789,10 +789,23 @@ def _normal_fraction(boundary: np.ndarray, normal: np.ndarray) -> float:
     return min(1.0, radius / max(float(np.abs(normal).max()), 1.0e-300))
 
 
+def _mean_iota(solved: geometry.Geometry) -> jax.Array:
+    """The mean of iota over the half grid, from the fluxes at the axis and the edge."""
+    return (solved.poloidal_flux[-1] - solved.poloidal_flux[0]) / (
+        solved.toroidal_flux[-1] - solved.toroidal_flux[0]
+    )
+
+
 @dataclass(kw_only=True)
 class QuasisymmetryProblem(JointProblem):
-    """SIMSOPT's QuasisymmetryRatioResidual with aspect-ratio and mean-iota targets as
-    residuals of unit weight."""
+    """SIMSOPT's QuasisymmetryRatioResidual under constraints on the aspect ratio and
+    the mean iota.
+
+    ``lower`` and ``upper`` bound the aspect ratio and then the mean iota. Without
+    either, the constraints hold both at ``aspect`` and ``mean_iota``. ``targets`` takes
+    both as residuals of unit weight against ``aspect`` and ``mean_iota`` instead, with
+    no constraints.
+    """
 
     surfaces: tuple[float, ...] = tuple(np.arange(1, 11) / 10.0)
     helicity_m: int = 1
@@ -801,6 +814,12 @@ class QuasisymmetryProblem(JointProblem):
     mean_iota: float = 0.42
     ntheta: int = 32
     nphi: int = 32
+    targets: bool = False
+
+    def __post_init__(self) -> None:
+        if self.lower is None and self.upper is None and not self.targets:
+            self.lower = self.upper = [self.aspect, self.mean_iota]
+        super().__post_init__()
 
     def _aspect(self, boundary):
         """The aspect ratio of the boundary by VMEC's definition."""
@@ -821,8 +840,8 @@ class QuasisymmetryProblem(JointProblem):
         return volume / (2.0 * jnp.pi**2 * minor_radius**3)
 
     def residuals(self, solved: geometry.Geometry, boundary: jax.Array) -> jax.Array:
-        """Aspect ratio and mean iota against their targets followed by the residuals of
-        SIMSOPT's QuasisymmetryRatioResidual."""
+        """The residuals of SIMSOPT's QuasisymmetryRatioResidual, after the aspect ratio
+        and the mean iota against their targets with ``targets``."""
         quasisymmetry = _qs.quasisymmetry_residuals(
             solved,
             self.surfaces,
@@ -831,15 +850,23 @@ class QuasisymmetryProblem(JointProblem):
             ntheta=self.ntheta,
             nphi=self.nphi,
         )
-        mean_iota = (solved.poloidal_flux[-1] - solved.poloidal_flux[0]) / (
-            solved.toroidal_flux[-1] - solved.toroidal_flux[0]
+        if not self.targets:
+            return quasisymmetry
+        misses = jnp.stack(
+            [self._aspect(boundary) - self.aspect, _mean_iota(solved) - self.mean_iota]
         )
-        targets = jnp.stack(
-            [self._aspect(boundary) - self.aspect, mean_iota - self.mean_iota]
-        )
-        return jnp.concatenate([targets, quasisymmetry])
+        return jnp.concatenate([misses, quasisymmetry])
+
+    def constraints(self, solved: geometry.Geometry, boundary: jax.Array) -> jax.Array:
+        """The aspect ratio of the boundary and the mean iota, or none with
+        ``targets``."""
+        if self.targets:
+            return jnp.zeros(0)
+        return jnp.stack([self._aspect(boundary), _mean_iota(solved)])
 
     def parts(self, residuals: np.ndarray) -> dict[str, float]:
+        if not self.targets:
+            return {"quasisymmetry": float(residuals @ residuals)}
         return {
             "aspect": float(residuals[0]) + self.aspect,
             "mean_iota": float(residuals[1]) + self.mean_iota,

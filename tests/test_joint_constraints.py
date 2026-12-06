@@ -22,6 +22,7 @@ from vmecpp.joint import (
     Stage,
     _bounded_step,
     _Iterate,
+    _mean_iota,
     _moved_shifts,
     _on_shifts,
     _penalized,
@@ -285,10 +286,7 @@ class WithIota(QuasisymmetryProblem):
     iota as a constraint as well."""
 
     def constraints(self, solved, boundary):  # noqa: ARG002
-        return jnp.atleast_1d(
-            (solved.poloidal_flux[-1] - solved.poloidal_flux[0])
-            / (solved.toroidal_flux[-1] - solved.toroidal_flux[0])
-        )
+        return jnp.atleast_1d(_mean_iota(solved))
 
 
 BOUNDS = {
@@ -301,13 +299,21 @@ ACTIVE = ["at 0.45", "above 0.45", "below 0.4"]
 
 
 def _quasisymmetry(kind=QuasisymmetryProblem, **options):
-    return kind(rotating_ellipse(4, 4, 17), ntheta=24, nphi=24, max_mode=2, **options)
+    """The quasisymmetry problem with its targets as residuals."""
+    return kind(
+        rotating_ellipse(4, 4, 17),
+        ntheta=24,
+        nphi=24,
+        max_mode=2,
+        targets=True,
+        **options,
+    )
 
 
 @pytest.fixture(scope="module")
 def runs():
-    """The mean iota without bounds and with each of BOUNDS, and above 0.45 by the
-    nested baseline."""
+    """The targets without bounds and with each of BOUNDS on the mean iota, and above
+    0.45 by the nested baseline."""
     results = {}
     for name, bounds in ({"free": None} | BOUNDS).items():
         problem = (

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 """vmecpp.joint against differences of the force and of the residuals, re-solved
-equilibria and SIMSOPT."""
+equilibria, the C++ output stage and SIMSOPT."""
 
 import sys
 from dataclasses import replace
@@ -16,11 +16,12 @@ from simsopt.mhd import Vmec
 from simsopt.mhd.vmec_diagnostics import QuasisymmetryRatioResidual
 
 import vmecpp
-from vmecpp import autodiff
+from vmecpp import autodiff, autodiff_wout, geometry
 from vmecpp.cpp import _vmecpp  # type: ignore
 from vmecpp.joint import (
     _NORMAL_ERROR,
     _NORMAL_ITERATIONS,
+    CONSTRAINT_TOLERANCE,
     NESTED_TOLERANCE,
     JointProblem,
     QuasisymmetryProblem,
@@ -51,6 +52,10 @@ PRESSURE = 6000.0
 
 It gives beta 0.66% and moves the axis by 0.47 of the minor radius.
 """
+
+TIGHT = 1.0e-6
+"""The constraint tolerance of the runs from the ellipse, that of
+examples/joint_optimization.py."""
 
 
 @pytest.fixture(scope="module", params=[0.0, PRESSURE], ids=["vacuum", "pressure"])
@@ -90,7 +95,61 @@ def loose(problem, keys):
     return state, problem.state_tangents(model, state, keys)
 
 
-def _simsopt_quasisymmetry(problem, wout, tmp_path) -> float:
+@pytest.fixture(scope="module")
+def moved(problem, keys, loose):
+    """A boundary and the state that a trial step from the loose state moves to along
+    the tangents, before VMEC's descent."""
+    state, tangents = loose
+    delta = 1.0e-3 * np.random.default_rng(5).standard_normal(len(keys))
+    boundary = problem.boundary0.copy()
+    for key, value in zip(keys, delta, strict=True):
+        boundary[key] += value
+    return boundary, state + tangents @ delta
+
+
+@pytest.fixture(scope="module")
+def template(problem):
+    """A wout of the problem's sizes, which carries a state into a hot restart."""
+    return vmecpp.run(problem.vmec_input, verbose=False, max_threads=1).wout
+
+
+def _input_at(problem, boundary):
+    return problem.vmec_input.model_copy(
+        update={"rbc": boundary[0], "zbs": boundary[1]}
+    )
+
+
+def _output_at(problem, boundary, state, template):
+    """The wout that VMEC++'s output stage writes for a state that need not be in force
+    balance.
+
+    A hot restart from the state takes one step of length 1e-20.
+    """
+    model = problem.create_model(boundary)
+    model.set_state(np.ascontiguousarray(state))
+    model.evaluate(2, 2, False)
+    vmec_input = _input_at(problem, boundary)
+    quantities = autodiff_wout.wout_quantities(
+        geometry.from_cpp(model.get_geometry()), vmec_input
+    )
+    restart = template.model_copy(
+        update={
+            name: np.asarray(quantities[name])
+            for name in ("rmnc", "zmns", "lmns", "lmns_full")
+        }
+    )
+    single = vmec_input.model_copy(
+        update={
+            "ftol_array": np.asarray([1.0e-30]),
+            "niter_array": np.asarray([1]),
+            "delt": 1.0e-20,
+            "return_outputs_even_if_not_converged": True,
+        }
+    )
+    return vmecpp.run(single, restart_from=restart, verbose=False, max_threads=1).wout
+
+
+def _simsopt_objective(problem, wout, tmp_path, **grid) -> QuasisymmetryRatioResidual:
     path = tmp_path / "wout_joint.nc"
     wout.save(path)
     return QuasisymmetryRatioResidual(
@@ -98,25 +157,156 @@ def _simsopt_quasisymmetry(problem, wout, tmp_path) -> float:
         np.asarray(problem.surfaces),
         helicity_m=problem.helicity_m,
         helicity_n=problem.helicity_n,
-    ).total()
+        **grid,
+    )
 
 
-def test_targets_and_quasisymmetry_match_the_wout_and_simsopt(
+def _simsopt_quasisymmetry(problem, wout, tmp_path) -> float:
+    return _simsopt_objective(problem, wout, tmp_path).total()
+
+
+def test_constraints_and_quasisymmetry_match_the_wout_and_simsopt(
     problem, linearization, tmp_path
 ) -> None:
     """Aspect ratio, mean iota and QS error of a converged state against the wout."""
     evaluation = linearization[2]
     pinned = problem.vmec_input.model_copy(update={"ftol_array": np.asarray([1.0e-14])})
     wout = vmecpp.run(pinned, verbose=False, max_threads=1).wout
-    np.testing.assert_allclose(evaluation.parts["aspect"], wout.aspect, rtol=1.0e-8)
     np.testing.assert_allclose(
-        evaluation.parts["mean_iota"], np.mean(np.asarray(wout.iotas)[1:]), rtol=1.0e-8
+        evaluation.constraints,
+        [wout.aspect, np.mean(np.asarray(wout.iotas)[1:])],
+        rtol=1.0e-8,
     )
     np.testing.assert_allclose(
         evaluation.parts["quasisymmetry"],
         _simsopt_quasisymmetry(problem, wout, tmp_path),
         rtol=1.0e-2,
     )
+
+
+def test_targets_take_the_aspect_ratio_and_the_mean_iota_as_residuals(
+    problem, solved
+) -> None:
+    """With ``targets`` the misses of the aspect ratio and the mean iota come before the
+    QS residuals, and the problem has no constraints."""
+    targets = QuasisymmetryProblem(
+        problem.vmec_input, ntheta=24, nphi=24, max_mode=1, targets=True
+    )
+    held = problem.evaluate(solved, problem.boundary0)
+    free = targets.evaluate(solved, targets.boundary0)
+    assert free.constraints.size == 0
+    np.testing.assert_allclose(
+        free.residuals[:2],
+        held.constraints - [problem.aspect, problem.mean_iota],
+        rtol=1.0e-12,
+    )
+    np.testing.assert_allclose(free.residuals[2:], held.residuals[:-2], rtol=1.0e-12)
+    assert free.parts["mean_iota"] == pytest.approx(held.constraints[1], rel=1.0e-12)
+
+
+def test_a_state_away_from_force_balance_reaches_the_output_stage_unchanged(
+    problem, moved, template
+) -> None:
+    """The wout of a moved state holds that state, and a hot restart from it reloads the
+    state and its force residual."""
+    boundary, state = moved
+    wout = _output_at(problem, boundary, state, template)
+    indata = _input_at(problem, boundary)._to_cpp_vmecindata()
+    restart = _vmecpp.HotRestartState(wout=wout._to_cpp_wout(), indata=indata)
+    reloaded = _vmecpp.VmecModel.create(indata, problem.ns, restart)
+    np.testing.assert_allclose(
+        reloaded.get_state(), state, rtol=0.0, atol=1.0e-15 * np.abs(state).max()
+    )
+    model = problem.create_model(boundary)
+    model.set_state(np.ascontiguousarray(state))
+    residuals = []
+    for at in (model, reloaded):
+        at.evaluate(2, 2, True)
+        residuals.append([at.fsqr, at.fsqz, at.fsql])
+    np.testing.assert_allclose(residuals[1], residuals[0], rtol=1.0e-10)
+    assert min(residuals[0]) > 1.0e3 * NESTED_TOLERANCE
+
+
+@pytest.mark.parametrize("where", ["loose", "moved"])
+def test_constraints_away_from_force_balance_match_the_output_stage(
+    problem, loose, moved, template, where
+) -> None:
+    """The aspect ratio and the mean iota of a state far from force balance against the
+    wout that the C++ output stage writes for it."""
+    boundary, state = (problem.boundary0, loose[0]) if where == "loose" else moved
+    model = problem.create_model(boundary)
+    model.set_state(np.ascontiguousarray(state))
+    evaluation = problem.evaluate(model, boundary)
+    wout = _output_at(problem, boundary, state, template)
+    np.testing.assert_allclose(
+        evaluation.constraints,
+        [wout.aspect, np.mean(np.asarray(wout.iotas)[1:])],
+        rtol=1.0e-12,
+    )
+
+
+@pytest.mark.parametrize("index", [0, 5])
+def test_constraint_derivatives_away_from_force_balance_match_the_output_stage(
+    problem, keys, loose, template, index
+) -> None:
+    """The derivatives of the aspect ratio and the mean iota along a state tangent at a
+    state far from force balance against a central difference of the C++ output.
+
+    Each is measured against the largest derivative of its constraint, since some
+    vanish.
+    """
+    state, tangents = loose
+    model = problem.create_model(problem.boundary0)
+    _, jacobian = problem.residual_jacobian(
+        model, state, problem.boundary0, keys, tangents
+    )
+    step = 1.0e-6 / np.abs(tangents[:, index]).max()
+    sides = []
+    for sign in (1.0, -1.0):
+        boundary = problem.boundary0.copy()
+        boundary[keys[index]] += sign * step
+        wout = _output_at(
+            problem, boundary, state + sign * step * tangents[:, index], template
+        )
+        sides.append(np.asarray([wout.aspect, np.mean(np.asarray(wout.iotas)[1:])]))
+    difference = (sides[0] - sides[1]) / (2.0 * step)
+    scales = np.abs(jacobian[-2:]).max(axis=1)
+    np.testing.assert_allclose(
+        jacobian[-2:, index] / scales, difference / scales, rtol=0.0, atol=1.0e-6
+    )
+
+
+def test_quasisymmetry_away_from_force_balance_approaches_simsopt_with_ns(
+    tmp_path,
+) -> None:
+    """The QS residuals of a state relaxed only to 1e-5 against SIMSOPT reading the wout
+    of the C++ output stage for that state, on the same angular grid.
+
+    The codes interpolate in the radius in their own ways, and their difference falls
+    with ns.
+    """
+    differences = []
+    for ns in (33, 65):
+        problem = QuasisymmetryProblem(
+            rotating_ellipse(4, 4, ns), ntheta=24, nphi=24, max_mode=1
+        )
+        model = problem.relax(problem.boundary0, ftol=1.0e-5)
+        state = np.array(model.get_state())
+        wout = _output_at(
+            problem,
+            problem.boundary0,
+            state,
+            vmecpp.run(problem.vmec_input, verbose=False, max_threads=1).wout,
+        )
+        ours = problem.evaluate(model, problem.boundary0).residuals[:-2]
+        theirs = np.asarray(
+            _simsopt_objective(
+                problem, wout, tmp_path, ntheta=problem.ntheta, nphi=problem.nphi
+            ).residuals()
+        )
+        differences.append(np.abs(theirs - ours).max() / np.abs(ours).max())
+    assert differences[0] < 5.0e-3
+    assert differences[1] < 0.7 * differences[0]
 
 
 @pytest.mark.parametrize("balance", ["converged", "loose"])
@@ -242,9 +432,9 @@ def test_balanced_residuals_match_the_converged_state(problem, solved) -> None:
     matrix = problem.force_jacobian(problem.create_model(boundary), state)
     values, balanced, _ = problem.balanced_residuals(boundary, state, matrix)
     reference = problem.evaluate(solved, boundary).residuals
-    assert np.linalg.norm(balanced - reference) < 0.1 * np.linalg.norm(
-        values - reference
-    )
+    plain = problem._penalized(values) - reference
+    removed = problem._penalized(balanced) - reference
+    assert np.linalg.norm(removed) < 0.1 * np.linalg.norm(plain)
 
 
 def test_the_residuals_of_a_state_are_evaluated_once(
@@ -268,7 +458,7 @@ def test_the_residuals_of_a_state_are_evaluated_once(
     values, _, _ = problem.balanced_residuals(boundary, state, matrix)
     again = problem.evaluate(solved, boundary)
     assert len(calls) == 1
-    np.testing.assert_array_equal(values, first.residuals)
+    np.testing.assert_array_equal(problem._penalized(values), first.residuals)
     np.testing.assert_array_equal(again.residuals, first.residuals)
     moved = state.copy()
     moved[problem.interior[0]] += 1.0e-6
@@ -821,7 +1011,7 @@ def test_a_state_that_cannot_be_relaxed_further_stays(monkeypatch) -> None:
     assert end.tightened == 0
 
 
-def test_a_start_with_a_nearly_singular_force_jacobian_reaches_the_targets() -> None:
+def test_a_start_with_a_nearly_singular_force_jacobian_meets_the_constraints() -> None:
     """The normal step of the first state is ten times the major radius."""
     vmec_input = rotating_ellipse(5, 5, 25)
     vmec_input.rbc[1, 5] = vmec_input.zbs[1, 5] = 0.12
@@ -830,9 +1020,11 @@ def test_a_start_with_a_nearly_singular_force_jacobian_reaches_the_targets() -> 
     vmec_input.am = np.asarray([1.0, -1.0, 0.0])
     problem = QuasisymmetryProblem(vmec_input, max_mode=1)
     result = optimize(problem, (1,))
-    parts = result.steps[-1].evaluation.parts
-    np.testing.assert_allclose(parts["aspect"], problem.aspect, atol=1.0e-1)
-    np.testing.assert_allclose(parts["mean_iota"], problem.mean_iota, atol=5.0e-2)
+    np.testing.assert_allclose(
+        result.evaluation.constraints,
+        [problem.aspect, problem.mean_iota],
+        rtol=10.0 * CONSTRAINT_TOLERANCE,
+    )
 
 
 def test_the_merit_takes_the_normal_step_within_its_radius(
@@ -872,27 +1064,45 @@ def nested_and_joint():
         problem = QuasisymmetryProblem(
             rotating_ellipse(4, 4, 17), ntheta=24, nphi=24, max_mode=2
         )
-        results[name] = (problem, optimize(problem, (1, 2), nested=name == "nested"))
+        results[name] = (
+            problem,
+            optimize(
+                problem, (1, 2), nested=name == "nested", constraint_tolerance=TIGHT
+            ),
+        )
     return results
 
 
-@pytest.mark.parametrize("name", ["nested", "joint"])
-def test_both_methods_reach_the_targets_from_the_ellipse(
-    nested_and_joint, name, tmp_path
-) -> None:
-    """A cold converged run of the final boundary read by SIMSOPT."""
-    problem, result = nested_and_joint[name]
+def _meets_the_constraints(problem, result, tmp_path) -> None:
+    """The constraints of a result and a cold converged run of its boundary on the
+    problem's surfaces, read by SIMSOPT.
+
+    The cold run converges the slow modes next to the axis that the run leaves.
+    """
+    np.testing.assert_allclose(
+        result.evaluation.constraints,
+        [problem.aspect, problem.mean_iota],
+        rtol=10.0 * TIGHT,
+    )
     wout = vmecpp.run(
-        converged_input(problem, result.boundary, pin_gauge=True),
+        converged_input(problem, result.boundary, pin_gauge=True, ns=problem.ns),
         verbose=False,
         max_threads=1,
     ).wout
     assert max(wout.fsqr, wout.fsqz, wout.fsql) <= wout.ftolv
-    np.testing.assert_allclose(wout.aspect, problem.aspect, atol=5.0e-3)
+    np.testing.assert_allclose(wout.aspect, problem.aspect, rtol=10.0 * TIGHT)
     np.testing.assert_allclose(
-        np.mean(np.asarray(wout.iotas)[1:]), problem.mean_iota, atol=5.0e-3
+        np.mean(np.asarray(wout.iotas)[1:]), problem.mean_iota, rtol=1.0e-4
     )
     assert _simsopt_quasisymmetry(problem, wout, tmp_path) < 5.0e-3
+
+
+@pytest.mark.parametrize("name", ["nested", "joint"])
+def test_both_methods_meet_the_constraints_from_the_ellipse(
+    nested_and_joint, name, tmp_path
+) -> None:
+    problem, result = nested_and_joint[name]
+    _meets_the_constraints(problem, result, tmp_path)
 
 
 @pytest.mark.parametrize("name", ["nested", "joint"])
@@ -976,26 +1186,22 @@ def with_margin():
         )
         results[name] = (
             problem,
-            optimize(problem, (1, 2), nested=name == "nested", margin=2),
+            optimize(
+                problem,
+                (1, 2),
+                nested=name == "nested",
+                margin=2,
+                constraint_tolerance=TIGHT,
+            ),
         )
     return results
 
 
 @pytest.mark.parametrize("name", ["nested", "joint"])
-def test_a_run_with_a_margin_reaches_the_targets_on_the_modes_of_the_input(
+def test_a_run_with_a_margin_meets_the_constraints_on_the_modes_of_the_input(
     with_margin, name, tmp_path
 ) -> None:
     problem, result = with_margin[name]
     assert [(stage.mpol, stage.ntor) for stage in result.stages] == [(3, 3), (5, 5)]
     assert result.force_residual <= 3.0 * NESTED_TOLERANCE
-    wout = vmecpp.run(
-        converged_input(problem, result.boundary, pin_gauge=True),
-        verbose=False,
-        max_threads=1,
-    ).wout
-    assert max(wout.fsqr, wout.fsqz, wout.fsql) <= wout.ftolv
-    np.testing.assert_allclose(wout.aspect, problem.aspect, atol=5.0e-3)
-    np.testing.assert_allclose(
-        np.mean(np.asarray(wout.iotas)[1:]), problem.mean_iota, atol=5.0e-3
-    )
-    assert _simsopt_quasisymmetry(problem, wout, tmp_path) < 5.0e-3
+    _meets_the_constraints(problem, result, tmp_path)

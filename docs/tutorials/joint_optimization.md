@@ -11,6 +11,7 @@ jax.config.update("jax_enable_x64", True)
 
 problem = QuasisymmetryProblem(vmec_input, aspect=6.0, mean_iota=0.42, max_mode=3)
 result = optimize(problem, stages=(1, 2, 3))
+result.evaluation.constraints, result.multipliers
 ```
 
 `examples/joint_optimization.py` runs a problem by both methods and checks each final boundary with a cold run read by SIMSOPT.
@@ -56,12 +57,14 @@ Quasi-axisymmetry after Landreman and Paul (PRL 2022).
 | Field periods | 2 |
 | Helicity | (1, 0) |
 | Objective | SIMSOPT's `QuasisymmetryRatioResidual` on s = 0.1, 0.2, ..., 1.0 |
-| Targets | aspect ratio 6, mean iota 0.42, as residuals of unit weight |
+| Constraints | aspect ratio 6 and mean iota 0.42, each with its lower bound equal to its upper bound |
 | Profiles | no pressure, no net current (`ncurr` 1, `curtor` 0) |
 | Flux | `phiedge` 0.08 |
 | Start | `rbc(0,0)` 1, `rbc(1,0)` = `zbs(1,0)` = 0.16, `rbc(1,1)` = -`zbs(1,1)` = 0.05 |
 | Free modes | `rbc`, `zbs` with `m` from 0 to `max_mode` and `abs(n)` up to `max_mode`, except `m` = 0 with `n` <= 0 |
-| Bounds | none |
+| Bounds of the coefficients | none |
+
+The aspect ratio is VMEC's, from the boundary, and the mean iota is `(chi(1) - chi(0)) / (phi(1) - phi(0))`, the mean of `iotas` over the half grid. `lower` and `upper` replace the equalities with bounds, as `[aspect, mean_iota]` pairs, and `targets=True` takes both as residuals of unit weight against their targets, with no constraints (`--targets` in the example). The example passes a `constraint_tolerance` of 1e-6, at which the constraints end within about 1e-6 of their values.
 
 ## Other objectives
 
@@ -86,7 +89,7 @@ class MeanIota(JointProblem):
 A subclass that defines `constraints` keeps each of their values between `lower` and `upper`. `boundary_lower` and `boundary_upper` bound the boundary coefficients, as arrays of `rbc` and then `zbs` of shape `(2, mpol, 2 ntor + 1)`:
 
 ```python
-class QuasisymmetryAboveIota(QuasisymmetryProblem):
+class MeanIotaAbove(MeanIota):
     def constraints(self, solved, boundary):
         mean_iota = (solved.poloidal_flux[-1] - solved.poloidal_flux[0]) / (
             solved.toroidal_flux[-1] - solved.toroidal_flux[0]
@@ -94,20 +97,18 @@ class QuasisymmetryAboveIota(QuasisymmetryProblem):
         return jnp.atleast_1d(mean_iota)
 
 
-problem = QuasisymmetryAboveIota(vmec_input, lower=0.45, max_mode=3)
-result = optimize(problem, stages=(1, 2, 3))
-result.evaluation.constraints, result.multipliers
+problem = MeanIotaAbove(vmec_input, lower=0.35, max_mode=3)
 ```
 
 A constraint `c` joins the residuals as `weight (c + shift - z)`, with `z` the value within its bounds closest to `c + shift`, so it adds nothing while `c + shift` lies within them. Each step solves its least-squares problem for `db` within the bounds of the coefficients and for every `z` within the bounds of its constraint, by SciPy's bounded-variable least squares, so the linearized problem meets a bound before a step crosses it.
 
 The shifts start at zero. Unless `weights` gives the weights, each stage starts every constraint at the weight for which it adds ten times the curvature of the residuals along its own gradient, `weight^2 a (J^T J + damping D)^-1 a^T = 10` with `a` the derivatives of the constraint, so neither the unit of a constraint nor that of the residuals matters. The stages before the last hold the constraints with their weights alone. When the last stage has stalled, each shift moves to `c + shift - z`, which is the multiplier update of the augmented Lagrangian, and the stage goes on until no shift would move by more than `constraint_tolerance`, 1e-4 by default, times the size of the bounds of its constraint. A constraint outside that tolerance takes ten times its weight at the same multiplier when the update before has not brought it to a quarter of its distance from its bounds, or when its weighted distance is smaller than the residuals, so that a step does not resolve it. The shifts move at most eight times, and not in a last stage that ends at its step limit. A stage counts as stalled by the drop of the merit relative to the merit without its shifts.
 
-`Result.multipliers` holds `2 weight^2 shift` for each constraint, its Lagrange multiplier for `|r|^2` as of the last update: positive at an upper bound, negative at a lower one and zero between them. In the tests it lies within 10% of the multiplier that balances the gradient of the residuals.
+`Result.multipliers` holds `2 weight^2 shift` for each constraint, its Lagrange multiplier for `|r|^2` as of the last update: positive at an upper bound, negative at a lower one and zero between them.
 
 ## Quasi-isodynamic fields
 
-`examples/joint_quasi_isodynamic.py` defines `QuasiIsodynamicProblem`, a subclass of `QuasisymmetryProblem`, runs it by both methods and checks each final boundary with a cold run on more modes.
+`examples/joint_quasi_isodynamic.py` defines `QuasiIsodynamicProblem`, a subclass of `QuasisymmetryProblem` with `targets=True`, runs it by both methods and checks each final boundary with a cold run on more modes.
 
 | Choice | Value |
 |---|---|
@@ -153,11 +154,13 @@ Residuals that are not finite at the first state raise a `ValueError`.
 - Slow modes next to the axis persist in VMEC's descent after the force tolerance is met. At `NESTED_TOLERANCE`, `|r|^2` of the nested baseline can differ from a cold run by 10%.
 - `dn` converges from states along a run. Far from force balance, such as the rotating ellipse with pressure, it does not, and VMEC's descent starts the run.
 - Where `H` is nearly singular, as at a start beyond an equilibrium limit, `dn` lies far outside its limit and the merit stays close to `|r|^2` until a step moves the boundary away.
-- The final merit depends on the path. Quasi-axisymmetry at `ns` 25 ends near 6.4e-6 or 8.4e-6 by either method.
+- The final merit depends on the path. Quasi-axisymmetry at `ns` 25 with `targets=True` ends near 6.4e-6 or 8.4e-6 by either method.
 - `always_fix_m1_gauge` is on. Quasisymmetry from a free-gauge run depends on where the iteration froze the gauge, and differs by more than a factor of ten at low error.
 - Quasisymmetry residuals are not finite on a surface where the Jacobian changes sign. The rotating ellipse reaches this on its boundary between beta 0.66% and 1.1%.
 - Differenced products use a relative step of 3e-9, where truncation and roundoff balance along the soft modes. Against exact products at `ns` 51, the state tangents agree to 4e-6 and the residual derivatives to 1.5e-4.
 - Fixed boundary and stellarator symmetry only. A multigrid input runs on the last entry of `ns_array`.
-- A constraint holds on the modes and surfaces of its problem. A cold run of `examples/joint_quasi_isodynamic.py` on more modes has a mirror ratio up to 1.6% above that of the run, which the reserve of the example covers. Without its limits the example goes towards a field strength that depends on the toroidal angle alone, at a mirror ratio of 0.91 and an elongation of 16.6 from its start.
+- A constraint holds on the modes and surfaces of its problem and in the state of the run. A cold run converges the slow modes next to the axis that the run leaves, which moves the mean iota of the test problem at `ns` 17 by up to 6e-6.
+- A cold run of `examples/joint_quasi_isodynamic.py` on more modes has a mirror ratio up to 1.6% above that of the run, which the reserve of the example covers. Without its limits the example goes towards a field strength that depends on the toroidal angle alone, at a mirror ratio of 0.91 and an elongation of 16.6 from its start.
 - A step takes the constraints through their first derivatives, so its steps along a curved bound are short. A weight far above the balanced one can stall a stage there: with unit weights, at which the elongation of the quasi-isodynamic example is over a thousand times stiffer than its residuals, three of four nested runs end with residuals thirty to a hundred times those of the fourth.
+- `multipliers` is `2 weight^2 shift` as of the last update of the shifts. Where a stage has stiffened a weight, the merit is stiff along that constraint and the estimate loses accuracy: a mean-iota bound of 0.45 against a target of 0.42 ends with a multiplier 2.6 times the one that balances the gradient of the residuals at a constraint tolerance of 1e-6, by the joint method, and within 8% of it at 1e-4, while the boundary meets the conditions of a constrained minimum at both.
 - Quasi-isodynamic runs depend on the path as well. Twelve joint runs from starts up to six ulps apart, with the mirror ratio bounded by 0.2, took between 6,000 and 27,000 force evaluations and ended with residuals of quasi-isodynamicity between 1.2e-6 and 3.2e-6.
