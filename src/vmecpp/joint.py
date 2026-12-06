@@ -285,8 +285,8 @@ class JointProblem:
         sizes = [
             np.where(np.isfinite(b), np.abs(b), 0.0) for b in (self.lower, self.upper)
         ]
-        self.scales = np.maximum(*sizes)
-        self.scales[self.scales == 0.0] = 1.0
+        self._bound_sizes = np.maximum(*sizes)
+        self._bound_sizes[self._bound_sizes == 0.0] = 1.0
         if self.shifts is None:
             weights = np.ones(count) if self.weights is None else self.weights
             self.shifts = Shifts(
@@ -463,7 +463,7 @@ class JointProblem:
 
     def violations(self, constraints: np.ndarray) -> np.ndarray:
         """The distance of each constraint from its bounds, relative to their size."""
-        return np.abs(self._outside(constraints)) / self.scales
+        return np.abs(self._outside(constraints)) / self._bound_sizes
 
     def shift(self, constraints: np.ndarray, tolerance: float) -> np.ndarray | None:
         """Move the shift of each constraint to the distance of its shifted value from
@@ -476,7 +476,7 @@ class JointProblem:
         """
         shifts = self.shifts
         distance = self._distance(constraints)
-        if not np.any(np.abs(distance - shifts.values) > tolerance * self.scales):
+        if not np.any(np.abs(distance - shifts.values) > tolerance * self._bound_sizes):
             return None
         violations = self.violations(constraints)
         slow = (violations > tolerance) & (violations > _SLOW_SHIFT * shifts.violations)
