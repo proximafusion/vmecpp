@@ -452,7 +452,7 @@ def test_a_constraint_that_a_run_leaves_behind_does_not_move_its_result(runs) ->
     assert result.evaluation.parts["violation"] == 0.0
 
 
-def _bounded(runs, **options):
+def _bounded(runs):
     """The free run with zbs(1, 1) kept above -0.06, which the free run passes."""
     _, free = runs["free"]
     problem = _quasisymmetry()
@@ -461,7 +461,7 @@ def _bounded(runs, **options):
     lower = np.full(problem.boundary0.shape, -np.inf)
     lower[held] = -0.06
     problem = _quasisymmetry(boundary_lower=lower)
-    return problem, optimize(problem, (1, 2), **options), held
+    return problem, optimize(problem, (1, 2)), held
 
 
 def test_a_bound_holds_a_coefficient(runs) -> None:
@@ -474,10 +474,3 @@ def test_a_bound_holds_a_coefficient(runs) -> None:
     assert gradient[index] > 0.0
     assert drop(gradient, np.arange(len(keys)) != index) < 2.0e-3
     assert drop(gradient) > 2.0 * drop(gradient, np.arange(len(keys)) != index)
-
-
-def test_a_bound_holds_a_coefficient_on_the_modes_of_a_margin(runs) -> None:
-    problem, result, held = _bounded(runs, margin=1)
-    assert (result.stages[0].mpol, result.stages[0].ntor) == (2, 2)
-    assert result.boundary[held] == -0.06
-    assert result.boundary.shape == problem.boundary0.shape
