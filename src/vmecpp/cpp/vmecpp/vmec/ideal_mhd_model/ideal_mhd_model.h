@@ -218,6 +218,12 @@ class IdealMhdModel {
                     FourierGeometry& m_physical_scratch, double* out, int gS,
                     bool primal);
 
+  // packGeometry(primal=false) summed over the nonzero coefficients of a sparse
+  // tangent. m_surfaces holds the surfaces the last call wrote.
+  void packGeometryTangent(FourierGeometry& m_decomposed,
+                           FourierGeometry& m_physical_scratch, double* m_out,
+                           int gS, std::vector<int>& m_surfaces);
+
   // Diagnostic: max |composed force density - production force density| at the
   // current state, to isolate composition bugs from the transform/tangent path.
   double composedForceResidual(const double* geomP, int geom_stride);
@@ -618,6 +624,12 @@ class IdealMhdModel {
   const std::vector<std::unique_ptr<FreeBoundaryBase>>* m_fb_vac_;
   VacuumPressureState& m_vacuum_pressure_state_;
   std::int64_t force_evaluation_count_ = 0;
+
+#ifdef VMECPP_ENABLE_ENZYME
+  // The scratch of applyExactForceJacobian is zeroed once. Each forward pass
+  // writes the same entries before it reads them.
+  std::vector<double> exact_work_, exact_dwork_, exact_force_, exact_dforce_;
+#endif  // VMECPP_ENABLE_ENZYME
 
 #ifdef VMECPP_USE_FFTX
   // Pre-computed FFTX kernels for the toroidal (zeta) Fourier transforms.

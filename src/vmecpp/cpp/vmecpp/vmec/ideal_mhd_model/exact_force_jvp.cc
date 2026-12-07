@@ -22,7 +22,7 @@ void ExactForceDensityJvp(const double* geom, const double* dgeom, double* work,
                           const LocalForceComposition* c) {
   __enzyme_fwddiff<void>(reinterpret_cast<void*>(ComputeLocalForceDensity),
                          enzyme_dup, geom, dgeom, enzyme_dup, work, dwork,
-                         enzyme_dup, force, dforce, enzyme_const, c);
+                         enzyme_dupnoneed, force, dforce, enzyme_const, c);
 }
 
 }  // namespace vmecpp
