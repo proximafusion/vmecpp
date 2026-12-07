@@ -314,8 +314,30 @@ def _boundary_from_state_vjp(model, state_bar: np.ndarray) -> np.ndarray:
     return result
 
 
+_DIFFERENCE_STEP = 3.0e-9
+"""Relative step of a differenced Hessian product at the balance of truncation and
+roundoff along the soft modes."""
+
+
+def _force_product(model, vector: np.ndarray, *, exact: bool = True) -> np.ndarray:
+    """``H v`` from Enzyme or from a central difference of the force."""
+    vector = np.ascontiguousarray(vector)
+    product = (
+        model.exact_hessian_vector_product(vector)
+        if exact
+        else model.hessian_vector_product(vector, _DIFFERENCE_STEP)
+    )
+    return np.asarray(product, dtype=np.float64)
+
+
 def _structural_nullfree_interior(
-    model, interior: np.ndarray, n_probe: int = 6, tol: float = 1.0e-9, seed: int = 0
+    model,
+    interior: np.ndarray,
+    n_probe: int = 6,
+    tol: float = 1.0e-9,
+    seed: int = 0,
+    *,
+    exact: bool = True,
 ) -> np.ndarray:
     """Interior DOFs that actually enter the force.
 
@@ -332,7 +354,8 @@ def _structural_nullfree_interior(
     ``i`` is zero iff ``(H^T v)[i] = 0`` for random ``v``, and row ``i`` is zero
     iff ``(H v)[i] = 0``, so a handful of probes finds every structural zero. The
     set depends only on the mode structure, not on the state, so it is detected
-    once per model and reused across adjoint solves.
+    once per model and reused across adjoint solves. Differenced products have no
+    transpose, and the rows alone then decide.
     """
     state_size = int(np.asarray(model.get_state()).size)
     generator = np.random.default_rng(seed)
@@ -340,21 +363,19 @@ def _structural_nullfree_interior(
     row = np.zeros(state_size)
     for _ in range(n_probe):
         probe = np.ascontiguousarray(generator.standard_normal(state_size))
-        column = np.maximum(
-            column,
-            np.abs(
-                np.asarray(
-                    model.exact_hessian_vector_product_transpose(probe),
-                    dtype=np.float64,
-                )
-            ),
-        )
-        row = np.maximum(
-            row,
-            np.abs(
-                np.asarray(model.exact_hessian_vector_product(probe), dtype=np.float64)
-            ),
-        )
+        if exact:
+            column = np.maximum(
+                column,
+                np.abs(
+                    np.asarray(
+                        model.exact_hessian_vector_product_transpose(probe),
+                        dtype=np.float64,
+                    )
+                ),
+            )
+        row = np.maximum(row, np.abs(_force_product(model, probe, exact=exact)))
+    if not exact:
+        column = row
     threshold = tol * max(column.max(), row.max(), 1.0)
     keep = [i for i in interior if column[i] > threshold and row[i] > threshold]
     if not keep:
@@ -383,23 +404,13 @@ class _BlockTridiagonal:
         for members in self.members:
             self.local[members] = np.arange(members.size)
         width = max(members.size for members in self.members)
-        self.diagonal = np.zeros((self.ns, width, width))
-        self.lower = np.zeros((self.ns, width, width))
-        self.upper = np.zeros((self.ns, width, width))
-        self.pivots: list[np.ndarray] = []
-
-    def set_entries(self, rows: np.ndarray, columns: np.ndarray, values) -> None:
-        offset = self.surface[columns] - self.surface[rows]
-        if np.any(np.abs(offset) > 1):
-            error_message = "entry outside the block tridiagonal band"
-            raise ValueError(error_message)
-        for band, blocks in ((-1, self.lower), (0, self.diagonal), (1, self.upper)):
-            mask = offset == band
-            blocks[
-                self.surface[rows[mask]],
-                self.local[rows[mask]],
-                self.local[columns[mask]],
-            ] = values[mask]
+        # the lower, diagonal and upper blocks in one array, set by flat position
+        self.blocks = np.zeros((3, self.ns, width, width))
+        self.lower, self.diagonal, self.upper = self.blocks
+        self._lu: list[tuple[np.ndarray, np.ndarray]] = []
+        self._lowers: list[np.ndarray] = []
+        self._uppers: list[np.ndarray] = []
+        self._factors: Any = None
 
     def _block(self, blocks: np.ndarray, j: int, k: int) -> np.ndarray:
         return blocks[j, : self.members[j].size, : self.members[k].size]
@@ -419,48 +430,146 @@ class _BlockTridiagonal:
         return result
 
     def factorize(self) -> None:
-        """Block Thomas elimination: LU-factor each Schur complement in place."""
-        self.pivots = []
+        """Block Thomas elimination: LU-factor each Schur complement."""
+        lu_blocks: list[np.ndarray] = []
+        pivs: list[np.ndarray] = []
+        lowers: list[np.ndarray] = [np.zeros((0, 0))]
+        uppers: list[np.ndarray] = []
         for j in range(self.ns):
-            schur = self._block(self.diagonal, j, j)
+            schur = self._block(self.diagonal, j, j).copy()
             if j > 0:
-                # upper[j-1] <- D'[j-1]^{-1} upper[j-1], then D'[j] = D[j] - L[j] U'[j-1]
-                coupling = scipy.linalg.lu_solve(
-                    (self._block(self.diagonal, j - 1, j - 1), self.pivots[j - 1]),
+                lower = self._block(self.lower, j, j - 1)
+                upper = scipy.linalg.lu_solve(
+                    (lu_blocks[-1], pivs[-1]),
                     self._block(self.upper, j - 1, j),
+                    check_finite=False,
                 )
-                self._block(self.upper, j - 1, j)[...] = coupling
-                schur -= self._block(self.lower, j, j - 1) @ coupling
-            factor, pivots = scipy.linalg.lu_factor(schur, check_finite=False)
-            self._block(self.diagonal, j, j)[...] = factor
-            self.pivots.append(pivots)
+                schur -= lower @ upper
+                lowers.append(lower)
+                uppers.append(upper)
+            lu, piv = scipy.linalg.lu_factor(schur, check_finite=False)
+            lu_blocks.append(lu)
+            pivs.append(piv.astype(np.int32))
+        uppers.append(np.zeros((0, 0)))
+        self._lu = list(zip(lu_blocks, pivs, strict=True))
+        self._lowers = lowers
+        self._uppers = uppers
+        self._factors = _vmecpp.BlockTridiagonalFactors(
+            lu_blocks,
+            pivs,
+            lowers,
+            uppers,
+            [members.astype(np.int32) for members in self.members],
+        )
 
     def solve(self, rhs: np.ndarray) -> np.ndarray:
-        forward = np.zeros_like(rhs)
+        if rhs.ndim == 1 or rhs.shape[1] == 1:
+            vec = np.ascontiguousarray(rhs.ravel(), dtype=np.float64)
+            out = np.asarray(self._factors.solve_vector(vec), dtype=np.float64)
+            return out if rhs.ndim == 1 else out[:, None]
+        solved: list[np.ndarray] = []
         for j, members in enumerate(self.members):
-            forward[members] = rhs[members]
+            forward = rhs[members].copy()
             if j > 0:
-                forward[members] -= self._block(
-                    self.lower, j, j - 1
-                ) @ scipy.linalg.lu_solve(
-                    (self._block(self.diagonal, j - 1, j - 1), self.pivots[j - 1]),
-                    forward[self.members[j - 1]],
-                )
-        result = np.zeros_like(rhs)
-        for j in range(self.ns - 1, -1, -1):
-            members = self.members[j]
-            result[members] = scipy.linalg.lu_solve(
-                (self._block(self.diagonal, j, j), self.pivots[j]), forward[members]
+                forward -= self._lowers[j] @ solved[j - 1]
+            solved.append(
+                scipy.linalg.lu_solve(self._lu[j], forward, check_finite=False)
             )
+        result = np.zeros_like(rhs, dtype=np.float64)
+        for j in range(self.ns - 1, -1, -1):
+            x_j = solved[j]
             if j + 1 < self.ns:
-                result[members] -= (
-                    self._block(self.upper, j, j + 1) @ result[self.members[j + 1]]
-                )
+                x_j = x_j - self._uppers[j] @ solved[j + 1]
+                solved[j] = x_j
+            result[self.members[j]] = x_j
         return result
 
 
-def _assemble_block_tridiagonal(model, solved: np.ndarray) -> _BlockTridiagonal:
-    """``H^T`` restricted to ``solved``, exactly, from coloured Hessian products.
+@dataclass(frozen=True)
+class _AssemblyPlan:
+    """The probe groups and block offsets of a block-tridiagonal force system."""
+
+    solved_surface: np.ndarray
+    state_size: int
+    group_offsets: np.ndarray
+    group_indices: np.ndarray
+    row_offsets: np.ndarray
+    row_gather: np.ndarray
+    row_targets: np.ndarray
+
+
+def _build_assembly_plan(
+    model, solved: np.ndarray, *, transposed: bool = True
+) -> _AssemblyPlan:
+    state_size = int(np.asarray(model.get_state()).size)
+    modes_per_surface = model.mpol * (model.ntor + 1)
+    surface = np.zeros(state_size, dtype=np.int64)
+    mode = np.zeros(state_size, dtype=np.int64)
+    for index, span in enumerate(_span_slices(model).values()):
+        local = np.arange(span.stop - span.start)
+        surface[span] = local // modes_per_surface
+        mode[span] = index * modes_per_surface + local % modes_per_surface
+    solved_surface = surface[solved]
+    ns = int(solved_surface.max()) + 1
+    members = [np.nonzero(solved_surface == j)[0] for j in range(ns)]
+    local_index = np.zeros(solved.size, dtype=np.int64)
+    for group_members in members:
+        local_index[group_members] = np.arange(group_members.size)
+    width = max(group_members.size for group_members in members)
+    n_modes = int(mode.max()) + 1
+    group_key = (solved_surface % 3) * n_modes + mode[solved]
+    order = np.argsort(group_key, kind="stable")
+    boundaries = np.flatnonzero(np.diff(group_key[order])) + 1
+    entry = np.full((ns + 2, n_modes), -1, dtype=np.int64)
+    entry[solved_surface + 1, mode[solved]] = np.arange(solved.size)
+    stride = width if transposed else 1
+    probed, start = [], []
+    for color in range(3):
+        column_surface = solved_surface - ((solved_surface - color + 1) % 3 - 1)
+        band = column_surface - solved_surface + 1
+        if transposed:
+            start.append(((2 - band) * ns + column_surface) * width**2 + local_index)
+        else:
+            start.append(((band * ns + solved_surface) * width + local_index) * width)
+        probed.append(column_surface + 1)
+    groups = np.split(order, boundaries)
+    group_parts, gather_parts, target_parts = [], [], []
+    for group in groups:
+        color, probed_mode = divmod(int(group_key[group[0]]), n_modes)
+        group_parts.append(solved[group].astype(np.int32))
+        column = entry[probed[color], probed_mode]
+        rows = np.flatnonzero(column >= 0)
+        gather_parts.append(solved[rows].astype(np.int32))
+        target_parts.append(
+            (start[color][rows] + stride * local_index[column[rows]]).astype(np.int32)
+        )
+    group_offsets = np.cumsum([0, *(p.size for p in group_parts)], dtype=np.int32)
+    row_offsets = np.cumsum([0, *(p.size for p in gather_parts)], dtype=np.int32)
+    empty = np.zeros(0, dtype=np.int32)
+    return _AssemblyPlan(
+        solved_surface,
+        state_size,
+        group_offsets,
+        np.concatenate(group_parts) if group_parts else empty,
+        row_offsets,
+        np.concatenate(gather_parts) if gather_parts else empty,
+        np.concatenate(target_parts) if target_parts else empty,
+    )
+
+
+def _assemble_block_tridiagonal(
+    model,
+    solved: np.ndarray,
+    *,
+    transposed: bool = True,
+    extra_models=(),
+    exact: bool = True,
+    plan: _AssemblyPlan | None = None,
+) -> _BlockTridiagonal:
+    """``H^T`` or ``H`` restricted to ``solved`` from coloured Hessian products on one
+    thread per model.
+
+    ``extra_models`` hold the state of ``model``.
 
     The force on surface ``j`` depends only on the state on surfaces ``j - 1``,
     ``j`` and ``j + 1``, so the operator is block tridiagonal in the surface index.
@@ -471,41 +580,21 @@ def _assemble_block_tridiagonal(model, solved: np.ndarray) -> _BlockTridiagonal:
     independent of ``ns``. ``H`` rather than ``H^T`` is probed because the
     forward product is several times cheaper; the transpose is taken on storage.
     """
-    state_size = int(np.asarray(model.get_state()).size)
-    modes_per_surface = model.mpol * (model.ntor + 1)
-    surface = np.zeros(state_size, dtype=np.int64)
-    mode = np.zeros(state_size, dtype=np.int64)
-    for index, span in enumerate(_span_slices(model).values()):
-        local = np.arange(span.stop - span.start)
-        surface[span] = local // modes_per_surface
-        mode[span] = index * modes_per_surface + local % modes_per_surface
-    solved_surface = surface[solved]
-    matrix = _BlockTridiagonal(solved_surface)
-    # One probe per (color, mode): group the solved entries once by that key.
-    n_modes = int(mode.max()) + 1
-    group_key = (solved_surface % 3) * n_modes + mode[solved]
-    order = np.argsort(group_key, kind="stable")
-    boundaries = np.flatnonzero(np.diff(group_key[order])) + 1
-    # probed_position[j + 1]: position in solved of the probed entry on surface j,
-    # padded so the neighbours j = -1 and j = ns of the edge surfaces read -1.
-    probed_position = np.full(matrix.ns + 2, -1, dtype=np.int64)
-    for group in np.split(order, boundaries):
-        color = int(group_key[group[0]]) // n_modes
-        probe = np.zeros(state_size)
-        probe[solved[group]] = 1.0
-        product = np.asarray(
-            model.exact_hessian_vector_product(np.ascontiguousarray(probe)),
-            dtype=np.float64,
-        )[solved]
-        hit = np.flatnonzero(product)
-        hit_surface = solved_surface[hit]
-        column_surface = hit_surface - ((hit_surface - color + 1) % 3 - 1)
-        probed_position[solved_surface[group] + 1] = group
-        column = probed_position[column_surface + 1]
-        probed_position[solved_surface[group] + 1] = -1
-        found = column >= 0
-        # (H^T)[column, row] = H[row, column]
-        matrix.set_entries(column[found], hit[found], product[hit[found]])
+    if plan is None:
+        plan = _build_assembly_plan(model, solved, transposed=transposed)
+    matrix = _BlockTridiagonal(plan.solved_surface)
+    _vmecpp.assemble_block_tridiagonal(
+        [model, *extra_models],
+        plan.state_size,
+        plan.group_offsets,
+        plan.group_indices,
+        plan.row_offsets,
+        plan.row_gather,
+        plan.row_targets,
+        matrix.blocks.reshape(-1),
+        exact,
+        _DIFFERENCE_STEP,
+    )
     return matrix
 
 
