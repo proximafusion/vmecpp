@@ -100,14 +100,59 @@ def test_assembled_matrix_reproduces_hessian_vector_products() -> None:
         )
 
 
+def test_parallel_and_forward_assembly_match_reference() -> None:
+    indata = _3d_input(ns=17)
+    cpp_indata = indata._to_cpp_vmecindata()
+    cpp_indata.always_fix_m1_gauge = True
+    model = autodiff._solve_model(cpp_indata, _boundary(indata))
+    state = np.ascontiguousarray(np.asarray(model.get_state(), dtype=np.float64))
+    model.evaluate(2, 2, True)
+    worker = _vmecpp.VmecModel.create(cpp_indata, indata.ns_array[-1])
+    worker.set_state(state)
+    worker.evaluate(2, 2, True)
+    interior, _ = autodiff._interior_and_boundary(model)
+    interior = np.setdiff1d(interior, autodiff._gauge_entries(model))
+    solved = autodiff._structural_nullfree_interior(model, interior)
+
+    serial = autodiff._assemble_block_tridiagonal(model, solved)
+    parallel = autodiff._assemble_block_tridiagonal(
+        model, solved, extra_models=[worker]
+    )
+    np.testing.assert_allclose(parallel.blocks, serial.blocks, rtol=0.0, atol=0.0)
+
+    forward_exact = autodiff._assemble_block_tridiagonal(
+        model, solved, transposed=False
+    )
+    forward_diff = autodiff._assemble_block_tridiagonal(
+        model, solved, transposed=False, exact=False
+    )
+    direction = np.random.default_rng(5).standard_normal(solved.size)
+    embedded = np.zeros(state.size)
+    embedded[solved] = direction
+    expected = np.asarray(model.exact_hessian_vector_product(embedded))[solved]
+    np.testing.assert_allclose(
+        forward_exact.matvec(direction), expected, rtol=1.0e-10, atol=1.0e-12
+    )
+    np.testing.assert_allclose(
+        forward_diff.matvec(direction), expected, rtol=1.0e-5, atol=1.0e-5
+    )
+
+
 def test_block_lu_solves_the_assembled_system() -> None:
     model, solved = _linearized_model()
     matrix = autodiff._assemble_block_tridiagonal(model, solved)
-    rhs = np.random.default_rng(1).standard_normal(solved.size)
+    rng = np.random.default_rng(1)
+    rhs = rng.standard_normal(solved.size)
+    multi_rhs = rng.standard_normal((solved.size, 4))
     unfactorized = autodiff._assemble_block_tridiagonal(model, solved)
     matrix.factorize()
     solution = matrix.solve(rhs)
     np.testing.assert_allclose(unfactorized.matvec(solution), rhs, atol=1.0e-9)
+    multi_solution = matrix.solve(multi_rhs)
+    for col in range(multi_rhs.shape[1]):
+        np.testing.assert_allclose(
+            unfactorized.matvec(multi_solution[:, col]), multi_rhs[:, col], atol=1.0e-9
+        )
 
 
 def test_gradient_matches_finite_differences_of_resolved_equilibria() -> None:
