@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 #include "vmecpp/free_boundary/nestor/nestor.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace vmecpp {
@@ -74,7 +75,19 @@ absl::StatusOr<bool> Nestor::update(
   }
 
   if (fullUpdate) {
-    ri_.update(ef_.bDotN);
+    // one fade factor for the whole surface: the largest span over threads
+    reduce_slots_[tp_.get_thread_id()] = ri_.LocalDefectSpan();
+#ifdef _OPENMP
+#pragma omp barrier
+#endif  // _OPENMP
+    double defect_span = 0.0;
+    for (int t = 0; t < tp_.get_num_threads(); ++t) {
+      defect_span = std::max(defect_span, reduce_slots_[t]);
+    }
+#ifdef _OPENMP
+#pragma omp barrier
+#endif  // _OPENMP
+    ri_.update(ef_.bDotN, DefectFade(defect_span));
     if (vmec_checkpoint == VmecCheckpoint::VAC1_GREENF &&
         at_checkpoint_iteration) {
       return true;
