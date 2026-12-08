@@ -1192,4 +1192,68 @@ TEST(MGridProviderStreaming, RejectedLoadsDoNotLeakFileDescriptors) {
 #endif
 }
 
+// Bucketed toroidal-plane interpolation must match point-by-point evaluation
+// bit-for-bit on interleaved/negative/wrapped phi values, accept empty inputs,
+// and reject off-grid phi before touching output buffers.
+TEST(MGridProviderStreaming, BucketedInterpolateMatchesPointwiseAndGuardsEdges) {
+  const absl::StatusOr<std::string> indata_json =
+      ReadFile("vmecpp/test_data/cth_like_free_bdy.json");
+  ASSERT_TRUE(indata_json.ok()) << indata_json.status();
+  const absl::StatusOr<VmecINDATA> indata = VmecINDATA::FromJson(*indata_json);
+  ASSERT_TRUE(indata.ok()) << indata.status();
+
+  MGridProvider mgrid;
+  ASSERT_TRUE(mgrid.LoadFile(indata->mgrid_file, indata->extcur).ok());
+
+  // Empty point vector succeeds cleanly.
+  Eigen::VectorXd empty(0), br_empty(0), bp_empty(0), bz_empty(0);
+  EXPECT_TRUE(
+      mgrid.interpolate(empty, empty, empty, br_empty, bp_empty, bz_empty)
+          .ok());
+
+  const double dphi = 2.0 * M_PI / (mgrid.nfp * mgrid.numPhi);
+  const int n = 12;
+  Eigen::VectorXd r(n), phi(n), z(n);
+  // Interleaved plane indices including negative and > 1 period wrap-around.
+  const std::array<int, 12> k_indices = {7, 0, -1, 3, 7, mgrid.numPhi + 2,
+                                         0, 5, -3, 2, 7, 1};
+  for (int i = 0; i < n; ++i) {
+    r[i] = mgrid.minR + (mgrid.maxR - mgrid.minR) * (0.15 + 0.06 * i);
+    z[i] = mgrid.minZ + (mgrid.maxZ - mgrid.minZ) * (0.20 + 0.05 * i);
+    phi[i] = k_indices[static_cast<std::size_t>(i)] * dphi;
+  }
+
+  Eigen::VectorXd br_batch(n), bp_batch(n), bz_batch(n);
+  ASSERT_TRUE(mgrid.interpolate(r, phi, z, br_batch, bp_batch, bz_batch).ok());
+
+  // Compare bit-for-bit against single-point calls (no cross-plane reordering).
+  Eigen::VectorXd br_ref(n), bp_ref(n), bz_ref(n);
+  for (int i = 0; i < n; ++i) {
+    Eigen::VectorXd r1(1), phi1(1), z1(1), br1(1), bp1(1), bz1(1);
+    r1[0] = r[i];
+    phi1[0] = phi[i];
+    z1[0] = z[i];
+    ASSERT_TRUE(mgrid.interpolate(r1, phi1, z1, br1, bp1, bz1).ok());
+    br_ref[i] = br1[0];
+    bp_ref[i] = bp1[0];
+    bz_ref[i] = bz1[0];
+  }
+  ExpectSameBits(br_batch, br_ref);
+  ExpectSameBits(bp_batch, bp_ref);
+  ExpectSameBits(bz_batch, bz_ref);
+
+  // An off-grid phi at a later entry fails before writing any output slots.
+  Eigen::VectorXd bad_phi = phi;
+  bad_phi[n - 1] += 0.37 * dphi;
+  Eigen::VectorXd br_bad = Eigen::VectorXd::Constant(n, -999.0);
+  Eigen::VectorXd bp_bad = Eigen::VectorXd::Constant(n, -999.0);
+  Eigen::VectorXd bz_bad = Eigen::VectorXd::Constant(n, -999.0);
+  const absl::Status bad_status =
+      mgrid.interpolate(r, bad_phi, z, br_bad, bp_bad, bz_bad);
+  EXPECT_EQ(bad_status.code(), absl::StatusCode::kInvalidArgument);
+  ExpectSameBits(br_bad, Eigen::VectorXd::Constant(n, -999.0));
+  ExpectSameBits(bp_bad, Eigen::VectorXd::Constant(n, -999.0));
+  ExpectSameBits(bz_bad, Eigen::VectorXd::Constant(n, -999.0));
+}
+
 }  // namespace vmecpp

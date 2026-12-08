@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <fstream>
 #include <initializer_list>
@@ -492,12 +493,20 @@ absl::Status MGridProvider::interpolate(const Eigen::VectorXd& rLCFS,
                                         Eigen::VectorXd& m_interpBz) const {
   CHECK(has_mgrid_loaded_) << "no mgrid loaded";
 
+  const Eigen::Index num_points = rLCFS.size();
+  if (num_points == 0) {
+    return absl::OkStatus();
+  }
+
   // toroidal grid index per unit of phi
   const double phi_to_index = nfp * numPhi / (2.0 * M_PI);
 
-  bool exceedGridSizeR = false;
-  bool exceedGridSizeZ = false;
-  for (Eigen::Index kl = 0; kl < rLCFS.size(); ++kl) {
+  // Validate all phi coordinates first (preserving first-error semantics) and
+  // bucket point indices by toroidal plane k so every plane's Lagrange stencil
+  // stays resident in cache instead of jumping across planes.
+  std::vector<int> plane_of_point(static_cast<std::size_t>(num_points));
+  std::vector<int> plane_counts(static_cast<std::size_t>(numPhi), 0);
+  for (Eigen::Index kl = 0; kl < num_points; ++kl) {
     const double phi_index = phiLCFS[kl] * phi_to_index;
     const double phi_index_rounded = std::round(phi_index);
     if (std::abs(phi_index - phi_index_rounded) > 1.0e-8) {
@@ -508,61 +517,107 @@ absl::Status MGridProvider::interpolate(const Eigen::VectorXd& rLCFS,
     }
     const int k =
         ((static_cast<int>(phi_index_rounded) % numPhi) + numPhi) % numPhi;
+    plane_of_point[static_cast<std::size_t>(kl)] = k;
+    ++plane_counts[static_cast<std::size_t>(k)];
+  }
 
-    // check if plasma boundary exceeds pre-computed grid
-    if (rLCFS[kl] < minR || rLCFS[kl] > maxR) {
-      exceedGridSizeR = true;
+  std::vector<int> plane_offsets(static_cast<std::size_t>(numPhi + 1), 0);
+  for (int k = 0; k < numPhi; ++k) {
+    plane_offsets[static_cast<std::size_t>(k + 1)] =
+        plane_offsets[static_cast<std::size_t>(k)] +
+        plane_counts[static_cast<std::size_t>(k)];
+  }
+  std::vector<int> cursor = plane_offsets;
+  std::vector<Eigen::Index> point_order(static_cast<std::size_t>(num_points));
+  for (Eigen::Index kl = 0; kl < num_points; ++kl) {
+    const int k = plane_of_point[static_cast<std::size_t>(kl)];
+    point_order[static_cast<std::size_t>(
+        cursor[static_cast<std::size_t>(k)]++)] = kl;
+  }
+
+  // Use a centred four-node stencil, shifted inward at the grid edges.
+  // Smaller tables use the polynomial supported by their available nodes.
+  const int r_nodes = std::min(4, numR);
+  const int z_nodes = std::min(4, numZ);
+  const double* const bR_data = bR.data();
+  const double* const bP_data = bP.data();
+  const double* const bZ_data = bZ.data();
+  const std::size_t plane_stride =
+      static_cast<std::size_t>(numZ) * static_cast<std::size_t>(numR);
+
+  const auto weights = [](double u, int nodes) -> std::array<double, 4> {
+    if (nodes == 4) {
+      return {-(u - 1) * (u - 2) * (u - 3) / 6, u * (u - 2) * (u - 3) / 2,
+              -u * (u - 1) * (u - 3) / 2, u * (u - 1) * (u - 2) / 6};
     }
-    if (zLCFS[kl] < minZ || zLCFS[kl] > maxZ) {
-      exceedGridSizeZ = true;
-    }
-
-    // crop to available grid
-    double r = std::max(minR, std::min(rLCFS[kl], maxR));
-    double z = std::max(minZ, std::min(zLCFS[kl], maxZ));
-
-    // Use a centred four-node stencil, shifted inward at the grid edges.
-    // Smaller tables use the polynomial supported by their available nodes.
-    const int r_nodes = std::min(4, numR);
-    const int z_nodes = std::min(4, numZ);
-    const double r_index = (r - minR) / deltaR;
-    const double z_index = (z - minZ) / deltaZ;
-    const int r_start =
-        std::clamp(static_cast<int>(floor(r_index)) - 1, 0, numR - r_nodes);
-    const int z_start =
-        std::clamp(static_cast<int>(floor(z_index)) - 1, 0, numZ - z_nodes);
-    const auto weights = [](double u, int nodes) -> std::array<double, 4> {
-      if (nodes == 4) {
-        return {-(u - 1) * (u - 2) * (u - 3) / 6, u * (u - 2) * (u - 3) / 2,
-                -u * (u - 1) * (u - 3) / 2, u * (u - 1) * (u - 2) / 6};
+    std::array<double, 4> result{};
+    for (int i = 0; i < nodes; ++i) {
+      result[i] = 1.0;
+      for (int j = 0; j < nodes; ++j) {
+        if (i != j) result[i] *= (u - j) / (i - j);
       }
-      std::array<double, 4> result{};
-      for (int i = 0; i < nodes; ++i) {
-        result[i] = 1.0;
-        for (int j = 0; j < nodes; ++j) {
-          if (i != j) result[i] *= (u - j) / (i - j);
+    }
+    return result;
+  };
+
+  bool exceedGridSizeR = false;
+  bool exceedGridSizeZ = false;
+  for (int k = 0; k < numPhi; ++k) {
+    const int start = plane_offsets[static_cast<std::size_t>(k)];
+    const int end = plane_offsets[static_cast<std::size_t>(k + 1)];
+    if (start == end) {
+      continue;
+    }
+
+    const std::size_t plane_base = static_cast<std::size_t>(k) * plane_stride;
+    const double* const bR_plane = bR_data + plane_base;
+    const double* const bP_plane = bP_data + plane_base;
+    const double* const bZ_plane = bZ_data + plane_base;
+
+    for (int pos = start; pos < end; ++pos) {
+      const Eigen::Index kl = point_order[static_cast<std::size_t>(pos)];
+
+      // check if plasma boundary exceeds pre-computed grid
+      if (rLCFS[kl] < minR || rLCFS[kl] > maxR) {
+        exceedGridSizeR = true;
+      }
+      if (zLCFS[kl] < minZ || zLCFS[kl] > maxZ) {
+        exceedGridSizeZ = true;
+      }
+
+      // crop to available grid
+      const double r = std::max(minR, std::min(rLCFS[kl], maxR));
+      const double z = std::max(minZ, std::min(zLCFS[kl], maxZ));
+
+      const double r_index = (r - minR) / deltaR;
+      const double z_index = (z - minZ) / deltaZ;
+      const int r_start =
+          std::clamp(static_cast<int>(floor(r_index)) - 1, 0, numR - r_nodes);
+      const int z_start =
+          std::clamp(static_cast<int>(floor(z_index)) - 1, 0, numZ - z_nodes);
+      const auto r_weights = weights(r_index - r_start, r_nodes);
+      const auto z_weights = weights(z_index - z_start, z_nodes);
+
+      double br = 0.0;
+      double bp = 0.0;
+      double bz = 0.0;
+      for (int j = 0; j < z_nodes; ++j) {
+        const std::size_t row =
+            static_cast<std::size_t>(z_start + j) *
+                static_cast<std::size_t>(numR) +
+            static_cast<std::size_t>(r_start);
+        for (int i = 0; i < r_nodes; ++i) {
+          const double weight = r_weights[i] * z_weights[j];
+          br += weight * bR_plane[row + static_cast<std::size_t>(i)];
+          bp += weight * bP_plane[row + static_cast<std::size_t>(i)];
+          bz += weight * bZ_plane[row + static_cast<std::size_t>(i)];
         }
       }
-      return result;
-    };
-    const auto r_weights = weights(r_index - r_start, r_nodes);
-    const auto z_weights = weights(z_index - z_start, z_nodes);
-    double br = 0.0;
-    double bp = 0.0;
-    double bz = 0.0;
-    for (int j = 0; j < z_nodes; ++j) {
-      for (int i = 0; i < r_nodes; ++i) {
-        const int index = (k * numZ + z_start + j) * numR + r_start + i;
-        const double weight = r_weights[i] * z_weights[j];
-        br += weight * bR[index];
-        bp += weight * bP[index];
-        bz += weight * bZ[index];
-      }
-    }
-    m_interpBr[kl] = br;
-    m_interpBp[kl] = bp;
-    m_interpBz[kl] = bz;
-  }  // kl
+      m_interpBr[kl] = br;
+      m_interpBp[kl] = bp;
+      m_interpBz[kl] = bz;
+    }  // pos
+  }  // k
 
   absl::Status status = absl::OkStatus();
   if (exceedGridSizeR || exceedGridSizeZ) {
