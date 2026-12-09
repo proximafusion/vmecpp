@@ -1757,9 +1757,13 @@ void Vmec::NotifyIterationCallback(int iter2, RestartReason restart_reason,
     std::shared_ptr<detail::LazySolverState> lazy;
     ~LazyExitGuard() {
       if (lazy && !lazy->exit_handled) {
+        bool freeze_failed = false;
         try {
           lazy->Freeze();
         } catch (...) {
+          freeze_failed = true;
+        }
+        if (freeze_failed) {
           lazy->Detach();
         }
         lazy->exit_handled = true;
@@ -1769,6 +1773,11 @@ void Vmec::NotifyIterationCallback(int iter2, RestartReason restart_reason,
 
   const Eigen::Index num_current = state.curr_h.size();
   const bool keep_going = iteration_callback_(state);
+
+  if (lazy && !lazy->exit_handled) {
+    lazy->Freeze();
+    lazy->exit_handled = true;
+  }
 
   if (state.curr_h.size() != num_current) {
     callback_status_ = absl::InvalidArgumentError(absl::StrFormat(
@@ -1792,11 +1801,6 @@ void Vmec::NotifyIterationCallback(int iter2, RestartReason restart_reason,
 #pragma omp atomic write
 #endif  // _OPENMP
     stopped_by_callback_ = true;
-  }
-
-  if (lazy && !lazy->exit_handled) {
-    lazy->Freeze();
-    lazy->exit_handled = true;
   }
 }
 

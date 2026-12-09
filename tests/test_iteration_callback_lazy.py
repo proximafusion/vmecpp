@@ -19,19 +19,13 @@ import numpy as np
 import pytest
 
 import vmecpp
+from vmecpp import _free_boundary
 from vmecpp.cpp import _vmecpp  # type: ignore
 
 REPO_ROOT = Path(__file__).parent.parent
+TEST_DATA_DIR = REPO_ROOT / "src" / "vmecpp" / "cpp" / "vmecpp" / "test_data"
 SOLOVEV = REPO_ROOT / "examples" / "data" / "solovev.json"
-CTH_LIKE_FREE_BOUNDARY = (
-    REPO_ROOT
-    / "src"
-    / "vmecpp"
-    / "cpp"
-    / "vmecpp"
-    / "test_data"
-    / "cth_like_free_bdy.json"
-)
+CTH_LIKE_FREE_BOUNDARY = TEST_DATA_DIR / "cth_like_free_bdy.json"
 
 GEOMETRY_COEFFICIENT_NAMES = (
     "r_cc",
@@ -371,19 +365,27 @@ def test_stashed_state_supports_replace_copy_deepcopy_and_pickle():
             _assert_states_equal(replaced, dataclasses.replace(eager, iteration=99))
 
             copied = copy.copy(state)
-            deep_copied = copy.deepcopy(state)
-            for candidate in (copied, deep_copied):
-                assert isinstance(candidate, vmecpp.SolverState)
-                assert candidate.geometry.r_cc.dtype == np.float64
-                _assert_states_equal(candidate, eager)
+            assert isinstance(copied, vmecpp.SolverState)
+            assert copied.geometry.r_cc.dtype == np.float64
+            _assert_states_equal(copied, eager)
 
-            # Under x64=False, JAX's own Array unpickler downcasts float64 to
-            # float32 for both lazy and eager states identically.
+            # Under x64=False, older JAX releases (< 0.7) downcast float64 arrays
+            # to float32 inside copy.deepcopy and pickle.loads identically for both
+            # lazy and eager states.
+            deep_copied_f32 = copy.deepcopy(state)
+            assert isinstance(deep_copied_f32, vmecpp.SolverState)
+            _assert_states_equal(deep_copied_f32, copy.deepcopy(eager))
+
             unpickled_f32 = pickle.loads(pickle.dumps(state))
             assert isinstance(unpickled_f32, vmecpp.SolverState)
             _assert_states_equal(unpickled_f32, pickle.loads(pickle.dumps(eager)))
 
         with vmecpp.enable_x64(True):
+            deep_copied_f64 = copy.deepcopy(state)
+            assert isinstance(deep_copied_f64, vmecpp.SolverState)
+            assert deep_copied_f64.geometry.r_cc.dtype == np.float64
+            _assert_states_equal(deep_copied_f64, eager)
+
             unpickled_f64 = pickle.loads(pickle.dumps(state))
             assert isinstance(unpickled_f64, vmecpp.SolverState)
             assert unpickled_f64.geometry.r_cc.dtype == np.float64
@@ -423,11 +425,20 @@ def test_stashed_state_equality_matches_eager_for_copy_and_replace():
             assert copied.geometry.r_cc.dtype == np.float64
 
 
-def test_lazy_free_boundary_scalar_only_and_payload_access_agree():
-    vmec_input = vmecpp.VmecInput.from_file(CTH_LIKE_FREE_BOUNDARY)
-    vmec_input.mgrid_file = str(
-        REPO_ROOT / "src" / "vmecpp" / "cpp" / vmec_input.mgrid_file
+def test_lazy_free_boundary_scalar_only_and_payload_access_agree(tmp_path: Path):
+    makegrid_params = vmecpp.MakegridParameters.from_file(
+        TEST_DATA_DIR / "makegrid_parameters_cth_like.json"
     )
+    makegrid_params.number_of_r_grid_points = 31
+    makegrid_params.number_of_phi_grid_points = 36
+    makegrid_params.number_of_z_grid_points = 20
+    mgrid_path = tmp_path / "mgrid_cth_like.nc"
+    _free_boundary.write_mgrid_file(
+        TEST_DATA_DIR / "coils.cth_like", makegrid_params, mgrid_path
+    )
+
+    vmec_input = vmecpp.VmecInput.from_file(CTH_LIKE_FREE_BOUNDARY)
+    vmec_input.mgrid_file = str(mgrid_path)
     scalar_seen = []
 
     def scalar_only(state):

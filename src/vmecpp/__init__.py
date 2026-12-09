@@ -3171,7 +3171,13 @@ class _LazySolverState(SolverState):
         object.__setattr__(self, "_cpp_state", cpp_state)
         object.__setattr__(self, "_geometry_cache", None)
         object.__setattr__(self, "_half_grid_cache", None)
-        object.__setattr__(self, "_x64_enabled", bool(jax.config.jax_enable_x64))
+        object.__setattr__(
+            self,
+            "_x64_enabled",
+            bool(
+                jax.config.jax_enable_x64  # pyright: ignore[reportAttributeAccessIssue]
+            ),
+        )
         for name in _SOLVER_STATE_SCALAR_FIELDS:
             object.__setattr__(self, name, getattr(cpp_state, name))
         object.__setattr__(self, "curr_h", np.array(cpp_state.curr_h))
@@ -3240,12 +3246,28 @@ class _LazySolverState(SolverState):
     def __eq__(self, other: object) -> bool:
         if self is other:
             return True
-        if type(other) in (SolverState, _LazySolverState):
-            other_eager = (
-                other._to_eager() if isinstance(other, _LazySolverState) else other
-            )
-            return SolverState.__eq__(self._to_eager(), other_eager)
-        return NotImplemented
+        if not isinstance(other, SolverState) or type(other) not in (
+            SolverState,
+            _LazySolverState,
+        ):
+            return NotImplemented
+        left_scalars = tuple(
+            getattr(self, name) for name in _SOLVER_STATE_SCALAR_FIELDS
+        )
+        right_scalars = tuple(
+            getattr(other, name) for name in _SOLVER_STATE_SCALAR_FIELDS
+        )
+        if left_scalars != right_scalars:
+            return False
+        left = self._to_eager()
+        right = other._to_eager() if isinstance(other, _LazySolverState) else other
+        # Compare payloads as tuples so CPython's element-identity short-circuit
+        # handles shared array fields (like empty curr_h) on Python 3.14+ too.
+        return (left.geometry, left.half_grid, left.curr_h) == (
+            right.geometry,
+            right.half_grid,
+            right.curr_h,
+        )
 
     def __reduce__(self):
         eager = self._to_eager()
