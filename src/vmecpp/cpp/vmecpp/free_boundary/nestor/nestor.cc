@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 #include "vmecpp/free_boundary/nestor/nestor.h"
 
+#include <array>
 #include <cmath>
 
 namespace vmecpp {
@@ -202,10 +203,10 @@ absl::StatusOr<bool> Nestor::update(
   const int num_threads = tp_.get_num_threads();
   const int thread_id = tp_.get_thread_id();
   if (static_cast<int>(reduce_slots_.size()) >= 2 * num_threads + 2) {
-    const double local_bsub[2] = {local_bSubUVac, local_bSubVVac};
+    const std::array<double, 2> local_bsub = {local_bSubUVac, local_bSubVVac};
     double* const bsub_totals = reduce_slots_.data() + 2 * num_threads;
-    SumOverThreads(local_bsub, 2, thread_id, num_threads, reduce_slots_.data(),
-                   bsub_totals);
+    SumOverThreads(local_bsub.data(), local_bsub.size(), thread_id, num_threads,
+                   reduce_slots_.data(), bsub_totals);
 #ifdef _OPENMP
 #pragma omp single
 #endif  // _OPENMP

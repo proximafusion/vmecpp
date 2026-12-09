@@ -1888,10 +1888,12 @@ void IdealMhdModel::pressureAndEnergies() {
   // Fuse both energy sums into one width-2 pass. SumOverThreads sums element i
   // over t = 0 .. num_threads-1 in thread order, matching two consecutive
   // width-1 calls bit-for-bit while using two barriers instead of four.
-  const double localEnergies[2] = {localThermalEnergy, localMagneticEnergy};
+  const std::array<double, 2> localEnergies = {localThermalEnergy,
+                                               localMagneticEnergy};
   double* const energyTotals = m_h_.thread_reduce_totals.data();
-  SumOverThreads(localEnergies, 2, r_.get_thread_id(), r_.get_num_threads(),
-                 m_h_.thread_reduce_slots.data(), energyTotals);
+  SumOverThreads(localEnergies.data(), localEnergies.size(), r_.get_thread_id(),
+                 r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
+                 energyTotals);
 
 #ifdef _OPENMP
 #pragma omp single
@@ -2014,11 +2016,12 @@ void IdealMhdModel::computeForceNorms(const FourierGeometry& decomposed_x) {
   // Fuse the three force-norm sums into one width-3 pass: same per-element
   // thread addition order as three consecutive width-1 calls, using two
   // barriers instead of six.
-  const double localNorms[3] = {localForceNormSumRZ, localForceNormSumL,
-                                localForceNorm1};
+  const std::array<double, 3> localNorms = {
+      localForceNormSumRZ, localForceNormSumL, localForceNorm1};
   double* const normTotals = m_h_.thread_reduce_totals.data();
-  SumOverThreads(localNorms, 3, r_.get_thread_id(), r_.get_num_threads(),
-                 m_h_.thread_reduce_slots.data(), normTotals);
+  SumOverThreads(localNorms.data(), localNorms.size(), r_.get_thread_id(),
+                 r_.get_num_threads(), m_h_.thread_reduce_slots.data(),
+                 normTotals);
 
 #ifdef _OPENMP
 #pragma omp single
