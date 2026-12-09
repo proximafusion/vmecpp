@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import vmecpp
+from vmecpp import _free_boundary
 from vmecpp._pydantic_numpy import own_model_fields
 from vmecpp.cpp import _vmecpp  # type: ignore
 
@@ -38,17 +39,34 @@ OUTPUT_MODELS = (
 )
 
 
-def _solovev_input() -> vmecpp.VmecInput:
+@pytest.fixture(scope="module")
+def cth_like_mgrid_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Generate a cth_like mgrid NetCDF file from tracked coils so the tests do not
+    depend on the git-lfs mgrid file."""
+    makegrid_params = vmecpp.MakegridParameters.from_file(
+        TEST_DATA_DIR / "makegrid_parameters_cth_like.json"
+    )
+    makegrid_params.number_of_r_grid_points = 31
+    makegrid_params.number_of_phi_grid_points = 36
+    makegrid_params.number_of_z_grid_points = 20
+    mgrid_path = tmp_path_factory.mktemp("mgrid") / "mgrid_cth_like.nc"
+    _free_boundary.write_mgrid_file(
+        TEST_DATA_DIR / "coils.cth_like", makegrid_params, mgrid_path
+    )
+    return mgrid_path
+
+
+def _solovev_input(_mgrid_path: Path) -> vmecpp.VmecInput:
     return vmecpp.VmecInput.from_file(SOLOVEV)
 
 
-def _free_boundary_input() -> vmecpp.VmecInput:
+def _free_boundary_input(mgrid_path: Path) -> vmecpp.VmecInput:
     vmec_input = vmecpp.VmecInput.from_file(CTH_LIKE_FREE_BOUNDARY)
-    vmec_input.mgrid_file = str(TEST_DATA_DIR / "mgrid_cth_like.nc")
+    vmec_input.mgrid_file = str(mgrid_path)
     return vmec_input
 
 
-def _asymmetric_input() -> vmecpp.VmecInput:
+def _asymmetric_input(_mgrid_path: Path) -> vmecpp.VmecInput:
     return vmecpp.VmecInput.from_file(CTH_LIKE_ASYMMETRIC)
 
 
@@ -87,8 +105,8 @@ def _assert_arrays_bitwise_equal(actual, expected, label: str) -> None:
 
 
 @pytest.mark.parametrize("make_input", INPUT_FACTORIES)
-def test_output_arrays_own_their_storage(make_input):
-    output = vmecpp.run(make_input(), max_threads=1, verbose=False)
+def test_output_arrays_own_their_storage(make_input, cth_like_mgrid_path: Path):
+    output = vmecpp.run(make_input(cth_like_mgrid_path), max_threads=1, verbose=False)
 
     # Exercise the detach paths that only these configurations reach.
     if output.wout.lfreeb:
@@ -107,8 +125,8 @@ def test_output_arrays_own_their_storage(make_input):
 
 
 @pytest.mark.parametrize("make_input", INPUT_FACTORIES)
-def test_conversion_does_not_pin_cpp_output(make_input):
-    cpp_output = _run_cpp(make_input())
+def test_conversion_does_not_pin_cpp_output(make_input, cth_like_mgrid_path: Path):
+    cpp_output = _run_cpp(make_input(cth_like_mgrid_path))
     cpp_output_ref = weakref.ref(cpp_output)
 
     wout = vmecpp.VmecWOut._from_cpp_wout(cpp_output.wout)
@@ -131,7 +149,7 @@ def test_conversion_does_not_pin_cpp_output(make_input):
 
 
 def test_output_matches_cpp_bit_for_bit():
-    vmec_input = _solovev_input()
+    vmec_input = vmecpp.VmecInput.from_file(SOLOVEV)
     cpp_output = _run_cpp(vmec_input)
     output = vmecpp.run(vmec_input, max_threads=1, verbose=False)
 
@@ -225,7 +243,7 @@ def test_asymmetric_output_arrays_match_cpp():
 
 
 def test_save_load_after_intermediate_release(tmp_path: Path):
-    cpp_output = _run_cpp(_solovev_input())
+    cpp_output = _run_cpp(vmecpp.VmecInput.from_file(SOLOVEV))
     path = tmp_path / "output_quantities.h5"
     cpp_output.save(path)
 
