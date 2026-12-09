@@ -372,7 +372,7 @@ absl::Status MGridProvider::LoadFile(const std::filesystem::path& filename,
       const auto read_and_accumulate =
           [&](const std::string& variable_name,
               Eigen::VectorXd& m_destination) -> absl::Status {
-        const absl::Status slab_status = NetcdfReadArray3DSlab(
+        absl::Status slab_status = NetcdfReadArray3DSlab(
             nc_file.get(), variable_name, file_phi, file_num_phi, loaded_num_z,
             loaded_num_r, slab.data());
         if (!slab_status.ok()) {
@@ -602,10 +602,9 @@ absl::Status MGridProvider::interpolate(const Eigen::VectorXd& rLCFS,
       double bp = 0.0;
       double bz = 0.0;
       for (int j = 0; j < z_nodes; ++j) {
-        const std::size_t row =
-            static_cast<std::size_t>(z_start + j) *
-                static_cast<std::size_t>(numR) +
-            static_cast<std::size_t>(r_start);
+        const std::size_t row = static_cast<std::size_t>(z_start + j) *
+                                    static_cast<std::size_t>(numR) +
+                                static_cast<std::size_t>(r_start);
         for (int i = 0; i < r_nodes; ++i) {
           const double weight = r_weights[i] * z_weights[j];
           br += weight * bR_plane[row + static_cast<std::size_t>(i)];

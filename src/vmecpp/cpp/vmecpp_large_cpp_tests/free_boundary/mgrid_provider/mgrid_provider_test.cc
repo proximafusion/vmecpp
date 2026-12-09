@@ -1195,7 +1195,8 @@ TEST(MGridProviderStreaming, RejectedLoadsDoNotLeakFileDescriptors) {
 // Bucketed toroidal-plane interpolation must match point-by-point evaluation
 // bit-for-bit on interleaved/negative/wrapped phi values, accept empty inputs,
 // and reject off-grid phi before touching output buffers.
-TEST(MGridProviderStreaming, BucketedInterpolateMatchesPointwiseAndGuardsEdges) {
+TEST(MGridProviderStreaming,
+     BucketedInterpolateMatchesPointwiseAndGuardsEdges) {
   const absl::StatusOr<std::string> indata_json =
       ReadFile("vmecpp/test_data/cth_like_free_bdy.json");
   ASSERT_TRUE(indata_json.ok()) << indata_json.status();

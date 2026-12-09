@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 import vmecpp
+from vmecpp import _free_boundary
 
 TEST_DATA_DIR = Path(__file__).parents[1] / "src/vmecpp/cpp/vmecpp/test_data"
 
@@ -73,13 +74,29 @@ def _configure(inputs: vmecpp.VmecInput, mgrid_path: Path) -> vmecpp.VmecInput:
     return inputs
 
 
+@pytest.fixture(scope="module")
+def cth_like_mgrid_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Generate a cth_like mgrid NetCDF file from tracked coils so the tests do not
+    depend on the git-lfs mgrid file."""
+    makegrid_params = vmecpp.MakegridParameters.from_file(
+        TEST_DATA_DIR / "makegrid_parameters_cth_like.json"
+    )
+    makegrid_params.number_of_r_grid_points = 31
+    makegrid_params.number_of_phi_grid_points = 36
+    makegrid_params.number_of_z_grid_points = 20
+    mgrid_path = tmp_path_factory.mktemp("mgrid") / "mgrid_cth_like.nc"
+    _free_boundary.write_mgrid_file(
+        TEST_DATA_DIR / "coils.cth_like", makegrid_params, mgrid_path
+    )
+    return mgrid_path
+
+
 @pytest.fixture
-def cth_like_case() -> tuple[vmecpp.VmecInput, Path]:
+def cth_like_case(cth_like_mgrid_path: Path) -> tuple[vmecpp.VmecInput, Path]:
     """Configured cth_like free-boundary inputs and their mgrid file."""
     inputs = vmecpp.VmecInput.from_file(TEST_DATA_DIR / "cth_like_free_bdy.json")
-    mgrid_path = TEST_DATA_DIR / Path(inputs.mgrid_file).name
-    _configure(inputs, mgrid_path)
-    return inputs, mgrid_path
+    _configure(inputs, cth_like_mgrid_path)
+    return inputs, cth_like_mgrid_path
 
 
 def _assert_bitwise_equal(actual: np.ndarray, expected: np.ndarray) -> None:
