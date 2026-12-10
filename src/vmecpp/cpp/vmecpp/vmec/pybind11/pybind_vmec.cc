@@ -738,15 +738,7 @@ class VmecModel {
     Eigen::VectorXd poloidal_flux_dot = Eigen::VectorXd::Zero(vmec_->fc_.ns);
     if (vmec_->indata_.ncurr != 0) {
 #ifdef VMECPP_ENABLE_ENZYME
-      // the transpose of ChipBarFromPoloidalFluxBar
-      const Eigen::VectorXd chip_dot = ChipStateJvp(state_dot);
-      const double c = static_cast<double>(vmec_->indata_.signgs) * 2.0 *
-                       std::numbers::pi * vmec_->fc_.deltaS;
-      for (int j = 1; j < vmec_->fc_.ns; ++j) {
-        poloidal_flux_dot[j] =
-            poloidal_flux_dot[j - 1] +
-            (vmec_->p_[0]->phipH[j - 1] != 0.0 ? c * chip_dot[j - 1] : 0.0);
-      }
+      poloidal_flux_dot = PoloidalFluxFromChip(ChipStateJvp(state_dot));
 #else
       throw std::runtime_error(
           "VmecModel.geometry_state_jvp with ncurr=1 requires an "
@@ -754,6 +746,20 @@ class VmecModel {
 #endif  // VMECPP_ENABLE_ENZYME
     }
     return {coefficient_dot, poloidal_flux_dot};
+  }
+
+  // MakeGeometry's poloidal_flux from a half-grid chi', the transpose of
+  // ChipBarFromPoloidalFluxBar.
+  Eigen::VectorXd PoloidalFluxFromChip(const Eigen::VectorXd &chip) const {
+    const double c = static_cast<double>(vmec_->indata_.signgs) * 2.0 *
+                     std::numbers::pi * vmec_->fc_.deltaS;
+    Eigen::VectorXd poloidal_flux = Eigen::VectorXd::Zero(vmec_->fc_.ns);
+    for (int j = 1; j < vmec_->fc_.ns; ++j) {
+      poloidal_flux[j] =
+          poloidal_flux[j - 1] +
+          (vmec_->p_[0]->phipH[j - 1] != 0.0 ? c * chip[j - 1] : 0.0);
+    }
+    return poloidal_flux;
   }
 
   // Cotangent of the half-grid chi' from one of MakeGeometry's poloidal_flux:
@@ -974,6 +980,43 @@ class VmecModel {
     // chipH = iotaH * phipH for a prescribed iota
     return {pres_bar, chip_profile_bar.cwiseProduct(vmec_->p_[0]->phipH),
             curr_bar};
+  }
+
+  // The transpose of ProfileVjp: the decomposed-force tangent and the tangent
+  // of MakeGeometry's poloidal_flux along the tangents of the half-grid presH,
+  // iotaH and currH at fixed state.
+  std::tuple<Eigen::VectorXd, Eigen::VectorXd> ProfileJvp(
+      const Eigen::VectorXd &pres_dot, const Eigen::VectorXd &iota_dot,
+      const Eigen::VectorXd &curr_dot) {
+    RequireLforbalDisabledForExactDerivatives();
+    if (vmec_->indata_.gamma != 0.0 || vmec_->indata_.lasym) {
+      throw std::runtime_error(
+          "VmecModel.profile_jvp requires gamma == 0 and lasym == false");
+    }
+    const int nHalf = vmec_->fc_.ns - 1;
+    if (pres_dot.size() != nHalf || iota_dot.size() != nHalf ||
+        curr_dot.size() != nHalf) {
+      throw std::runtime_error(
+          "VmecModel.profile_jvp: profile tangents need ns - 1 entries");
+    }
+    vmecpp::IdealMhdModel &model = *vmec_->m_[0];
+    const int gS = static_cast<int>(model.r1_e.size());
+    if (!exact_primal_valid_ ||
+        exact_primal_.size() != static_cast<Eigen::Index>(20 * gS)) {
+      exact_primal_.setZero(20 * gS);
+      model.packGeometry(*vmec_->decomposed_x_[0], *vmec_->physical_x_[0],
+                         exact_primal_.data(), gS, /*primal=*/true);
+      exact_primal_valid_ = true;
+    }
+    // chipH = iotaH * phipH for a prescribed iota
+    const Eigen::VectorXd chip_dot = iota_dot.cwiseProduct(vmec_->p_[0]->phipH);
+    Eigen::VectorXd chip_out = Eigen::VectorXd::Zero(nHalf);
+    vmec_->decomposed_f_[0]->setZero();
+    model.profileJvp(exact_primal_.data(), gS, pres_dot.data(), chip_dot.data(),
+                     curr_dot.data(), *vmec_->physical_f_[0],
+                     *vmec_->decomposed_f_[0], chip_out.data());
+    return {FlattenActive(*vmec_->decomposed_f_[0], vmec_->s_),
+            PoloidalFluxFromChip(chip_out)};
   }
 #endif  // VMECPP_ENABLE_ENZYME
 
@@ -2265,6 +2308,8 @@ PYBIND11_MODULE(_vmecpp, m) {
            py::call_guard<py::gil_scoped_release>())
       .def("profile_vjp", &VmecModel::ProfileVjp, py::arg("force_bar"),
            py::arg("poloidal_flux_bar"))
+      .def("profile_jvp", &VmecModel::ProfileJvp, py::arg("pres_dot"),
+           py::arg("iota_dot"), py::arg("curr_dot"))
 #endif  // VMECPP_ENABLE_ENZYME
       .def_property_readonly("force_eval_count", &VmecModel::force_eval_count)
       .def("reset_force_eval_count", &VmecModel::reset_force_eval_count)

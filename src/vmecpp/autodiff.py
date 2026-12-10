@@ -2,7 +2,7 @@
 
 The solver is deliberately kept outside the JAX trace. A forward call runs
 VMEC++ through the C++ model. Its JVP solves the interior force system for the
-state tangents of the boundary tangents, and the transpose of that JVP solves
+state tangents of the boundary and profile tangents, and the transpose of that JVP solves
 the transposed system for the cotangents, so ``jax.jvp``, ``jax.jacfwd`` and
 ``jax.linearize`` take the first and ``jax.grad`` and ``jax.jacrev`` the second.
 Both use one factorization of the interior force Jacobian per solved state.
@@ -817,12 +817,14 @@ def _implicit_jvps(
     model,
     boundary_dots: np.ndarray,
     factorization: _Factorization | None = None,
+    half_dots: np.ndarray | None = None,
 ) -> tuple[np.ndarray, _Factorization]:
-    """Geometry tangents of each row of ``boundary_dots``, and the factorization of the
-    transposed interior system that serves them all.
+    """Geometry tangents of each row of ``boundary_dots`` and ``half_dots``, the half-
+    grid profile tangents, and the factorization of the transposed interior system that
+    serves them all.
 
     The prescribed entries follow the boundary and the interior ones solve ``H_II
-    x_I = -H_IP x_P``.
+    x_I = -H_IP x_P - F_p p``.
     """
     _require_exact_force_jacobian(model)
     state = np.ascontiguousarray(np.asarray(model.get_state(), dtype=np.float64))
@@ -841,11 +843,29 @@ def _implicit_jvps(
     forcing = np.stack(
         [_force_product(model, tangent)[interior] for tangent in tangents.T], axis=1
     )
+    ns = model.ns
+    profile_forcing = np.zeros_like(forcing)
+    profile_flux_dots = np.zeros((tangents.shape[1], ns))
+    if half_dots is not None:
+        # the inverse of profile_vjp's sign of the unflipped iota
+        flip = np.asarray([1.0, -1.0 if model.have_to_flip_theta else 1.0, 1.0])
+        for k, half_dot in enumerate(np.asarray(half_dots, dtype=np.float64)):
+            pres_dot, iota_dot, curr_dot = (
+                np.ascontiguousarray(row) for row in flip[:, None] * half_dot
+            )
+            force_dot, profile_flux_dots[k] = model.profile_jvp(
+                pres_dot, iota_dot, curr_dot
+            )
+            profile_forcing[:, k] = np.asarray(force_dot)[interior]
+    forcing += profile_forcing
     tangents[interior] = factorization.matrix.solve_transposed(-forcing)
     # The force along one combination of the tangents checks the solve.
     weights = np.random.default_rng(0).standard_normal(tangents.shape[1])
     residual = float(
-        np.linalg.norm(_force_product(model, tangents @ weights)[interior])
+        np.linalg.norm(
+            _force_product(model, tangents @ weights)[interior]
+            + profile_forcing @ weights
+        )
     )
     residual_scale = max(float(np.linalg.norm(forcing @ weights)), 1.0e-300)
     if residual > 1.0e-6 * residual_scale:
@@ -854,7 +874,6 @@ def _implicit_jvps(
             f"{residual / residual_scale:.3e}"
         )
         raise RuntimeError(error_message)
-    ns = model.ns
     geometry_dots = np.zeros(
         (
             tangents.shape[1],
@@ -867,6 +886,7 @@ def _implicit_jvps(
         )
         row[ns : 2 * ns] = poloidal_flux_dot
         row[2 * ns :] = coefficient_dot
+    geometry_dots[:, ns : 2 * ns] += profile_flux_dots
     return geometry_dots, factorization
 
 
@@ -897,22 +917,16 @@ _solve_tangent_p = jax_core.Primitive("vmecpp_solve_tangent")
 
 
 def _solve_tangent(*operands, rule, batch_ndim, profile_tangent):
-    if profile_tangent:
-        error_message = (
-            "Forward-mode derivatives of a VMEC++ solve with respect to the profile "
-            "parameters and phiedge are not supported; use reverse mode (jax.grad, "
-            "jax.vjp, jax.jacrev)"
-        )
-        raise NotImplementedError(error_message)
-    value, *leaves, _, value_dot, _ = operands
-    lead = _leading((value, *leaves, value_dot), batch_ndim)
+    value, *leaves, _, value_dot, half_dot = operands
+    lead = _leading((value, *leaves, value_dot, half_dot), batch_ndim)
     spec = jax.ShapeDtypeStruct((*lead, *rule.solver.output_shape), value.dtype)
     return jax.pure_callback(
-        rule.solver._tangent_callback,
+        functools.partial(rule.solver._tangent_callback, with_profiles=profile_tangent),
         spec,
         value,
         rule.treedef.unflatten(leaves),
         value_dot,
+        half_dot,
         vmap_method="expand_dims",
     )
 
@@ -1122,16 +1136,27 @@ class DifferentiableVmec:
         return boundary_bars, profile_bars
 
     def _tangent_rows(
-        self, boundary: np.ndarray, boundary_dots: np.ndarray, profiles: dict
+        self,
+        boundary: np.ndarray,
+        rows: np.ndarray,
+        profiles: dict,
+        *,
+        with_profiles: bool,
     ) -> np.ndarray:
-        """The output tangents of each row of ``boundary_dots``."""
+        """The output tangents of each row of boundary and half-grid profile tangents,
+        flattened one after the other."""
+        size = int(np.prod(self.parameter_shape))
+        boundary_dots = rows[:, :size].reshape(-1, *self.parameter_shape)
+        half_dots = (
+            rows[:, size:].reshape(-1, 3, self.ns - 1) if with_profiles else None
+        )
         model = self._solved_model(boundary, profiles)
         solve = self._solve_for_vjp(boundary, profiles)
         for other in _FORWARD_SOLVES.values():
             if other is not solve:
                 other.pop("factorization", None)
         geometry_dots, solve["factorization"] = _implicit_jvps(
-            model, boundary_dots, solve.get("factorization")
+            model, boundary_dots, solve.get("factorization"), half_dots
         )
         return np.pad(geometry_dots, [(0, 0), (0, self.extra_size)])
 
@@ -1185,14 +1210,34 @@ class DifferentiableVmec:
             for result in results
         )
 
-    def _tangent_callback(self, value, values, value_dot) -> np.ndarray:
-        """The output tangents of ``value_dot``, batched as :meth:`_by_point`."""
+    def _tangent_callback(
+        self, value, values, value_dot, half_dot, *, with_profiles: bool
+    ) -> np.ndarray:
+        """The output tangents of ``value_dot`` and ``half_dot``, batched as
+        :meth:`_by_point`."""
+        value_dot = np.asarray(value_dot)
+        half_dot = np.asarray(half_dot)
+        lead = value_dot.ndim - len(self.parameter_shape)
+        batch = np.broadcast_shapes(value_dot.shape[:lead], half_dot.shape[:lead])
+        rows = np.concatenate(
+            [
+                np.broadcast_to(value_dot, (*batch, *value_dot.shape[lead:])).reshape(
+                    *batch, -1
+                ),
+                np.broadcast_to(half_dot, (*batch, *half_dot.shape[lead:])).reshape(
+                    *batch, -1
+                ),
+            ],
+            axis=-1,
+        )
         return self._by_point(
             value,
             values,
-            np.asarray(value_dot),
-            lambda point, rows, point_values: (
-                self._tangent_rows(point, rows, point_values),
+            rows,
+            lambda point, point_rows, point_values: (
+                self._tangent_rows(
+                    point, point_rows, point_values, with_profiles=with_profiles
+                ),
             ),
         )[0]
 
@@ -1304,8 +1349,6 @@ def make_solver(vmec_input) -> DifferentiableVmec:
     Forward execution, the JVP and the VJP all invoke VMEC++ in memory. The
     derivatives are available only in an Enzyme-enabled build, because they
     require the exact force Jacobian. No finite-difference derivative is used.
-    Forward mode covers the boundary; the profile parameters and ``phiedge`` are
-    differentiated in reverse mode only.
     """
     if not _vmecpp.VMECPP_ENABLE_ENZYME:
         error_message = (

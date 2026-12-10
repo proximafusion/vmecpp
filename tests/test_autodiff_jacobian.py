@@ -241,6 +241,38 @@ def test_one_solve_and_one_factorization_serve_tangents_and_cotangents(
     assert calls == {"solve": 1, "assembly": 1, "tangent batches": 1}
 
 
+def test_forward_profile_jacobian_equals_the_reverse_jacobian(
+    indata, solver, boundary
+) -> None:
+    def profile_outputs(profiles):
+        geometry = solver(boundary, profiles)
+        return jnp.stack(
+            [
+                geometry.r_cc[2, 0, 0],
+                geometry.z_sc[3, 1, 1],
+                geometry.lambda_sc[2, 1, 0],
+                geometry.poloidal_flux[-1],
+            ]
+        )
+
+    profiles = {
+        "am": jnp.asarray(indata.am, dtype=jnp.float64),
+        "ai": jnp.asarray(indata.ai, dtype=jnp.float64),
+        "phiedge": jnp.asarray(indata.phiedge, dtype=jnp.float64),
+    }
+    forward = jax.jacfwd(profile_outputs)(profiles)
+    reverse = jax.jacrev(profile_outputs)(profiles)
+    for name in profiles:
+        scale = np.abs(np.asarray(reverse[name])).max()
+        assert scale > 0.0, name
+        np.testing.assert_allclose(
+            np.asarray(forward[name]),
+            np.asarray(reverse[name]),
+            rtol=1.0e-10,
+            atol=1.0e-12 * scale,
+        )
+
+
 def test_boundary_tangent_is_the_transpose_of_the_boundary_cotangent(indata) -> None:
     """``_boundary_to_state_jvp`` against the gauge pull-back and the boundary VJP,
     including the theta flip."""
