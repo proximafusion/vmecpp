@@ -46,6 +46,7 @@ vmecpp = "vmecpp.__main__:main"
 [project.optional-dependencies]
 test = [
   "pytest",
+  "threadpoolctl",
 ]
 benchmark = [
   "pytest<9",
