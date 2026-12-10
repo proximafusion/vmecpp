@@ -118,3 +118,25 @@ def test_run_gradient(ncurr: int) -> None:
 
     parameters = {name: jnp.asarray(getattr(indata, name), float) for name in names}
     _check_gradient(objective, parameters)
+
+
+@requires_enzyme
+@pytest.mark.parametrize("ncurr", [0, 1])
+def test_profile_vjp_is_linear_and_independent_of_earlier_calls(ncurr: int) -> None:
+    indata = _cth_like(ncurr)
+    ns = int(np.asarray(indata.ns_array)[-1])
+    boundary = np.stack([np.asarray(indata.rbc), np.asarray(indata.zbs)])
+    model = autodiff._solve_model(indata._to_cpp_vmecindata(), boundary)
+    model.evaluate(2, 2, True)
+    rng = np.random.default_rng(1)
+    force_bar = rng.standard_normal(np.asarray(model.get_state()).size)
+    poloidal_flux_bar = rng.standard_normal(ns)
+    zero_force, zero_flux = np.zeros_like(force_bar), np.zeros(ns)
+    flux_only = np.stack(model.profile_vjp(zero_force, poloidal_flux_bar))
+    force_only = np.stack(model.profile_vjp(force_bar, zero_flux))
+    flux_again = np.stack(model.profile_vjp(zero_force, poloidal_flux_bar))
+    both = np.stack(model.profile_vjp(force_bar, poloidal_flux_bar))
+
+    scale = np.abs(force_only).max()
+    np.testing.assert_allclose(flux_again, flux_only, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(both, flux_only + force_only, rtol=0, atol=1e-13 * scale)

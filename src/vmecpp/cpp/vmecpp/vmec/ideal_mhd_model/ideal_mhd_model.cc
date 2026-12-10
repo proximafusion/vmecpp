@@ -3445,9 +3445,12 @@ void IdealMhdModel::profileVjp(const double* geomP, int geom_stride,
   std::vector<double> work(nWork, 0.0);
   std::vector<double> work_bar(nWork, 0.0);
   std::vector<double> force(kLocalForceBlocks * nForce, 0.0);
-  ExactForceDensityProfileVjp(geomP, work.data(), work_bar.data(), force.data(),
-                              force_bar.data(), &comp, m_presH_bar, m_chipH_bar,
-                              m_currH_bar);
+  // A constant geometry reads uninitialized shadow memory; a discarded
+  // geometry cotangent does not.
+  std::vector<double> geom_bar(20 * static_cast<std::size_t>(geom_stride), 0.0);
+  ExactForceDensityProfileVjp(geomP, geom_bar.data(), work.data(),
+                              work_bar.data(), force.data(), force_bar.data(),
+                              &comp, m_presH_bar, m_chipH_bar, m_currH_bar);
   if (ncurr != 1) {
     for (int jH = 0; jH < nH; ++jH) {
       m_chipH_bar[jH] += chip_bar[jH];
