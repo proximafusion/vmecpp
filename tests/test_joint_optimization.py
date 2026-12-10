@@ -12,7 +12,7 @@ from simsopt.mhd import Vmec
 from simsopt.mhd.vmec_diagnostics import QuasisymmetryRatioResidual
 
 import vmecpp
-from vmecpp import autodiff, autodiff_wout, geometry
+from vmecpp import autodiff_wout, geometry
 from vmecpp.cpp import _vmecpp  # type: ignore
 from vmecpp.joint import (
     _NORMAL_ERROR,
@@ -382,7 +382,7 @@ def test_geometry_directions_match_a_difference_through_the_model(
 ) -> None:
     state, tangents = loose
     model = problem.create_model(problem.boundary0)
-    directions = problem._geometry_directions([model], state, tangents[:, :3])
+    directions = problem._geometry_directions(model, state, tangents[:, :3])
     for i in range(3):
         step = 1.0e-7 / max(np.abs(tangents[:, i]).max(), 1.0e-3)
 
@@ -723,23 +723,6 @@ def test_a_stage_reports_how_it_ended(rotating_ellipse) -> None:
     stuck = optimize(Constant(rotating_ellipse(4, 4, 17), max_mode=1), (1,))
     assert [s.stopped for s in stuck.stages] == ["no_step"]
     assert stuck.steps == []
-
-
-def test_a_run_holds_blas_on_its_threads_and_restores_the_pool(
-    rotating_ellipse,
-) -> None:
-    threads = lambda: [  # noqa: E731
-        lib["num_threads"] for lib in autodiff._BLAS.info() if lib["user_api"] == "blas"
-    ]
-    before, during = threads(), []
-    optimize(
-        Constant(rotating_ellipse(4, 4, 17), max_mode=1),
-        (1,),
-        log=lambda _line: during.append(threads()),
-    )
-    assert during
-    assert all(c == [autodiff._BLAS_THREADS] * len(before) for c in during)
-    assert threads() == before
 
 
 def test_a_solve_that_raises_counts_its_force_evaluations(

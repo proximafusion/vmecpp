@@ -1114,6 +1114,15 @@ Eigen::MatrixXd ForceProductsOnModels(
   return products;
 }
 
+void EvaluateOnModels(const std::vector<VmecModel *> &models,
+                      const Eigen::VectorXd &state, bool precondition) {
+  const int num_models = static_cast<int>(models.size());
+  RunOnWorkers(num_models, num_models, [&](int /*worker_id*/, int index) {
+    models[index]->SetState(state);
+    models[index]->Evaluate(/*iter1=*/2, /*iter2=*/2, precondition);
+  });
+}
+
 class BlockTridiagonalFactors {
  public:
   BlockTridiagonalFactors(std::vector<Eigen::MatrixXd> lu,
@@ -2225,5 +2234,9 @@ PYBIND11_MODULE(_vmecpp, m) {
 
   m.def("force_products_on_models", &ForceProductsOnModels, py::arg("models"),
         py::arg("vectors"), py::arg("exact"), py::arg("eps_rel"),
+        py::call_guard<py::gil_scoped_release>());
+
+  m.def("evaluate_on_models", &EvaluateOnModels, py::arg("models"),
+        py::arg("state"), py::arg("precondition"),
         py::call_guard<py::gil_scoped_release>());
 }  // NOLINT(readability/fn_size)

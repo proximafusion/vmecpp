@@ -37,7 +37,6 @@ dependencies = [
   "jax!=0.5.2", # To prevent a circular import bug in jax on arch Linux
   "jax!=0.5.1", # To prevent a circular import bug in jax on arch Linux
   "simsopt>=1.8.1",
-  "threadpoolctl",
 ]
 
 [project.scripts]
@@ -47,6 +46,7 @@ vmecpp = "vmecpp.__main__:main"
 [project.optional-dependencies]
 test = [
   "pytest",
+  "threadpoolctl",
 ]
 benchmark = [
   "pytest<9",

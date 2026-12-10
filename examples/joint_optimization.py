@@ -111,8 +111,15 @@ class _SimsoptEvaluator:
 
 
 def _init_worker(input_path: str, kwargs: dict[str, Any]) -> None:
-    os.environ["OMP_NUM_THREADS"] = "1"
     _WORKER[:] = [_SimsoptEvaluator(input_path, kwargs)]
+
+
+def _init_process(input_path: str, kwargs: dict[str, Any]) -> None:
+    """``_init_worker`` in a process of the pool, with BLAS on one thread."""
+    from threadpoolctl import threadpool_limits  # noqa: PLC0415
+
+    threadpool_limits(1, "blas")
+    _init_worker(input_path, kwargs)
 
 
 def _call_worker(payload: Any) -> tuple[np.ndarray, np.ndarray]:
@@ -278,7 +285,7 @@ def run_simsopt(
                 ProcessPoolExecutor(
                     workers,
                     mp_context=ctx,
-                    initializer=_init_worker,
+                    initializer=_init_process,
                     initargs=(input_path, kwargs),
                 )
             )
@@ -331,6 +338,8 @@ def run_simsopt(
 
 def run(name: str, workers: int, args: argparse.Namespace) -> list[str]:
     """Run one method on the rotating-ellipse problem and verify the final boundary."""
+    from threadpoolctl import threadpool_limits  # noqa: PLC0415
+
     vmec_input = rotating_ellipse(args.mpol, args.mpol, args.ns, args.nfp)
     vmec_input.pres_scale = args.pressure
     vmec_input.am = np.asarray([1.0, -1.0, 0.0])
@@ -347,13 +356,15 @@ def run(name: str, workers: int, args: argparse.Namespace) -> list[str]:
         boundary, lines = run_simsopt(problem, tuple(args.stages), workers)
     else:
         lines = []
-        result = optimize(
-            problem,
-            tuple(args.stages),
-            nested=name == "nested",
-            constraint_tolerance=args.constraint_tolerance,
-            log=lines.append,
-        )
+        # BLAS on one thread leaves the processors to the workers
+        with threadpool_limits(1, "blas"):
+            result = optimize(
+                problem,
+                tuple(args.stages),
+                nested=name == "nested",
+                constraint_tolerance=args.constraint_tolerance,
+                log=lines.append,
+            )
         costs = problem.costs
         lines.append(
             f"{name}: {len(result.steps)} steps, {costs.force_evaluations} force"

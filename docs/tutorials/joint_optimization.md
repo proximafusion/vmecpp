@@ -119,7 +119,7 @@ Residuals that are not finite at the first state raise a `ValueError`.
 
 ## Limitations
 
-- One `H` takes `3 * 6 * mpol * (ntor + 1)` Hessian products, about 1000 force evaluations at `ns` 51, `mpol` 7, or 2000 with differenced products. `workers` runs them on one model per thread.
+- One `H` takes `3 * 6 * mpol * (ntor + 1)` Hessian products, about 1000 force evaluations at `ns` 51, `mpol` 7, or 2000 with differenced products. `workers`, 1 by default, runs them and the state tangents on that many models, one per thread of the C++ core. The example runs each method with the BLAS of NumPy and SciPy on one thread, by `threadpool_limits(1, "blas")` of `threadpoolctl`. Without it, runs on 20 workers of an i9-12900H take three to five times as long, most of the difference in the assembly of `H`.
 - Slow modes next to the axis persist in VMEC's descent after the force tolerance is met. At `NESTED_TOLERANCE`, `|r|^2` of the nested baseline can differ from a cold run by 10%.
 - `dn` converges from states along a run. Far from force balance, such as the rotating ellipse with pressure, it does not, and VMEC's descent starts the run.
 - Where `H` is nearly singular, as at a start beyond an equilibrium limit, `dn` lies far outside its limit and the merit stays close to `|r|^2` until a step moves the boundary away.

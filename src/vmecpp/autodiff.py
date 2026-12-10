@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import collections
 import itertools
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -35,19 +34,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import scipy.linalg
-from threadpoolctl import ThreadpoolController
 
 from vmecpp import autodiff_wout, geometry
 from vmecpp.cpp import _vmecpp  # type: ignore
-
-_BLAS = ThreadpoolController()
-"""The BLAS libraries of NumPy and SciPy."""
-
-_BLAS_THREADS = 1
-"""BLAS threads of a joint optimization.
-
-Its matrices are small, and a pool of many threads slows each call on them down.
-"""
 
 _GEOMETRY_COEFFICIENTS = (
     "r_cc",
@@ -494,22 +483,6 @@ class _BlockTridiagonal:
                 solved[j] = x_j
             result[self.members[j]] = x_j
         return result
-
-
-def _map_on_models(function, models, items) -> list:
-    """``function(model, item)`` for every item on one thread per model."""
-    items = list(items)
-    if len(models) == 1:
-        return [function(models[0], item) for item in items]
-    results: list = [None] * len(items)
-
-    def run(position: int) -> None:
-        for index in range(position, len(items), len(models)):
-            results[index] = function(models[position], items[index])
-
-    with ThreadPoolExecutor(len(models)) as pool:
-        list(pool.map(run, range(len(models))))
-    return results
 
 
 @dataclass(frozen=True)

@@ -19,9 +19,7 @@ updates on the final stage.
 
 from __future__ import annotations
 
-import os
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -197,7 +195,7 @@ class JointProblem:
 
     vmec_input: Any
     max_mode: int = 3
-    workers: int = field(default_factory=lambda: os.cpu_count() or 1)
+    workers: int = 1
     exact_products: bool = bool(_vmecpp.VMECPP_ENABLE_ENZYME)
     costs: Costs = field(default_factory=Costs)
     lower: Any = None
@@ -248,8 +246,6 @@ class JointProblem:
         self._init_linear_maps()
         self._extra_models: list[Any] = []
         self._extra_states: list[bytes | None] = []
-        self._worker_pool: ThreadPoolExecutor | None = None
-        self._worker_pool_size = 0
         self._chip_cache: tuple[bytes, np.ndarray, np.ndarray] | None = None
         self._last: tuple[tuple[bytes, bytes], np.ndarray] | None = None
         self._residuals = jax.jit(self._flat_residuals)
@@ -393,36 +389,24 @@ class JointProblem:
             self.costs.solve_seconds += time.perf_counter() - start
         return model
 
-    def _pool(self, size: int) -> ThreadPoolExecutor:
-        if self._worker_pool is None or self._worker_pool_size < size:
-            if self._worker_pool is not None:
-                self._worker_pool.shutdown(wait=True)
-            self._worker_pool_size = max(self.workers, size)
-            self._worker_pool = ThreadPoolExecutor(self._worker_pool_size)
-        return self._worker_pool
-
     def _models_at(self, model, state, *, precondition: bool) -> list:
+        """``model`` and ``workers - 1`` further models, evaluated at ``state`` on one
+        C++ thread each."""
         needed = max(0, self.workers - 1)
         while len(self._extra_models) < needed:
             self._extra_models.append(self.create_model(self.boundary0))
             self._extra_states.append(None)
-        workers = [model, *self._extra_models[:needed]]
+        extra = self._extra_models[:needed]
         contiguous = np.ascontiguousarray(state)
         key = contiguous.tobytes() if precondition and self.exact_products else None
-
-        def at_state(index: int):
-            worker = workers[index]
-            if index > 0 and key is not None and self._extra_states[index - 1] == key:
-                return worker
-            worker.set_state(contiguous)
-            worker.evaluate(2, 2, precondition)
-            if index > 0:
-                self._extra_states[index - 1] = key
-            return worker
-
-        if len(workers) == 1:
-            return [at_state(0)]
-        return list(self._pool(len(workers)).map(at_state, range(len(workers))))
+        stale = [
+            worker
+            for worker, held in zip(extra, self._extra_states[:needed], strict=True)
+            if key is None or held != key
+        ]
+        _vmecpp.evaluate_on_models([model, *stale], contiguous, precondition)
+        self._extra_states[:needed] = [key] * needed
+        return [model, *extra]
 
     def _geometry(self, flat) -> geometry.Geometry:
         ns = self.ns
@@ -462,29 +446,22 @@ class JointProblem:
         state_key = contiguous.tobytes()
         if self._chip_cache is not None and self._chip_cache[0] == state_key:
             return self._chip_cache[1], self._chip_cache[2]
-        workers = self._models_at(model, contiguous, precondition=True)
-        phi = np.asarray(workers[0].get_geometry().toroidal_flux, dtype=float)
+        model.set_state(contiguous)
+        model.evaluate(2, 2, True)
+        phi = np.asarray(model.get_geometry().toroidal_flux, dtype=float)
         unit = self.vmec_input.signgs * 2.0 * np.pi / (self.ns - 1)
         scale = np.where(np.diff(phi) != 0.0, unit, 0.0)
         bars = [np.zeros(self.ns - 1), np.zeros(self.ns - 1)]
         bars[0][0::2], bars[1][1::2] = scale[0::2], scale[1::2]
         _, arrays, span = self.coefficient_map.shape
         shape = (arrays, self.ns, span // self.ns)
-
-        def vjp(pair: tuple[Any, np.ndarray]) -> np.ndarray:
-            return np.asarray(pair[0].chip_state_vjp(pair[1]), float).reshape(shape)
-
-        models = workers[:2] if len(workers) > 1 else [workers[0], workers[0]]
-        pairs = list(zip(models, bars, strict=True))
-        vjps = (
-            list(self._pool(2).map(vjp, pairs))
-            if len(workers) > 1
-            else [vjp(p) for p in pairs]
+        even, odd = (
+            np.asarray(model.chip_state_vjp(bar), float).reshape(shape) for bar in bars
         )
-        self._chip_cache = (state_key, vjps[0], vjps[1])
-        return vjps[0], vjps[1]
+        self._chip_cache = (state_key, even, odd)
+        return even, odd
 
-    def _geometry_directions(self, models, state, directions) -> np.ndarray:
+    def _geometry_directions(self, model, state, directions) -> np.ndarray:
         ns, count = self.ns, directions.shape[1]
         blocks, arrays, span = self.coefficient_map.shape
         parts = directions.reshape(arrays, span, count)
@@ -495,7 +472,7 @@ class JointProblem:
         result[:, 2 * ns :] = coeffs.transpose(2, 0, 1).reshape(count, -1)
         if self.vmec_input.ncurr != 0:
             if self.exact_products:
-                even_vjp, odd_vjp = self._chip_cotangents(models[0], state)
+                even_vjp, odd_vjp = self._chip_cotangents(model, state)
                 by_surface = parts.reshape(arrays, ns, span // ns, count)
                 even_sum = np.einsum("ajm,ajmk->jk", even_vjp, by_surface)
                 odd_sum = np.einsum("ajm,ajmk->jk", odd_vjp, by_surface)
@@ -504,12 +481,10 @@ class JointProblem:
                 steps[1::2] = odd_sum[1:-1:2] + odd_sum[2::2]
                 result[:, ns + 1 : 2 * ns] = np.cumsum(steps, axis=0).T
             else:
-                self._extra_states[: len(models) - 1] = [None] * (len(models) - 1)
-                result[:, ns : 2 * ns] = autodiff._map_on_models(
-                    lambda w, i: self._poloidal_flux_along(w, state, directions[:, i]),
-                    models,
-                    range(count),
-                )
+                result[:, ns : 2 * ns] = [
+                    self._poloidal_flux_along(model, state, directions[:, i])
+                    for i in range(count)
+                ]
         return result
 
     def _evaluation(self, raw: np.ndarray) -> Evaluation:
@@ -572,11 +547,7 @@ class JointProblem:
         """Evaluation and total derivatives along ``tangents`` for ``keys``."""
         start = time.perf_counter()
         state = np.ascontiguousarray(state)
-        need_fd = self.vmec_input.ncurr != 0 and not self.exact_products
-        models = (
-            self._models_at(model, state, precondition=False) if need_fd else [model]
-        )
-        directions = self._geometry_directions(models, state, tangents)
+        directions = self._geometry_directions(model, state, tangents)
         model.set_state(state)
         model.evaluate(2, 2, False)
         flat = self._flat_geometry(model)
@@ -586,18 +557,17 @@ class JointProblem:
             b_dirs[(i, *key)] = 1.0
         values = self._values(flat, boundary)
         wide = jnp.asarray(boundary)
-
-        def linearized(first: int) -> np.ndarray:
+        rows = []
+        for first in range(0, len(keys), _TANGENT_CHUNK):
             chunk = range(first, min(first + _TANGENT_CHUNK, len(keys)))
             pad = _TANGENT_CHUNK - len(chunk)
             d_pad = np.pad(directions[chunk], [(0, pad), (0, 0)])
             b_pad = np.pad(b_dirs[chunk], [(0, pad), (0, 0), (0, 0), (0, 0)])
-            return np.asarray(
-                self._linearized(flat, wide, jnp.asarray(d_pad), jnp.asarray(b_pad))
-            )[: len(chunk)]
-
-        firsts = range(0, len(keys), _TANGENT_CHUNK)
-        rows = list(self._pool(min(self.workers, len(firsts))).map(linearized, firsts))
+            rows.append(
+                np.asarray(
+                    self._linearized(flat, wide, jnp.asarray(d_pad), jnp.asarray(b_pad))
+                )[: len(chunk)]
+            )
         self.costs.objective_seconds += time.perf_counter() - start
         return self._evaluation(values), np.vstack(rows).T
 
@@ -632,7 +602,7 @@ class JointProblem:
             normal[:] = np.nan
         change = np.full_like(values, np.nan)
         if np.all(np.isfinite(normal)):
-            direction = self._geometry_directions([model], state, normal[:, None])[0]
+            direction = self._geometry_directions(model, state, normal[:, None])[0]
             change = np.asarray(
                 self._along(flat, jnp.asarray(full), jnp.asarray(direction))
             )
@@ -1234,7 +1204,6 @@ def _run_stage(
     return end
 
 
-@autodiff._BLAS.wrap(limits=autodiff._BLAS_THREADS, user_api="blas")
 def optimize(
     problem: JointProblem,
     stages=(1, 2, 3),
