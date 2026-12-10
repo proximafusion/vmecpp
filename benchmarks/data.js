@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796929785108,
+  "lastUpdate": 1796930575328,
   "repoUrl": "https://github.com/proximafusion/vmecpp",
   "entries": {
     "Benchmark": [
@@ -28599,6 +28599,86 @@ window.BENCHMARK_DATA = {
           {
             "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
             "value": 0.17794588900000008,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "machineelv@gmail.com",
+            "name": "CharlesCNorton",
+            "username": "CharlesCNorton"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "f760f99a5e1eb59711133ee4307fc08b7bf5d02e",
+          "message": "Reset the time step when a VmecModel refines to the next resolution (#1082)\n\n* Reset the time step when a VmecModel refines to the next resolution\n\n* Compare the residual trace of the refined model with the run's exactly",
+          "timestamp": "2026-12-10T18:31:34Z",
+          "tree_id": "d7b3f7db0b158bd4bba9a31c30abf595b130259f",
+          "url": "https://github.com/proximafusion/vmecpp/commit/f760f99a5e1eb59711133ee4307fc08b7bf5d02e"
+        },
+        "date": 1796930569886,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_cli_startup",
+            "value": 1.0201014048000048,
+            "range": "stddev: 0.009633434222779508",
+            "unit": "seconds",
+            "extra": "rounds: 5"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_w7x",
+            "value": 2.1964548366666463,
+            "range": "stddev: 0.029551022419893852",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma",
+            "value": 0.8933487786666584,
+            "range": "stddev: 0.001504776364443462",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma_6x8",
+            "value": 1.3368506986666564,
+            "range": "stddev: 0.01963168390697692",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_response_table_from_coils",
+            "value": 0.5606306566666603,
+            "range": "stddev: 0.029457509340197988",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_free_boundary",
+            "value": 5.884815146000013,
+            "range": "stddev: 0.017894205661754137",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_adjoint_gradient",
+            "value": 1.9864032170000314,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
+            "value": 0.3135707849999676,
             "range": "stddev: 0",
             "unit": "seconds",
             "extra": "rounds: 1"
