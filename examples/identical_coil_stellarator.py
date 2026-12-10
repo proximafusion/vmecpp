@@ -17,57 +17,63 @@ NFP = 3
 # Every coil is one 3D shape placed by rigid rotations and translations. At the angle t
 # around the loop the conductor lies at u(t) axis + v(t) (normal x axis) + w(t) normal
 # in m from the centre. U_COS, U_SIN, V_COS, V_SIN, W_COS and W_SIN hold the Fourier
-# coefficients of u, v and w for m = 1..2.
+# coefficients of u, v and w for m = 1..3.
 U_COS = (
-    0.855832359,
-    -0.096591090,
+    1.335734595,
+    -0.147137317,
+    0.016205431,
 )
 U_SIN = (
-    -0.048001912,
-    0.012846178,
+    -0.074687004,
+    0.002663261,
+    0.039916400,
 )
 V_COS = (
-    0.350897602,
-    0.172747852,
+    0.565492145,
+    0.338114327,
+    0.000978301,
 )
 V_SIN = (
-    0.952965693,
-    0.033207032,
+    1.470278751,
+    0.037686810,
+    -0.046587411,
 )
 W_COS = (
-    -0.513993896,
-    -0.119218588,
+    -0.787191633,
+    -0.178796677,
+    -0.029561946,
 )
 W_SIN = (
-    -0.213986841,
-    0.270136817,
+    -0.301285755,
+    0.404087937,
+    -0.015197378,
 )
 CURRENT = 1.0e6  # coil current magnitude in A
 # Centres in m of the 4 coils in the first half of a field period.
 CENTRES = np.array(
     [
-        [3.578579336907, 0.288757574126, 0.280303841533],
-        [3.159138344421, 1.110390400579, 0.542325902898],
-        [2.427034808673, 1.557022679560, 0.457950887477],
-        [1.592993373894, 2.002106743343, 0.077088243930],
+        [5.432718061111, 0.446888454214, 0.407015163648],
+        [4.776097137150, 1.663485807901, 0.812332972535],
+        [3.699259372706, 2.380260808357, 0.691396682956],
+        [2.466749491866, 3.090229710045, 0.119978225030],
     ]
 )
 # Unit normals of the same coils.
 NORMALS = np.array(
     [
-        [-0.109757856378, 0.664001480036, 0.739631832383],
-        [-0.826086260552, 0.429087808132, 0.365328814959],
-        [-0.982965716917, 0.183337928705, 0.012868693170],
-        [-0.986637966828, 0.043928388763, -0.156894292674],
+        [-0.110642508673, 0.648408816410, 0.753209295001],
+        [-0.826378666998, 0.435161437151, 0.357397289228],
+        [-0.983034781815, 0.183169032106, 0.009577234432],
+        [-0.985275027919, 0.041465375773, -0.165872667948],
     ]
 )
 # Unit vectors in the planes of the same coils along which t = 0.
 AXES = np.array(
     [
-        [0.655553043048, 0.607698333045, -0.448277752922],
-        [0.392764039677, 0.903262465485, -0.172781155172],
-        [0.183155576896, 0.971365457444, 0.151337975195],
-        [-0.021613351264, 0.919168114334, 0.393271967776],
+        [0.645391334241, 0.623203407148, -0.441687150601],
+        [0.395792317765, 0.900315428610, -0.181054053265],
+        [0.182857345912, 0.974602460356, 0.129279678657],
+        [-0.028079871399, 0.917730382084, 0.396210129379],
     ]
 )
 PRESSURES = (8000.0, 16000.0, 24000.0)  # p_0 in Pa of the profile p_0 (1 - s)
@@ -94,7 +100,7 @@ class Interior:
 
 
 DESIGN = Interior(
-    nfp=NFP, axis=(3.42, 3.54), planes=48, offset=0.0790306, mpol=12, ntor=20
+    nfp=NFP, axis=(5.24, 5.36), planes=48, offset=0.141628, mpol=12, ntor=20
 )
 # W7-X in the standard configuration. Its boundary lies inside the 5/5 islands.
 W7X = Interior(nfp=5, axis=(5.90, 6.00), planes=48, offset=0.22, mpol=12, ntor=12)
@@ -590,7 +596,7 @@ def main():
         f"{len(every)} coils of semi-axes {U_COS[0]:.3f} m and {V_SIN[0]:.3f} m: "
         "magnetic axis through R = "
         f"{k['r_axis']:.5f} m on the midplane of phi = 0 with iota "
-        f"{k['iota_axis']:.4f} on it, boundary traced from 7.90306 cm outboard "
+        f"{k['iota_axis']:.4f} on it, boundary traced from 14.1628 cm outboard "
         f"of it with iota {abs(k['iota_surface']):.4f}, fitted within "
         f"{k['misfit']:.1e} m"
     )
