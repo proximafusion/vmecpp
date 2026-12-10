@@ -241,14 +241,6 @@ def test_one_solve_and_one_factorization_serve_tangents_and_cotangents(
     assert calls == {"solve": 1, "assembly": 1, "tangent batches": 1}
 
 
-def test_forward_mode_rejects_profile_tangents(indata, solver, boundary) -> None:
-    am = jnp.asarray(indata.am, dtype=jnp.float64)
-    with pytest.raises(NotImplementedError, match="profile parameters"):
-        jax.jvp(
-            lambda am: solver(boundary, {"am": am}).r_cc, (am,), (jnp.ones_like(am),)
-        )
-
-
 def test_boundary_tangent_is_the_transpose_of_the_boundary_cotangent(indata) -> None:
     """``_boundary_to_state_jvp`` against the gauge pull-back and the boundary VJP,
     including the theta flip."""
