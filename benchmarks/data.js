@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796925419505,
+  "lastUpdate": 1796926122966,
   "repoUrl": "https://github.com/proximafusion/vmecpp",
   "entries": {
     "Benchmark": [
@@ -28359,6 +28359,86 @@ window.BENCHMARK_DATA = {
           {
             "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
             "value": 0.289166114000011,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "166746189+jurasic-pf@users.noreply.github.com",
+            "name": "Philipp Jurašić",
+            "username": "jurasic-pf"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0dceead4721ee6aec20395d7c3f683fc408984cc",
+          "message": "Differentiate a VMEC++ solve in forward mode with respect to the profiles (#1110)\n\nVmecModel.profile_jvp, the transpose of profile_vjp, gives the force and\npoloidal flux tangents along the half-grid pressure, iota and current tangents\nfrom one Enzyme forward pass, so jax.jvp and jax.jacfwd cover the power-series\nprofile parameters and phiedge. Both profile kernels duplicate the geometry\nwith a zero shadow: with a constant geometry Enzyme read uninitialized shadow\nmemory.",
+          "timestamp": "2026-12-10T18:56:34+01:00",
+          "tree_id": "aeb26307956a8a412620a370097d5f994b4e8239",
+          "url": "https://github.com/proximafusion/vmecpp/commit/0dceead4721ee6aec20395d7c3f683fc408984cc"
+        },
+        "date": 1796926114397,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_cli_startup",
+            "value": 0.9579153777999977,
+            "range": "stddev: 0.017209151539052347",
+            "unit": "seconds",
+            "extra": "rounds: 5"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_w7x",
+            "value": 2.157209446666684,
+            "range": "stddev: 0.015007893547321191",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma",
+            "value": 0.892399902666663,
+            "range": "stddev: 0.00231384236374486",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma_6x8",
+            "value": 1.360870977666669,
+            "range": "stddev: 0.038573174166112605",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_response_table_from_coils",
+            "value": 0.5427397503333206,
+            "range": "stddev: 0.0032529605802388995",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_free_boundary",
+            "value": 5.776939074666681,
+            "range": "stddev: 0.022521919083134535",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_adjoint_gradient",
+            "value": 2.009941141000013,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
+            "value": 0.31263326800001323,
             "range": "stddev: 0",
             "unit": "seconds",
             "extra": "rounds: 1"
