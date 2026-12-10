@@ -21,7 +21,7 @@ differentiable parameter is one dense array with rows ``rbc`` and ``zbs`` and
 shape ``(2, mpol, 2 * ntor + 1)``. This first solver wrapper deliberately
 supports the stellarator-symmetric fixed-boundary case. The geometry API
 itself already supports asymmetric snapshots. Power-series profile parameters
-are differentiable as well; free-boundary parameters are not.
+and ``phiedge`` are differentiable as well; free-boundary parameters are not.
 """
 
 from __future__ import annotations
@@ -899,9 +899,9 @@ _solve_tangent_p = jax_core.Primitive("vmecpp_solve_tangent")
 def _solve_tangent(*operands, rule, batch_ndim, profile_tangent):
     if profile_tangent:
         error_message = (
-            "Forward-mode derivatives of a VMEC++ solve with respect to profile "
-            "parameters are not supported; use reverse mode (jax.grad, jax.vjp, "
-            "jax.jacrev)"
+            "Forward-mode derivatives of a VMEC++ solve with respect to the profile "
+            "parameters and phiedge are not supported; use reverse mode (jax.grad, "
+            "jax.vjp, jax.jacrev)"
         )
         raise NotImplementedError(error_message)
     value, *leaves, _, value_dot, _ = operands
@@ -992,7 +992,7 @@ class DifferentiableVmec:
 
     The exact VJP covers the boundary coefficients and the power-series profile
     parameters passed as ``profiles`` (see
-    :data:`autodiff_wout.PROFILE_PARAMETERS`).
+    :data:`autodiff_wout.PROFILE_PARAMETERS`) and ``phiedge``.
     """
 
     vmec_input: Any
@@ -1224,7 +1224,17 @@ class DifferentiableVmec:
         # the solve sees the coefficients; its VJP is taken with respect to the
         # half-grid profiles, from which JAX differentiates the coefficients
         values = jax.lax.stop_gradient(profiles)
-        half = autodiff_wout.half_grid_profiles(self.vmec_input, ns, profiles)
+        half = autodiff_wout.half_grid_profiles(
+            self.vmec_input,
+            ns,
+            {name: value for name, value in profiles.items() if name != "phiedge"},
+        )
+        # The equilibrium at (c phiedge, c^2 p, iota, c I) is the one at
+        # (phiedge, p, iota, I) with both fluxes scaled by c.
+        ratio = jnp.ones(())
+        if "phiedge" in profiles:
+            ratio = profiles["phiedge"] / values["phiedge"]
+            half = half * jnp.stack([ratio**-2, jnp.ones(()), 1.0 / ratio])[:, None]
         output_spec = jax.ShapeDtypeStruct(self.output_shape, boundary.dtype)
 
         def forward_callback(value, values):
@@ -1270,7 +1280,7 @@ class DifferentiableVmec:
         mpol = self.vmec_input.mpol
         ntor = self.vmec_input.ntor
         modes = ns * mpol * (ntor + 1)
-        arrays = [flat[:ns], flat[ns : 2 * ns]]
+        arrays = [ratio * flat[:ns], ratio * flat[ns : 2 * ns]]
         offset = 2 * ns
         for _ in _GEOMETRY_COEFFICIENTS:
             arrays.append(flat[offset : offset + modes].reshape(ns, mpol, ntor + 1))
@@ -1294,8 +1304,8 @@ def make_solver(vmec_input) -> DifferentiableVmec:
     Forward execution, the JVP and the VJP all invoke VMEC++ in memory. The
     derivatives are available only in an Enzyme-enabled build, because they
     require the exact force Jacobian. No finite-difference derivative is used.
-    Forward mode covers the boundary; the profile parameters are differentiated in
-    reverse mode only.
+    Forward mode covers the boundary; the profile parameters and ``phiedge`` are
+    differentiated in reverse mode only.
     """
     if not _vmecpp.VMECPP_ENABLE_ENZYME:
         error_message = (

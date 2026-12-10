@@ -2,8 +2,8 @@
 # <info@proximafusion.com>
 #
 # SPDX-License-Identifier: MIT
-"""Gradients with respect to the power-series profile parameters, against central
-differences of re-solved equilibria."""
+"""Gradients with respect to the power-series profile parameters and phiedge, against
+central differences of re-solved equilibria."""
 
 from pathlib import Path
 
@@ -91,7 +91,16 @@ def _check_gradient(objective, parameters: dict) -> None:
 @requires_enzyme
 @pytest.mark.parametrize(
     ("ncurr", "name"),
-    [(0, "am"), (0, "pres_scale"), (0, "ai"), (1, "am"), (1, "ac"), (1, "curtor")],
+    [
+        (0, "am"),
+        (0, "pres_scale"),
+        (0, "ai"),
+        (0, "phiedge"),
+        (1, "am"),
+        (1, "ac"),
+        (1, "curtor"),
+        (1, "phiedge"),
+    ],
 )
 def test_solver_gradient(ncurr: int, name: str) -> None:
     indata = _cth_like(ncurr)
@@ -111,6 +120,7 @@ def test_run_gradient(ncurr: int) -> None:
     """Through vmecpp.run and the output stage, including the echoed coefficients."""
     indata = _cth_like(ncurr)
     names = ("am", "pres_scale", "ai") if ncurr == 0 else ("am", "ac", "curtor")
+    names = (*names, "phiedge")
 
     def objective(parameters):
         wout = vmecpp.run(indata.model_copy(update=parameters), verbose=False).wout
@@ -118,6 +128,16 @@ def test_run_gradient(ncurr: int) -> None:
 
     parameters = {name: jnp.asarray(getattr(indata, name), float) for name in names}
     _check_gradient(objective, parameters)
+
+
+@requires_enzyme
+def test_forward_mode_rejects_a_phiedge_tangent() -> None:
+    indata = _cth_like(1)
+    solver = autodiff.make_solver(indata)
+    boundary = jnp.stack([jnp.asarray(indata.rbc), jnp.asarray(indata.zbs)])
+    phiedge = jnp.asarray(indata.phiedge, float)
+    with pytest.raises(NotImplementedError, match="profile parameters"):
+        jax.jvp(lambda p: solver(boundary, {"phiedge": p}).r_cc, (phiedge,), (1.0,))
 
 
 @requires_enzyme
