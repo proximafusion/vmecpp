@@ -153,6 +153,12 @@ def test_block_lu_solves_the_assembled_system() -> None:
         np.testing.assert_allclose(
             unfactorized.matvec(multi_solution[:, col]), multi_rhs[:, col], atol=1.0e-9
         )
+    untransposed = autodiff._assemble_block_tridiagonal(model, solved, transposed=False)
+    multi_solution = matrix.solve_transposed(multi_rhs)
+    for col in range(multi_rhs.shape[1]):
+        np.testing.assert_allclose(
+            untransposed.matvec(multi_solution[:, col]), multi_rhs[:, col], atol=1.0e-9
+        )
 
 
 def test_gradient_matches_finite_differences_of_resolved_equilibria() -> None:

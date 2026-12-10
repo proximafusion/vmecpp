@@ -6,6 +6,8 @@ on:
 
   pull_request:
 
+  merge_group:
+
   release:
     types: [published]
 
@@ -39,7 +41,7 @@ jobs:
       # Pull requests build one CPython per platform; releases and manual runs
       # build them all.
       - name: Select the CPython versions to build
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         run: echo "CIBW_BUILD=cp312-*" >> "$GITHUB_ENV"
       # Compiler cache shared by the runs and by the CPython versions of a run.
       - name: Cache the compiler outputs
@@ -116,7 +118,7 @@ jobs:
       fail-fast: false
       matrix:
         # Pull requests build only the CPython 3.12 wheels, which ubuntu:24.04 uses.
-        distro: ${{ fromJSON(github.event_name == 'pull_request'
+        distro: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group')
           && '["ubuntu:24.04"]'
           || '["ubuntu:24.04", "ubuntu:22.04", "archlinux/archlinux", "debian:12", "fedora:41"]') }}
         runner: [ubuntu-24.04]

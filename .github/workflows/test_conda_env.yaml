@@ -2,6 +2,7 @@ name: Test conda forge env creation
 
 on:
   pull_request:
+  merge_group:
   push:
     branches:
       - main

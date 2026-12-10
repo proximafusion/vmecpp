@@ -2905,7 +2905,7 @@ def _run_traced(
     shape = np.shape(vmec_input.rbc)
     profiles = {
         name: getattr(vmec_input, name)
-        for name in autodiff_wout.PROFILE_PARAMETERS
+        for name in (*autodiff_wout.PROFILE_PARAMETERS, "phiedge")
         if isinstance(getattr(vmec_input, name), jax.core.Tracer)
     }
     # concrete placeholders; the forward solve receives the traced values
@@ -2927,7 +2927,11 @@ def _run_traced(
         extra = jax.lax.stop_gradient(extra)
         mass_half, iotas, buco = jax.numpy.split(extra[:-1], 3)
         # the solver's profiles, with the derivative of their parameterization
-        half = autodiff_wout.half_grid_profiles(template, solver.ns, profiles)
+        half = autodiff_wout.half_grid_profiles(
+            template,
+            solver.ns,
+            {name: value for name, value in profiles.items() if name != "phiedge"},
+        )
         half = half - jax.lax.stop_gradient(half)
         mass_half, iotas, buco = (
             mass_half + half[0],
@@ -2969,7 +2973,10 @@ def _run_traced(
             fields = {**forward["wout_fields"], **echoes}
             others = forward["tables"]
         quantities = autodiff_wout.wout_quantities(
-            geometry, template, mass_half=mass_half, **profile
+            geometry,
+            template.model_copy(update={"phiedge": vmec_input.phiedge}),
+            mass_half=mass_half,
+            **profile,
         )
     wout = VmecWOut.model_construct(**{**fields, **quantities})
     return VmecOutput.model_construct(input=vmec_input, wout=wout, **others)
@@ -3195,7 +3202,7 @@ def run(
     """
     input = VmecInput.model_validate(input)
 
-    traceable = ("rbc", "zbs", *autodiff_wout.PROFILE_PARAMETERS)
+    traceable = ("rbc", "zbs", "phiedge", *autodiff_wout.PROFILE_PARAMETERS)
     if any(isinstance(getattr(input, name), jax.core.Tracer) for name in traceable):
         return _run_traced(
             input,
