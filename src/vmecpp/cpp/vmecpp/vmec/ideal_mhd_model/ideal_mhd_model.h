@@ -292,6 +292,23 @@ class IdealMhdModel {
                   const double* chip_bar, double* m_presH_bar,
                   double* m_chipH_bar, double* m_currH_bar);
 
+  // The transpose of profileVjp: the decomposed-force tangent, in
+  // m_decomposed_out, and the half-grid chi' tangent, in m_chip_dot, along the
+  // tangents of presH, chipH and currH at fixed geometry.
+  void profileJvp(const double* geomP, int geom_stride, const double* presH_dot,
+                  const double* chipH_dot, const double* currH_dot,
+                  FourierForces& m_physical_f, FourierForces& m_decomposed_out,
+                  double* m_chip_dot);
+
+  // Writes the force-density tangent of surfaces [s0, s1), blocks of nForce
+  // entries, into the force members.
+  void scatterForceDensityTangent(const double* dforce, int s0, int s1,
+                                  int nForce);
+
+  // forcesToFourier and the preconditioner decomposition of a force tangent.
+  void decomposeForceTangent(FourierForces& m_physical_f,
+                             FourierForces& m_decomposed, bool fix_m1_gauge);
+
   // Transposes of the spectral transforms, for the transposed exact Hessian.
   // dft_ForcesToFourierTranspose: (forcesToFourier)^T, decomposed-force coeff
   // cotangent -> real-space force-density member cotangents (armn_e ..
