@@ -73,6 +73,25 @@ print(f"Iterations completed: {output.wout.itfsq}")
 # You can plot flux surfaces or inspect magnetic axis positions to see where the solve stalled
 ```
 
+### Failures Under JAX Transformations
+
+`vmecpp.run(..., raise_on_failure=False)` returns NaN in every traced field of the output, and NaN derivatives, when the solve does not converge. Test for it with `jnp.isnan`, which works under `jax.jit`:
+
+```python
+import jax
+import jax.numpy as jnp
+
+jax.config.update("jax_enable_x64", True)
+
+@jax.jit
+def objective(boundary):
+    candidate = vmec_input.model_copy(update={"rbc": boundary[0], "zbs": boundary[1]})
+    aspect = vmecpp.run(candidate, raise_on_failure=False, verbose=False).wout.aspect
+    return jnp.where(jnp.isnan(aspect), 1.0e6, aspect)
+```
+
+A zero cotangent or tangent stays zero for a failed solve, so the gradient of the fallback branch is finite. `autodiff.make_solver(vmec_input, raise_on_failure=False)` behaves alike. `raise_on_failure=False` uses the differentiable fixed-boundary solver, so C++ tables and diagnostics are unavailable. Input-validation errors still raise.
+
 ---
 
 ## 2. Free-Boundary Divergence on Shaped Boundaries
