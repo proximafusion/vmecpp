@@ -1010,6 +1010,7 @@ class DifferentiableVmec:
     """
 
     vmec_input: Any
+    raise_on_failure: bool = True
     _solver_id: int = field(
         default_factory=lambda: next(_SOLVER_IDS),
         init=False,
@@ -1115,11 +1116,34 @@ class DifferentiableVmec:
         model.set_state(np.ascontiguousarray(state))
         return model
 
+    def _failure_fill(
+        self, boundary: np.ndarray, profiles: dict, rows: np.ndarray
+    ) -> np.ndarray | None:
+        """NaN for each row of a failed solve that is not zero, zero for the others.
+
+        A zero row stays zero, so the unused branch of a conditional does not turn the
+        gradient of the used one into NaN. ``None`` if the solve did not fail.
+        """
+        solve = self._cached(boundary, profiles)
+        if solve is None or "failure" not in solve:
+            return None
+        return np.where(np.any(rows != 0, axis=-1), np.nan, 0.0)
+
     def _backward_callback(
         self, boundary: np.ndarray, geometry_bars: np.ndarray, profiles=None
     ) -> tuple[np.ndarray, np.ndarray]:
         """The boundary and profile cotangents of each row of ``geometry_bars``."""
         profiles = profiles or {}
+        fill = self._failure_fill(boundary, profiles, geometry_bars)
+        if fill is not None:
+            return (
+                np.broadcast_to(
+                    fill[:, None, None, None], (len(fill), *self.parameter_shape)
+                ).copy(),
+                np.broadcast_to(
+                    fill[:, None, None], (len(fill), 3, self.ns - 1)
+                ).copy(),
+            )
         model = self._solved_model(boundary, profiles)
         solve = self._solve_for_vjp(boundary, profiles)
         # One factorization is held at a time: another point's is released before
@@ -1150,6 +1174,11 @@ class DifferentiableVmec:
         half_dots = (
             rows[:, size:].reshape(-1, 3, self.ns - 1) if with_profiles else None
         )
+        fill = self._failure_fill(boundary, profiles, rows)
+        if fill is not None:
+            return np.broadcast_to(
+                fill[:, None], (len(fill), *self.output_shape)
+            ).copy()
         model = self._solved_model(boundary, profiles)
         solve = self._solve_for_vjp(boundary, profiles)
         for other in _FORWARD_SOLVES.values():
@@ -1283,8 +1312,19 @@ class DifferentiableVmec:
         output_spec = jax.ShapeDtypeStruct(self.output_shape, boundary.dtype)
 
         def forward_callback(value, values):
-            flat = self._forward_callback(np.asarray(value), _concrete(values))
-            return flat.astype(np.asarray(value).dtype, copy=False)
+            point, concrete = np.asarray(value), _concrete(values)
+            try:
+                solve = self._cached(point, concrete)
+                if solve is not None and "failure" in solve:
+                    raise solve["failure"]
+                flat = self._forward_callback(point, concrete)
+            except RuntimeError as failure:
+                if self.raise_on_failure:
+                    raise
+                # the derivatives of the failed solve are NaN as well
+                self._remember(point, concrete, {"failure": failure})
+                return np.full(self.output_shape, np.nan, point.dtype)
+            return flat.astype(point.dtype, copy=False)
 
         def forward(value, values):
             return jax.pure_callback(
@@ -1333,7 +1373,7 @@ class DifferentiableVmec:
         return geometry.Geometry(*arrays, nfp=self.vmec_input.nfp), flat[offset:]
 
 
-def make_solver(vmec_input) -> DifferentiableVmec:
+def make_solver(vmec_input, *, raise_on_failure: bool = True) -> DifferentiableVmec:
     """Return a JAX-compatible callable that runs VMEC++ for vmec_input.
 
     Example:
@@ -1349,6 +1389,10 @@ def make_solver(vmec_input) -> DifferentiableVmec:
     Forward execution, the JVP and the VJP all invoke VMEC++ in memory. The
     derivatives are available only in an Enzyme-enabled build, because they
     require the exact force Jacobian. No finite-difference derivative is used.
+
+    A solve that fails raises ``RuntimeError``. With ``raise_on_failure=False`` it
+    returns NaN geometry and NaN derivatives instead, except for zero cotangents
+    and tangents, which stay zero; branch on ``jnp.isnan`` of the result.
     """
     if not _vmecpp.VMECPP_ENABLE_ENZYME:
         error_message = (
@@ -1357,7 +1401,7 @@ def make_solver(vmec_input) -> DifferentiableVmec:
             "No finite-difference derivative is used."
         )
         raise RuntimeError(error_message)
-    return DifferentiableVmec(vmec_input)
+    return DifferentiableVmec(vmec_input, raise_on_failure=raise_on_failure)
 
 
 @dataclass(frozen=True)
@@ -1431,7 +1475,7 @@ class _RunSolver(DifferentiableVmec):
         """The C++ outputs of this solver's latest forward solve, if it has run."""
         for (solver_id, _), solve in reversed(_FORWARD_SOLVES.items()):
             if solver_id == self._solver_id:
-                return solve
+                return None if "failure" in solve else solve
         return None
 
 
