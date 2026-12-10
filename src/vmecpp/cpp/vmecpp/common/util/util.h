@@ -8,6 +8,7 @@
 #include <Eigen/Dense>  // VectorXd, Matrix
 #include <cassert>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,10 +46,11 @@ using RowMatrixXd =
 // Every thread of the team must call this with the same arguments. The barrier
 // that ends the fold publishes `m_total`, so no further barrier is needed
 // before reading it.
-inline void SumOverThreads(const double *contribution, int width, int thread_id,
-                           int num_threads, double *m_slots, double *m_total) {
-  double *row = m_slots + thread_id * width;
-  for (int i = 0; i < width; ++i) {
+inline void SumOverThreads(const double *contribution, std::size_t width,
+                           int thread_id, int num_threads, double *m_slots,
+                           double *m_total) {
+  double *row = m_slots + static_cast<std::size_t>(thread_id) * width;
+  for (std::size_t i = 0; i < width; ++i) {
     row[i] = contribution[i];
   }
 #ifdef _OPENMP
@@ -56,12 +58,12 @@ inline void SumOverThreads(const double *contribution, int width, int thread_id,
 #pragma omp single
 #endif  // _OPENMP
   {
-    for (int i = 0; i < width; ++i) {
+    for (std::size_t i = 0; i < width; ++i) {
       m_total[i] = 0.0;
     }
     for (int t = 0; t < num_threads; ++t) {
-      const double *slot = m_slots + t * width;
-      for (int i = 0; i < width; ++i) {
+      const double *slot = m_slots + static_cast<std::size_t>(t) * width;
+      for (std::size_t i = 0; i < width; ++i) {
         m_total[i] += slot[i];
       }
     }

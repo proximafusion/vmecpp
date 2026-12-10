@@ -6,6 +6,7 @@
 #define VMECPP_VMEC_HANDOVER_STORAGE_HANDOVER_STORAGE_H_
 
 #include <Eigen/Dense>
+#include <array>
 #include <cstddef>
 #include <span>
 #include <vector>
@@ -103,6 +104,9 @@ class HandoverStorage {
   // One row per thread for SumOverThreads, wide enough for the widest sum of
   // the radial team.
   RowMatrixXd thread_reduce_slots;
+  // Shared totals destination for SumOverThreads so fused reductions do not
+  // alias FlowControl residual vectors across early exits or restarts.
+  std::array<double, 3> thread_reduce_totals{};
 
   // Inter-thread handover storage: RowMatrixXd [num_threads, mnsize]
   // _i arrays: inside boundary, _o arrays: outside boundary
