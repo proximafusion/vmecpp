@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796924316032,
+  "lastUpdate": 1796925046118,
   "repoUrl": "https://github.com/proximafusion/vmecpp",
   "entries": {
     "Benchmark": [
@@ -28279,6 +28279,86 @@ window.BENCHMARK_DATA = {
           {
             "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
             "value": 0.4818034909999369,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "166746189+jurasic-pf@users.noreply.github.com",
+            "name": "Philipp Jurašić",
+            "username": "jurasic-pf"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "450c7eef05d78e1d4cb59aeb15b9959642991bc6",
+          "message": "Make profile_vjp independent of uninitialized shadow memory (#1109)\n\nExactForceDensityProfileVjp held the geometry constant, and Enzyme's reverse\npass then read uninitialized shadow memory: the profile cotangents depended on\nearlier calls and were not linear in the force cotangent. The geometry is now\nduplicated with a discarded cotangent.",
+          "timestamp": "2026-12-10T18:24:58+01:00",
+          "tree_id": "89bfe23eec6e20fabb8ebbe496bcba9a764f1e7f",
+          "url": "https://github.com/proximafusion/vmecpp/commit/450c7eef05d78e1d4cb59aeb15b9959642991bc6"
+        },
+        "date": 1796925040497,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_cli_startup",
+            "value": 1.1287668701999904,
+            "range": "stddev: 0.016630767585469743",
+            "unit": "seconds",
+            "extra": "rounds: 5"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_w7x",
+            "value": 2.869326021000006,
+            "range": "stddev: 0.023780385113460135",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma",
+            "value": 1.1324219559999922,
+            "range": "stddev: 0.0011061677319326602",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma_6x8",
+            "value": 1.9503347863333147,
+            "range": "stddev: 0.060653630470867186",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_response_table_from_coils",
+            "value": 0.652972587000003,
+            "range": "stddev: 0.0037488739325204187",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_free_boundary",
+            "value": 6.914455222666675,
+            "range": "stddev: 0.01725303885026453",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_adjoint_gradient",
+            "value": 1.9837758049999934,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
+            "value": 0.289166114000011,
             "range": "stddev: 0",
             "unit": "seconds",
             "extra": "rounds: 1"
