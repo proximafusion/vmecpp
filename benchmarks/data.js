@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796930899154,
+  "lastUpdate": 1796940244472,
   "repoUrl": "https://github.com/proximafusion/vmecpp",
   "entries": {
     "Benchmark": [
@@ -28679,6 +28679,86 @@ window.BENCHMARK_DATA = {
           {
             "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
             "value": 0.3135707849999676,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "166746189+jurasic-pf@users.noreply.github.com",
+            "name": "Philipp Jurašić",
+            "username": "jurasic-pf"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "70e9b8bf5fd6bda836c89c012bc06a465be32e80",
+          "message": "Return NaN from failed autodiff solves instead of raising (#1017)\n\nAdd raise_on_failure=False to vmecpp.run and autodiff.make_solver. A solve that fails to converge returns NaN outputs, tangents and cotangents, so jax.jit and jax.vmap code can test for it with jnp.isnan. Zero tangents and cotangents stay zero, so the unused branch of a conditional leaves the gradient finite.",
+          "timestamp": "2026-12-10T22:59:24+01:00",
+          "tree_id": "45c137a13c47490f2589fab28b171fa9b86abab3",
+          "url": "https://github.com/proximafusion/vmecpp/commit/70e9b8bf5fd6bda836c89c012bc06a465be32e80"
+        },
+        "date": 1796940238555,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_cli_startup",
+            "value": 0.7845120520000023,
+            "range": "stddev: 0.03911531833851389",
+            "unit": "seconds",
+            "extra": "rounds: 5"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_w7x",
+            "value": 1.5993166116666846,
+            "range": "stddev: 0.020757383836405085",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma",
+            "value": 0.6086539903333232,
+            "range": "stddev: 0.0036272410913178008",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma_6x8",
+            "value": 0.9407531986666603,
+            "range": "stddev: 0.02878883485076486",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_response_table_from_coils",
+            "value": 0.4000830826666591,
+            "range": "stddev: 0.016256894801887908",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_free_boundary",
+            "value": 4.591994970666671,
+            "range": "stddev: 0.039724927035673166",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_adjoint_gradient",
+            "value": 1.484725425000022,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
+            "value": 0.18694197299998905,
             "range": "stddev: 0",
             "unit": "seconds",
             "extra": "rounds: 1"
