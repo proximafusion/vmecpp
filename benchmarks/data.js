@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796637694622,
+  "lastUpdate": 1796923917045,
   "repoUrl": "https://github.com/proximafusion/vmecpp",
   "entries": {
     "Benchmark": [
@@ -28199,6 +28199,86 @@ window.BENCHMARK_DATA = {
           {
             "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
             "value": 0.48935160700000324,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "166746189+jurasic-pf@users.noreply.github.com",
+            "name": "Philipp Jurašić",
+            "username": "jurasic-pf"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "4a1470828116f37d045feb8ba0d591d311df5cde",
+          "message": "Differentiate a VMEC++ solve in forward mode with respect to the boundary (#1107)\n\n* Differentiate a VMEC++ solve in forward mode with respect to the boundary\n\njax.jvp, jax.linearize and jax.jacfwd of make_solver and the traced vmecpp.run\nsolve the interior force system for the state tangents of the boundary tangents.\nThe tangent is a linear primitive whose transpose is the implicit VJP, so\nreverse mode is unchanged. VmecModel gains geometry_state_jvp and chip_state_jvp,\nthe transposes of geometry_state_vjp and chip_state_vjp.\n\n* Apply suggestion from @jurasic-pf",
+          "timestamp": "2026-12-10T18:24:12+01:00",
+          "tree_id": "24e35864b66950510f2efe279fcfd4f1642d4dd8",
+          "url": "https://github.com/proximafusion/vmecpp/commit/4a1470828116f37d045feb8ba0d591d311df5cde"
+        },
+        "date": 1796923910015,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_cli_startup",
+            "value": 1.177051284599986,
+            "range": "stddev: 0.008161049826511495",
+            "unit": "seconds",
+            "extra": "rounds: 5"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_w7x",
+            "value": 2.6140152703333306,
+            "range": "stddev: 0.023772481887498798",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma",
+            "value": 1.092232058000017,
+            "range": "stddev: 0.005070884560908655",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma_6x8",
+            "value": 1.7513960896666656,
+            "range": "stddev: 0.034905467621089946",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_response_table_from_coils",
+            "value": 0.6320016546666807,
+            "range": "stddev: 0.005909815750856097",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_free_boundary",
+            "value": 6.872279943333372,
+            "range": "stddev: 0.018935705653812612",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_adjoint_gradient",
+            "value": 2.156128495999951,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
+            "value": 0.4818034909999369,
             "range": "stddev: 0",
             "unit": "seconds",
             "extra": "rounds: 1"
