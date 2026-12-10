@@ -1097,6 +1097,62 @@ void AssembleBlockTridiagonalOnModels(
   });
 }
 
+Eigen::MatrixXd ForceProductsOnModels(
+    const std::vector<VmecModel *> &models,
+    const Eigen::Ref<const Eigen::MatrixXd> &vectors, bool exact,
+    double eps_rel) {
+  if (models.empty()) {
+    throw std::runtime_error("force_products_on_models requires a model");
+  }
+  const int num_cols = static_cast<int>(vectors.cols());
+  Eigen::MatrixXd products(vectors.rows(), vectors.cols());
+  RunOnWorkers(
+      static_cast<int>(models.size()), num_cols, [&](int worker_id, int col) {
+        products.col(col) =
+            models[worker_id]->ForceProduct(vectors.col(col), exact, eps_rel);
+      });
+  return products;
+}
+
+void EvaluateOnModels(const std::vector<VmecModel *> &models,
+                      const Eigen::VectorXd &state, bool precondition) {
+  const int num_models = static_cast<int>(models.size());
+  RunOnWorkers(num_models, num_models, [&](int /*worker_id*/, int index) {
+    models[index]->SetState(state);
+    models[index]->Evaluate(/*iter1=*/2, /*iter2=*/2, precondition);
+  });
+}
+
+// The upper triangles of the Householder QR of the blocks of block_rows rows of
+// a matrix, stacked, one block at a time on each of num_workers threads.
+Eigen::MatrixXd BlockTriangles(const Eigen::Ref<const Eigen::MatrixXd> &matrix,
+                               int block_rows, int num_workers) {
+  const int num_rows = static_cast<int>(matrix.rows());
+  const int num_cols = static_cast<int>(matrix.cols());
+  const int num_blocks = (num_rows + block_rows - 1) / block_rows;
+  std::vector<Eigen::MatrixXd> triangles(num_blocks);
+  RunOnWorkers(num_workers, num_blocks, [&](int /*worker_id*/, int block) {
+    const int start = block * block_rows;
+    const int size = std::min(block_rows, num_rows - start);
+    const Eigen::HouseholderQR<Eigen::MatrixXd> qr(
+        matrix.middleRows(start, size));
+    triangles[block] = qr.matrixQR()
+                           .topRows(std::min(size, num_cols))
+                           .triangularView<Eigen::Upper>();
+  });
+  int total_rows = 0;
+  for (const Eigen::MatrixXd &triangle : triangles) {
+    total_rows += static_cast<int>(triangle.rows());
+  }
+  Eigen::MatrixXd stacked(total_rows, num_cols);
+  int row = 0;
+  for (const Eigen::MatrixXd &triangle : triangles) {
+    stacked.middleRows(row, triangle.rows()) = triangle;
+    row += static_cast<int>(triangle.rows());
+  }
+  return stacked;
+}
+
 class BlockTridiagonalFactors {
  public:
   BlockTridiagonalFactors(std::vector<Eigen::MatrixXd> lu,
@@ -2205,4 +2261,16 @@ PYBIND11_MODULE(_vmecpp, m) {
         py::arg("group_indices"), py::arg("row_offsets"), py::arg("row_gather"),
         py::arg("row_targets"), py::arg("blocks_flat"), py::arg("exact"),
         py::arg("eps_rel"));
+
+  m.def("force_products_on_models", &ForceProductsOnModels, py::arg("models"),
+        py::arg("vectors"), py::arg("exact"), py::arg("eps_rel"),
+        py::call_guard<py::gil_scoped_release>());
+
+  m.def("evaluate_on_models", &EvaluateOnModels, py::arg("models"),
+        py::arg("state"), py::arg("precondition"),
+        py::call_guard<py::gil_scoped_release>());
+
+  m.def("block_triangles", &BlockTriangles, py::arg("matrix"),
+        py::arg("block_rows"), py::arg("num_workers"),
+        py::call_guard<py::gil_scoped_release>());
 }  // NOLINT(readability/fn_size)
