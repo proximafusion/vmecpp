@@ -19,55 +19,55 @@ NFP = 3
 # in m from the centre. U_COS, U_SIN, V_COS, V_SIN, W_COS and W_SIN hold the Fourier
 # coefficients of u, v and w for m = 1..2.
 U_COS = (
-    0.958853706,
-    -0.118316773,
+    0.789850213,
+    -0.092348429,
 )
 U_SIN = (
-    -0.015555693,
-    -0.021181439,
+    -0.035692333,
+    0.005894170,
 )
 V_COS = (
-    0.390967955,
-    0.185607155,
+    0.324455540,
+    0.153184374,
 )
 V_SIN = (
-    1.046927386,
-    0.000323948,
+    0.869047804,
+    0.031874619,
 )
 W_COS = (
-    -0.549721375,
-    -0.132859019,
+    -0.452502531,
+    -0.106052035,
 )
 W_SIN = (
-    -0.248506917,
-    0.297903789,
+    -0.197630793,
+    0.233911063,
 )
 CURRENT = 1.0e6  # coil current magnitude in A
 # Centres in m of the 4 coils in the first half of a field period.
 CENTRES = np.array(
     [
-        [4.304145931179, 0.385284552394, 0.200919822905],
-        [3.757034473792, 1.273311007428, 0.447112648851],
-        [2.873787137767, 1.754504364513, 0.378046099934],
-        [1.854198604708, 2.278913474849, 0.047702454897],
+        [3.300655989943, 0.275441847509, 0.250402666499],
+        [2.902640970983, 0.969824228642, 0.509431496061],
+        [2.217215688294, 1.392373033730, 0.419234666569],
+        [1.460791607291, 1.808124752521, 0.065308363234],
     ]
 )
 # Unit normals of the same coils.
 NORMALS = np.array(
     [
-        [-0.135559789835, 0.707778535359, 0.693305912469],
-        [-0.833686987987, 0.396417983139, 0.384472090932],
-        [-0.971904443896, 0.204843778023, 0.115934371697],
-        [-0.996857520784, 0.060165513936, -0.051528576429],
+        [-0.127620501787, 0.692385212728, 0.710151902567],
+        [-0.825878566390, 0.438524803966, 0.354429950604],
+        [-0.975398525227, 0.213238371820, 0.055920602353],
+        [-0.994112410911, 0.053024044810, -0.094493201578],
     ]
 )
 # Unit vectors in the planes of the same coils along which t = 0.
 AXES = np.array(
     [
-        [0.666739797747, 0.582775708685, -0.464575629438],
-        [0.343453954298, 0.917378173567, -0.201138429795],
-        [0.220455175512, 0.964792443373, 0.143440080869],
-        [0.033802029792, 0.911368089107, 0.410201936781],
+        [0.633758407990, 0.607694731785, -0.478599407920],
+        [0.389241808195, 0.898192016216, -0.204308386412],
+        [0.218948429982, 0.966618954636, 0.133076600296],
+        [0.010109092308, 0.913664797230, 0.406342767323],
     ]
 )
 PRESSURES = (8000.0, 16000.0, 24000.0)  # p_0 in Pa of the profile p_0 (1 - s)
@@ -94,7 +94,7 @@ class Interior:
 
 
 DESIGN = Interior(
-    nfp=NFP, axis=(4.11, 4.23), planes=48, offset=0.0892766, mpol=12, ntor=20
+    nfp=NFP, axis=(3.13, 3.25), planes=48, offset=0.0701297, mpol=12, ntor=20
 )
 # W7-X in the standard configuration. Its boundary lies inside the 5/5 islands.
 W7X = Interior(nfp=5, axis=(5.90, 6.00), planes=48, offset=0.22, mpol=12, ntor=12)
@@ -268,6 +268,55 @@ def flux_surface(interior, lines, r_axis, periods=120, harmonics=10):
     iota_box = (box[-1] - box[0]) / phi[first][-1]
     if abs(iota0 - iota_box) >= 0.02 and fit(iota_box, 4)[1] < fit(iota0, 4)[1]:
         iota0 = iota_box
+    if fit(iota0, 4)[1] > 0.015:
+        p0 = phi[first]
+        nfft = 1 << max(11, (len(r0) * 16 - 1).bit_length())
+        win = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(len(r0)) / max(len(r0) - 1, 1))
+        u = (
+            (r0 - r0.mean()) / max(float(r0.std()), 1.0e-12)
+            + 1j * (z0 - z0.mean()) / max(float(z0.std()), 1.0e-12)
+        ) * win
+        sp = np.abs(np.fft.fft(u, nfft))
+        ff = np.fft.fftfreq(nfft)
+        sp[np.abs(ff) <= 0.005] = 0.0
+        pks = np.flatnonzero((sp > np.roll(sp, 1)) & (sp >= np.roll(sp, -1)))
+        pks = pks[np.abs(ff[pks]) > 0.005]
+        cands = [
+            float(ff[p] * 2.0 * np.pi / interior.period)
+            for p in pks[np.argsort(sp[pks])[::-1][:6]]
+        ]
+
+        def err0(x):
+            th = x * p0
+            bas = np.column_stack(
+                [np.ones_like(th)]
+                + [f(m * th) for m in range(1, 4) for f in (np.cos, np.sin)]
+            )
+            return max(
+                np.abs(bas @ np.linalg.lstsq(bas, tgt, rcond=None)[0] - tgt).max()
+                for tgt in (r0, z0)
+            )
+
+        if cands:
+            iota_w = abs(min(cands, key=err0))
+            if fit(iota_w, 4)[1] < fit(iota0, 4)[1]:
+                th = 2.0 * np.pi * np.arange(64) / 64
+                bas = np.column_stack(
+                    [np.ones_like(th)]
+                    + [f(m * th) for m in range(1, 4) for f in (np.cos, np.sin)]
+                )
+                b0 = np.column_stack(
+                    [np.ones_like(p0)]
+                    + [
+                        f(m * iota_w * p0)
+                        for m in range(1, 4)
+                        for f in (np.cos, np.sin)
+                    ]
+                )
+                rr = bas @ np.linalg.lstsq(b0, r0, rcond=None)[0]
+                zz = bas @ np.linalg.lstsq(b0, z0, rcond=None)[0]
+                area = float(np.sum(rr * np.roll(zz, -1) - np.roll(rr, -1) * zz))
+                iota0 = iota_w if area >= 0.0 else -iota_w
     scan = iota0 + np.linspace(-0.02, 0.02, 41)
     best = int(np.argmin([fit(x, 4)[1] for x in scan]))
     step = scan[1] - scan[0]
@@ -541,7 +590,7 @@ def main():
         f"{len(every)} coils of semi-axes {U_COS[0]:.3f} m and {V_SIN[0]:.3f} m: "
         "magnetic axis through R = "
         f"{k['r_axis']:.5f} m on the midplane of phi = 0 with iota "
-        f"{k['iota_axis']:.4f} on it, boundary traced from 8.92766 cm outboard "
+        f"{k['iota_axis']:.4f} on it, boundary traced from 7.01297 cm outboard "
         f"of it with iota {abs(k['iota_surface']):.4f}, fitted within "
         f"{k['misfit']:.1e} m"
     )
