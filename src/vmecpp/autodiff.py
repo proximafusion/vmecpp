@@ -1,10 +1,11 @@
-"""JAX access to an in-memory VMEC++ solve and its implicit VJP.
+"""JAX access to an in-memory VMEC++ solve and its implicit derivatives.
 
 The solver is deliberately kept outside the JAX trace. A forward call runs
-VMEC++ through the C++ model, while the reverse callback reruns the same model
-and solves the transposed interior force system. This is the usual implicit
-layer for a differentiable code: JAX differentiates the consumer objective,
-and VMEC++ supplies the producer's residual transpose.
+VMEC++ through the C++ model. Its JVP solves the interior force system for the
+state tangents of the boundary tangents, and the transpose of that JVP solves
+the transposed system for the cotangents, so ``jax.jvp``, ``jax.jacfwd`` and
+``jax.linearize`` take the first and ``jax.grad`` and ``jax.jacrev`` the second.
+Both use one factorization of the interior force Jacobian per solved state.
 
 The solve pins the m=1 poloidal-origin gauge (``VmecInput.always_fix_m1_gauge``):
 the native iteration lets that gauge drift under its force until ``fsqz`` drops
@@ -26,6 +27,7 @@ are differentiable as well; free-boundary parameters are not.
 from __future__ import annotations
 
 import collections
+import functools
 import itertools
 from dataclasses import dataclass, field
 from typing import Any
@@ -34,6 +36,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import scipy.linalg
+from jax.core import ShapedArray
+from jax.custom_derivatives import SymbolicZero
+from jax.extend import core as jax_core
+from jax.interpreters import ad, batching, mlir
 
 from vmecpp import autodiff_wout, geometry
 from vmecpp.cpp import _vmecpp  # type: ignore
@@ -314,6 +320,74 @@ def _boundary_from_state_vjp(model, state_bar: np.ndarray) -> np.ndarray:
     return result
 
 
+def _boundary_to_state_jvp(
+    model, boundary_dot: np.ndarray, gauge: np.ndarray
+) -> np.ndarray:
+    """The prescribed state entries along ``boundary_dot``, the edge and the pinned
+    gauge: the transpose of :func:`_boundary_from_state_vjp` and
+    :func:`_pull_gauge_back_to_boundary`."""
+    if model.lasym:
+        error_message = (
+            "DifferentiableVmec currently requires lasym=false; the asymmetric "
+            "poloidal-origin shift is not a differentiable parameterization"
+        )
+        raise RuntimeError(error_message)
+    slices = _span_slices(model)
+    mpol = model.mpol
+    ntor = model.ntor
+    m = np.arange(mpol)[:, None]
+    n = np.arange(ntor + 1)[None, :]
+    signed_n = np.arange(-ntor, ntor + 1)
+    target = np.abs(signed_n)
+    sign = np.sign(signed_n).astype(np.float64)
+    positive_m = m > 0
+    rbcc = np.zeros((mpol, ntor + 1))
+    zbsc = np.zeros((mpol, ntor + 1))
+    rbss = np.zeros((mpol, ntor + 1))
+    zbcs = np.zeros((mpol, ntor + 1))
+    for k, n_abs in enumerate(target):
+        rbcc[:, n_abs] += boundary_dot[0, :, k]
+        zbsc[:, n_abs] += positive_m[:, 0] * boundary_dot[1, :, k]
+        if model.lthreed:
+            rbss[:, n_abs] += positive_m[:, 0] * sign[k] * boundary_dot[0, :, k]
+            zbcs[:, n_abs] -= sign[k] * boundary_dot[1, :, k]
+
+    if model.have_to_flip_theta:
+        parity = np.where(m % 2 == 0, 1.0, -1.0)
+        rbcc *= parity
+        zbsc *= np.where(positive_m, -parity, 1.0)
+        rbss *= np.where(positive_m, -parity, 1.0)
+        zbcs *= parity
+    if model.lthreed and mpol > 1:
+        r_dot = rbss[1].copy()
+        rbss[1] = 0.5 * (r_dot + zbcs[1])
+        zbcs[1] = 0.5 * (r_dot - zbcs[1])
+
+    scale = np.where(m == 0, 1.0, np.sqrt(2.0)) * np.where(n == 0, 1.0, np.sqrt(2.0))
+    resolved = (m < model.mpol_geometry) & (n <= model.ntor_geometry)
+    state_dot = np.zeros(int(np.asarray(model.get_state()).size))
+    modes_per_surface = mpol * (ntor + 1)
+    edge = (model.ns - 1) * modes_per_surface
+    for name, values in (
+        ("r_cc", rbcc),
+        ("r_ss", rbss),
+        ("z_sc", zbsc),
+        ("z_cs", zbcs),
+    ):
+        if name in slices:
+            start = slices[name].start + edge
+            state_dot[start : start + modes_per_surface] = np.where(
+                resolved, values / scale, 0.0
+            ).ravel()
+    if gauge.size:
+        span_start = slices["z_cs"].start
+        mode = (gauge - span_start) % modes_per_surface
+        state_dot[gauge] = (
+            _gauge_radial_weight(model, gauge) * state_dot[span_start + edge + mode]
+        )
+    return state_dot
+
+
 _DIFFERENCE_STEP = 3.0e-9
 """Relative step of a differenced Hessian product at the balance of truncation and
 roundoff along the soft modes."""
@@ -484,6 +558,31 @@ class _BlockTridiagonal:
             result[self.members[j]] = x_j
         return result
 
+    def solve_transposed(self, rhs: np.ndarray) -> np.ndarray:
+        """Solve with the transpose of the factored matrix.
+
+        The factorization is ``L U`` with ``L`` block lower bidiagonal (diagonal
+        blocks the Schur complements) and ``U`` unit block upper bidiagonal, so the
+        transpose is solved as ``U^T`` forward and ``L^T`` backward.
+        """
+        forward: list[np.ndarray] = []
+        for j, members in enumerate(self.members):
+            z_j = rhs[members].copy()
+            if j > 0:
+                z_j -= self._uppers[j - 1].T @ forward[j - 1]
+            forward.append(z_j)
+        result = np.zeros_like(rhs, dtype=np.float64)
+        x_next = None
+        for j in range(self.ns - 1, -1, -1):
+            z_j = forward[j]
+            if x_next is not None:
+                z_j = z_j - self._lowers[j + 1].T @ x_next
+            x_next = scipy.linalg.lu_solve(
+                self._lu[j], z_j, trans=1, check_finite=False
+            )
+            result[self.members[j]] = x_next
+        return result
+
 
 @dataclass(frozen=True)
 class _AssemblyPlan:
@@ -624,14 +723,7 @@ def _factorize(model) -> _Factorization:
     return _Factorization(interior, prescribed, gauge, matrix)
 
 
-def _implicit_vjps(
-    model,
-    geometry_bars: np.ndarray,
-    with_profiles: bool = False,
-    factorization: _Factorization | None = None,
-) -> tuple[np.ndarray, np.ndarray, _Factorization | None]:
-    """Boundary and half-grid profile cotangents of each row of ``geometry_bars``, and
-    the factorization of the transposed interior system that serves them all."""
+def _require_exact_force_jacobian(model) -> None:
     if not getattr(model, "has_exact_force_jacobian", False):
         error_message = (
             "This VMEC++ build has no exact residual transpose. Rebuild with "
@@ -645,6 +737,17 @@ def _implicit_vjps(
             "force Jacobian describes the solve only with always_fix_m1_gauge"
         )
         raise RuntimeError(error_message)
+
+
+def _implicit_vjps(
+    model,
+    geometry_bars: np.ndarray,
+    with_profiles: bool = False,
+    factorization: _Factorization | None = None,
+) -> tuple[np.ndarray, np.ndarray, _Factorization | None]:
+    """Boundary and half-grid profile cotangents of each row of ``geometry_bars``, and
+    the factorization of the transposed interior system that serves them all."""
+    _require_exact_force_jacobian(model)
     geometry_bars = np.asarray(geometry_bars, dtype=np.float64).reshape(
         -1, np.shape(geometry_bars)[-1]
     )
@@ -708,6 +811,179 @@ def _implicit_vjp(
         model, np.asarray(geometry_bar)[None], with_profiles
     )
     return boundary_bars[0], profile_bars[0]
+
+
+def _implicit_jvps(
+    model,
+    boundary_dots: np.ndarray,
+    factorization: _Factorization | None = None,
+) -> tuple[np.ndarray, _Factorization]:
+    """Geometry tangents of each row of ``boundary_dots``, and the factorization of the
+    transposed interior system that serves them all.
+
+    The prescribed entries follow the boundary and the interior ones solve ``H_II
+    x_I = -H_IP x_P``.
+    """
+    _require_exact_force_jacobian(model)
+    state = np.ascontiguousarray(np.asarray(model.get_state(), dtype=np.float64))
+    model.set_state(state)
+    model.evaluate(2, 2, True)
+    if factorization is None:
+        factorization = _factorize(model)
+    interior = factorization.interior
+    tangents = np.stack(
+        [
+            _boundary_to_state_jvp(model, boundary_dot, factorization.gauge)
+            for boundary_dot in np.asarray(boundary_dots, dtype=np.float64)
+        ],
+        axis=1,
+    )
+    forcing = np.stack(
+        [_force_product(model, tangent)[interior] for tangent in tangents.T], axis=1
+    )
+    tangents[interior] = factorization.matrix.solve_transposed(-forcing)
+    # The force along one combination of the tangents checks the solve.
+    weights = np.random.default_rng(0).standard_normal(tangents.shape[1])
+    residual = float(
+        np.linalg.norm(_force_product(model, tangents @ weights)[interior])
+    )
+    residual_scale = max(float(np.linalg.norm(forcing @ weights)), 1.0e-300)
+    if residual > 1.0e-6 * residual_scale:
+        error_message = (
+            "VMEC++ implicit tangent solve failed: relative residual "
+            f"{residual / residual_scale:.3e}"
+        )
+        raise RuntimeError(error_message)
+    ns = model.ns
+    geometry_dots = np.zeros(
+        (
+            tangents.shape[1],
+            2 * ns + len(_GEOMETRY_COEFFICIENTS) * ns * model.mpol * (model.ntor + 1),
+        )
+    )
+    for row, tangent in zip(geometry_dots, tangents.T, strict=True):
+        coefficient_dot, poloidal_flux_dot = model.geometry_state_jvp(
+            np.ascontiguousarray(tangent)
+        )
+        row[ns : 2 * ns] = poloidal_flux_dot
+        row[2 * ns :] = coefficient_dot
+    return geometry_dots, factorization
+
+
+def _concrete(values: dict) -> dict[str, np.ndarray]:
+    return {name: np.asarray(value) for name, value in values.items()}
+
+
+class _TangentRule:
+    """The solver and the profile structure of one traced solve, compared by
+    identity."""
+
+    def __init__(self, solver, treedef, half_shape: tuple[int, ...]) -> None:
+        self.solver = solver
+        self.treedef = treedef
+        self.half_shape = half_shape
+
+
+def _leading(arrays, batch_ndim: int) -> tuple[int, ...]:
+    return np.broadcast_shapes(*(np.shape(array)[:batch_ndim] for array in arrays))
+
+
+# The tangent of a solve, linear in its last two operands, the boundary and
+# half-grid profile tangents. Its operands before them are the parameters and the
+# solved output, which orders it after the forward solve. JAX's reverse mode
+# transposes it into the implicit VJP, so jax.grad never evaluates it. Every
+# operand carries ``batch_ndim`` leading batch axes, of size one where unbatched.
+_solve_tangent_p = jax_core.Primitive("vmecpp_solve_tangent")
+
+
+def _solve_tangent(*operands, rule, batch_ndim, profile_tangent):
+    if profile_tangent:
+        error_message = (
+            "Forward-mode derivatives of a VMEC++ solve with respect to profile "
+            "parameters are not supported; use reverse mode (jax.grad, jax.vjp, "
+            "jax.jacrev)"
+        )
+        raise NotImplementedError(error_message)
+    value, *leaves, _, value_dot, _ = operands
+    lead = _leading((value, *leaves, value_dot), batch_ndim)
+    spec = jax.ShapeDtypeStruct((*lead, *rule.solver.output_shape), value.dtype)
+    return jax.pure_callback(
+        rule.solver._tangent_callback,
+        spec,
+        value,
+        rule.treedef.unflatten(leaves),
+        value_dot,
+        vmap_method="expand_dims",
+    )
+
+
+def _solve_tangent_abstract_eval(*operands, rule, batch_ndim, profile_tangent):
+    del profile_tangent
+    lead = _leading(operands, batch_ndim)
+    return ShapedArray((*lead, *rule.solver.output_shape), operands[0].dtype)
+
+
+def _solve_tangent_batch(operands, dims, *, rule, batch_ndim, profile_tangent):
+    operands = [
+        jnp.expand_dims(operand, 0) if dim is None else jnp.moveaxis(operand, dim, 0)
+        for operand, dim in zip(operands, dims, strict=True)
+    ]
+    out = _solve_tangent_p.bind(
+        *operands,
+        rule=rule,
+        batch_ndim=batch_ndim + 1,
+        profile_tangent=profile_tangent,
+    )
+    return out, 0
+
+
+def _solve_tangent_transpose(cotangent, *operands, rule, batch_ndim, profile_tangent):
+    del profile_tangent
+    value, *leaves, out, value_dot, half_dot = operands
+    if any(map(ad.is_undefined_primal, (value, *leaves, out))):
+        error_message = "the solve tangent is linear only in its tangents"
+        raise NotImplementedError(error_message)
+    if type(cotangent) is ad.Zero:
+        return [None] * len(operands)
+    lead = _leading((value, *leaves, cotangent), batch_ndim)
+    specs = (
+        jax.ShapeDtypeStruct((*lead, *value.shape[batch_ndim:]), value.dtype),
+        jax.ShapeDtypeStruct((*lead, *rule.half_shape), value.dtype),
+    )
+    bars = jax.pure_callback(
+        rule.solver._cotangent_callback,
+        specs,
+        value,
+        rule.treedef.unflatten(leaves),
+        cotangent,
+        vmap_method="expand_dims",
+    )
+
+    def summed(bar, operand):
+        if not ad.is_undefined_primal(operand):
+            return None
+        shape = operand.aval.shape
+        axes = tuple(
+            i for i in range(batch_ndim) if shape[i] == 1 and bar.shape[i] != 1
+        )
+        return jnp.sum(bar, axis=axes, keepdims=True) if axes else bar
+
+    return [
+        None,
+        *([None] * len(leaves)),
+        None,
+        summed(bars[0], value_dot),
+        summed(bars[1], half_dot),
+    ]
+
+
+_solve_tangent_p.def_impl(_solve_tangent)
+_solve_tangent_p.def_abstract_eval(_solve_tangent_abstract_eval)
+mlir.register_lowering(
+    _solve_tangent_p, mlir.lower_fun(_solve_tangent, multiple_results=False)
+)
+batching.primitive_batchers[_solve_tangent_p] = _solve_tangent_batch
+ad.primitive_transposes[_solve_tangent_p] = _solve_tangent_transpose
 
 
 @dataclass(frozen=True)
@@ -845,6 +1121,92 @@ class DifferentiableVmec:
         )
         return boundary_bars, profile_bars
 
+    def _tangent_rows(
+        self, boundary: np.ndarray, boundary_dots: np.ndarray, profiles: dict
+    ) -> np.ndarray:
+        """The output tangents of each row of ``boundary_dots``."""
+        model = self._solved_model(boundary, profiles)
+        solve = self._solve_for_vjp(boundary, profiles)
+        for other in _FORWARD_SOLVES.values():
+            if other is not solve:
+                other.pop("factorization", None)
+        geometry_dots, solve["factorization"] = _implicit_jvps(
+            model, boundary_dots, solve.get("factorization")
+        )
+        return np.pad(geometry_dots, [(0, 0), (0, self.extra_size)])
+
+    def _by_point(self, value, values, rows, compute) -> tuple[np.ndarray, ...]:
+        """``compute(point, point_rows, point_values)`` at each parameter point.
+
+        Batch axes lead every argument, with size one where unbatched. The rows at one
+        parameter point share one call, and with it one factorization.
+        """
+        value = np.asarray(value)
+        values = _concrete(values)
+        lead = value.ndim - len(self.parameter_shape)
+        parameter_batches = [value.shape[:lead]] + [
+            array.shape[:lead] for array in values.values()
+        ]
+        batch = np.broadcast_shapes(rows.shape[:lead], *parameter_batches)
+        row_shape = rows.shape[lead:]
+        rows = np.broadcast_to(rows, (*batch, *row_shape)).reshape(-1, *row_shape)
+        if all(size == 1 for shape in parameter_batches for size in shape):
+            results = compute(
+                value.reshape(value.shape[lead:]),
+                rows,
+                {
+                    name: array.reshape(array.shape[lead:])
+                    for name, array in values.items()
+                },
+            )
+        else:
+            points = np.broadcast_to(value, (*batch, *value.shape[lead:])).reshape(
+                -1, *value.shape[lead:]
+            )
+            point_values = {
+                name: np.broadcast_to(array, (*batch, *array.shape[lead:])).reshape(
+                    -1, *array.shape[lead:]
+                )
+                for name, array in values.items()
+            }
+            per_point = [
+                compute(
+                    points[k],
+                    rows[k : k + 1],
+                    {name: array[k] for name, array in point_values.items()},
+                )
+                for k in range(points.shape[0])
+            ]
+            results = tuple(
+                np.concatenate(parts) for parts in zip(*per_point, strict=True)
+            )
+        return tuple(
+            result.reshape(*batch, *result.shape[1:]).astype(value.dtype)
+            for result in results
+        )
+
+    def _tangent_callback(self, value, values, value_dot) -> np.ndarray:
+        """The output tangents of ``value_dot``, batched as :meth:`_by_point`."""
+        return self._by_point(
+            value,
+            values,
+            np.asarray(value_dot),
+            lambda point, rows, point_values: (
+                self._tangent_rows(point, rows, point_values),
+            ),
+        )[0]
+
+    def _cotangent_callback(
+        self, value, values, cotangent
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The boundary and profile cotangents of ``cotangent``, batched as
+        :meth:`_by_point`."""
+        cotangent = np.asarray(cotangent)[..., : self.geometry_size]
+        boundary_bars, profile_bars = self._by_point(
+            value, values, cotangent, self._backward_callback
+        )
+        return boundary_bars, profile_bars
+
     def __call__(self, boundary, profiles=None) -> geometry.Geometry:
         """The geometry for ``boundary`` and optional ``profiles`` values."""
         return self._solve(boundary, profiles)[0]
@@ -864,93 +1226,46 @@ class DifferentiableVmec:
         values = jax.lax.stop_gradient(profiles)
         half = autodiff_wout.half_grid_profiles(self.vmec_input, ns, profiles)
         output_spec = jax.ShapeDtypeStruct(self.output_shape, boundary.dtype)
-        cotangent_spec = (
-            jax.ShapeDtypeStruct(boundary.shape, boundary.dtype),
-            jax.ShapeDtypeStruct(half.shape, boundary.dtype),
-        )
-
-        def concrete(values):
-            return {name: np.asarray(value) for name, value in values.items()}
 
         def forward_callback(value, values):
-            flat = self._forward_callback(np.asarray(value), concrete(values))
+            flat = self._forward_callback(np.asarray(value), _concrete(values))
             return flat.astype(np.asarray(value).dtype, copy=False)
-
-        def backward_callback(value, values, cotangent):
-            # Batch axes lead every argument, with size one where unbatched.
-            # Cotangents at one parameter point share one factorization.
-            value = np.asarray(value)
-            values = concrete(values)
-            cotangent = np.asarray(cotangent)
-            lead = cotangent.ndim - 1
-            parameter_batches = [value.shape[:lead]] + [
-                array.shape[:lead] for array in values.values()
-            ]
-            batch = np.broadcast_shapes(cotangent.shape[:lead], *parameter_batches)
-            geometry_bars = np.broadcast_to(
-                cotangent[..., : self.geometry_size], (*batch, self.geometry_size)
-            ).reshape(-1, self.geometry_size)
-            if all(size == 1 for shape in parameter_batches for size in shape):
-                bars = self._backward_callback(
-                    value.reshape(value.shape[lead:]),
-                    geometry_bars,
-                    {
-                        name: array.reshape(array.shape[lead:])
-                        for name, array in values.items()
-                    },
-                )
-            else:
-                points = np.broadcast_to(value, (*batch, *value.shape[lead:])).reshape(
-                    -1, *value.shape[lead:]
-                )
-                point_values = {
-                    name: np.broadcast_to(array, (*batch, *array.shape[lead:])).reshape(
-                        -1, *array.shape[lead:]
-                    )
-                    for name, array in values.items()
-                }
-                per_point = [
-                    self._backward_callback(
-                        points[k],
-                        geometry_bars[k : k + 1],
-                        {name: array[k] for name, array in point_values.items()},
-                    )
-                    for k in range(points.shape[0])
-                ]
-                bars = tuple(
-                    np.concatenate([bar[i] for bar in per_point]) for i in range(2)
-                )
-            return tuple(
-                bar.reshape(*batch, *bar.shape[1:]).astype(value.dtype) for bar in bars
-            )
 
         def forward(value, values):
             return jax.pure_callback(
                 forward_callback, output_spec, value, values, vmap_method="sequential"
             )
 
-        @jax.custom_vjp
+        rule = _TangentRule(self, jax.tree.structure(values), half.shape)
+
+        @jax.custom_jvp
         def solve_flat(value, half, values):
             del half
             return forward(value, values)
 
-        def solve_fwd(value, half, values):
-            del half
-            return forward(value, values), (value, values)
-
-        def solve_bwd(residuals, cotangent):
-            value, values = residuals
-            bars = jax.pure_callback(
-                backward_callback,
-                cotangent_spec,
+        @functools.partial(solve_flat.defjvp, symbolic_zeros=True)
+        def solve_jvp(primals, tangents):
+            value, half, values = primals
+            value_dot, half_dot, _ = tangents
+            profile_tangent = not isinstance(half_dot, SymbolicZero)
+            if isinstance(value_dot, SymbolicZero):
+                value_dot = jnp.zeros_like(value)
+            if not profile_tangent:
+                half_dot = jnp.zeros_like(half)
+            # the solved output orders the tangent after the forward solve
+            out = forward(value, values)
+            tangent = _solve_tangent_p.bind(
                 value,
-                values,
-                cotangent,
-                vmap_method="expand_dims",
+                *jax.tree.leaves(values),
+                out,
+                value_dot,
+                half_dot,
+                rule=rule,
+                batch_ndim=0,
+                profile_tangent=profile_tangent,
             )
-            return (*bars, jax.tree.map(jnp.zeros_like, values))
+            return out, tangent
 
-        solve_flat.defvjp(solve_fwd, solve_bwd)
         flat = solve_flat(boundary, half, values)
         mpol = self.vmec_input.mpol
         ntor = self.vmec_input.ntor
@@ -976,9 +1291,11 @@ def make_solver(vmec_input) -> DifferentiableVmec:
         )
         value, gradient = jax.value_and_grad(objective)(boundary)
 
-    Forward execution and the VJP both invoke VMEC++ in memory. The VJP is
-    available only in an Enzyme-enabled build, because it requires the exact
-    transpose of the force residual. No finite-difference derivative is used.
+    Forward execution, the JVP and the VJP all invoke VMEC++ in memory. The
+    derivatives are available only in an Enzyme-enabled build, because they
+    require the exact force Jacobian. No finite-difference derivative is used.
+    Forward mode covers the boundary; the profile parameters are differentiated in
+    reverse mode only.
     """
     if not _vmecpp.VMECPP_ENABLE_ENZYME:
         error_message = (

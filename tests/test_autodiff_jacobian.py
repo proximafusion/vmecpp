@@ -1,5 +1,5 @@
-"""Jacobians through the implicit adjoint: one factorization of the transposed
-interior system serves every cotangent at a solved state."""
+"""Jacobians through the implicit derivatives: one factorization of the transposed
+interior system serves every tangent and cotangent at a solved state."""
 
 from collections.abc import Callable
 
@@ -187,3 +187,98 @@ def test_gradients_at_two_parameter_points_under_vmap(outputs, boundary) -> None
         np.testing.assert_allclose(
             batched[k], np.asarray(jax.grad(first)(points[k])), rtol=1.0e-12, atol=0.0
         )
+
+
+def test_forward_jacobian_equals_the_reverse_jacobian(outputs, boundary) -> None:
+    forward = np.asarray(jax.jacfwd(outputs)(boundary))
+    reverse = np.asarray(jax.jacrev(outputs)(boundary))
+
+    assert np.abs(reverse).max() > 0.0
+    np.testing.assert_allclose(
+        forward, reverse, rtol=1.0e-10, atol=1.0e-12 * np.abs(reverse).max()
+    )
+
+
+def test_forward_jacobian_under_jit_and_linearize(outputs, boundary) -> None:
+    eager = np.asarray(jax.jacfwd(outputs)(boundary))
+    jitted = np.asarray(jax.jit(jax.jacfwd(outputs))(boundary))
+    _, linear = jax.linearize(outputs, boundary)
+    basis = jnp.eye(boundary.size).reshape(-1, *boundary.shape)
+    linearized = np.moveaxis(np.asarray(jax.vmap(linear)(basis)), 0, -1)
+
+    np.testing.assert_allclose(jitted, eager, rtol=1.0e-12, atol=0.0)
+    np.testing.assert_allclose(
+        linearized.reshape(eager.shape), eager, rtol=1.0e-12, atol=0.0
+    )
+
+
+def test_one_solve_and_one_factorization_serve_tangents_and_cotangents(
+    monkeypatch, outputs, boundary
+) -> None:
+    calls = {"solve": 0, "assembly": 0, "tangent batches": 0}
+    solve_model = autodiff._solve_model
+    assemble = autodiff._assemble_block_tridiagonal
+    implicit_jvps = autodiff._implicit_jvps
+
+    def counted(name, function):
+        def wrapped(*args, **kwargs):
+            calls[name] += 1
+            return function(*args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(autodiff, "_solve_model", counted("solve", solve_model))
+    monkeypatch.setattr(
+        autodiff, "_assemble_block_tridiagonal", counted("assembly", assemble)
+    )
+    monkeypatch.setattr(
+        autodiff, "_implicit_jvps", counted("tangent batches", implicit_jvps)
+    )
+
+    jax.jacfwd(outputs)(boundary)
+    assert calls == {"solve": 1, "assembly": 1, "tangent batches": 1}
+    jax.jacrev(outputs)(boundary)
+    assert calls == {"solve": 1, "assembly": 1, "tangent batches": 1}
+
+
+def test_boundary_tangent_is_the_transpose_of_the_boundary_cotangent(indata) -> None:
+    """``_boundary_to_state_jvp`` against the gauge pull-back and the boundary VJP,
+    including the theta flip."""
+    ns = int(np.asarray(indata.ns_array)[-1])
+    rng = np.random.default_rng(3)
+    flips = []
+    for flipped in (indata, indata.model_copy(update={"zbs": -np.asarray(indata.zbs)})):
+        model = _vmecpp.VmecModel.create(flipped._to_cpp_vmecindata(), ns)
+        flips.append(model.have_to_flip_theta)
+        gauge = autodiff._gauge_entries(model)
+        boundary_dot = rng.standard_normal((2, model.mpol, 2 * model.ntor + 1))
+        state_bar = rng.standard_normal(np.asarray(model.get_state()).size)
+        forward = autodiff._boundary_to_state_jvp(model, boundary_dot, gauge)
+        reverse = autodiff._boundary_from_state_vjp(
+            model, autodiff._pull_gauge_back_to_boundary(model, state_bar, gauge)
+        )
+        assert gauge.size > 0
+        np.testing.assert_allclose(
+            forward @ state_bar, np.sum(boundary_dot * reverse), rtol=1.0e-13
+        )
+    assert flips == [False, True]
+
+
+def test_geometry_tangent_is_the_transpose_of_the_geometry_cotangent(indata) -> None:
+    ns = int(np.asarray(indata.ns_array)[-1])
+    model = autodiff._solve_model(indata._to_cpp_vmecindata(), _boundary_of(indata))
+    rng = np.random.default_rng(4)
+    state_dot = rng.standard_normal(np.asarray(model.get_state()).size)
+    coefficient_size = 12 * ns * model.mpol * (model.ntor + 1)
+    coefficient_bar = rng.standard_normal(coefficient_size)
+    coefficient_dot, poloidal_flux_dot = model.geometry_state_jvp(state_dot)
+    state_bar = np.asarray(model.geometry_state_vjp(coefficient_bar))
+
+    assert np.abs(poloidal_flux_dot).max() == 0.0
+    np.testing.assert_allclose(
+        np.asarray(coefficient_dot) @ coefficient_bar, state_dot @ state_bar, rtol=1e-13
+    )
+
+
+def _boundary_of(indata: vmecpp.VmecInput) -> np.ndarray:
+    return np.stack([np.asarray(indata.rbc), np.asarray(indata.zbs)])
