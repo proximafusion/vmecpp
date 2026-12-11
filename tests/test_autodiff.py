@@ -196,6 +196,65 @@ def test_solve_model_accepts_a_non_final_step_that_does_not_converge() -> None:
     assert model.fsqr < model.ftolv
 
 
+def _failing_input() -> vmecpp.VmecInput:
+    return _small_3d_input().model_copy(update={"niter_array": np.asarray([50])})
+
+
+@pytest.mark.skipif(
+    not _vmecpp.VMECPP_ENABLE_ENZYME,
+    reason="needs an Enzyme-enabled build for make_solver's exact residual transpose",
+)
+def test_failed_solve_is_nan_with_nan_derivatives_when_not_raising() -> None:
+    indata = _failing_input()
+    boundary = jnp.asarray(_boundary(indata))
+    with pytest.raises(RuntimeError, match="did not converge"):
+        autodiff.make_solver(indata)(boundary)
+
+    solver = autodiff.make_solver(indata, raise_on_failure=False)
+
+    def objective(x):
+        return solver(x).r_cc[-1, 0, 0]
+
+    assert np.isnan(float(jax.jit(objective)(boundary)))
+    assert np.all(np.isnan(jax.grad(objective)(boundary)))
+    _, tangent = jax.jvp(objective, (boundary,), (jnp.ones_like(boundary),))
+    assert np.isnan(float(tangent))
+
+
+@pytest.mark.skipif(
+    not _vmecpp.VMECPP_ENABLE_ENZYME,
+    reason="needs an Enzyme-enabled build for make_solver's exact residual transpose",
+)
+def test_failed_solve_in_an_unused_branch_leaves_the_gradient_finite() -> None:
+    boundary = jnp.asarray(_boundary(_small_3d_input()))
+    failing = autodiff.make_solver(_failing_input(), raise_on_failure=False)
+    converging = autodiff.make_solver(_small_3d_input())
+
+    def objective(x):
+        fallback = failing(x).r_cc[-1, 0, 0]
+        return jnp.where(jnp.isnan(fallback), converging(x).r_cc[-1, 0, 0], fallback)
+
+    expected = jax.grad(lambda x: converging(x).r_cc[-1, 0, 0])(boundary)
+    np.testing.assert_allclose(jax.grad(objective)(boundary), expected)
+
+
+@pytest.mark.skipif(
+    not _vmecpp.VMECPP_ENABLE_ENZYME,
+    reason="needs an Enzyme-enabled build for make_solver's exact residual transpose",
+)
+def test_run_returns_nan_for_a_failed_solve_when_not_raising() -> None:
+    indata = _failing_input()
+    with pytest.raises(RuntimeError):
+        vmecpp.run(indata, raise_on_failure=True, verbose=False)
+    output = vmecpp.run(indata, raise_on_failure=False, verbose=False)
+    assert np.isnan(output.wout.aspect)
+    assert np.all(np.isnan(output.wout.rmnc[:, -1]))
+
+    converged = vmecpp.run(_small_3d_input(), raise_on_failure=False, verbose=False)
+    expected = vmecpp.run(_small_3d_input(), verbose=False)
+    np.testing.assert_allclose(converged.wout.aspect, expected.wout.aspect, rtol=1e-8)
+
+
 @pytest.mark.parametrize("signgs", [-1, 1])
 def test_geometry_state_vjp_is_the_transpose_in_three_dimensions(signgs: int) -> None:
     """The 2D case leaves the ``lthreed`` branch of the map untested."""
