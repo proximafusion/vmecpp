@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796940524018,
+  "lastUpdate": 1796984115997,
   "repoUrl": "https://github.com/proximafusion/vmecpp",
   "entries": {
     "Benchmark": [
@@ -28759,6 +28759,86 @@ window.BENCHMARK_DATA = {
           {
             "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
             "value": 0.18694197299998905,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "albert@tugraz.at",
+            "name": "Christopher Albert",
+            "username": "krystophny"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fde42e3580eba614bd3bb15dda59fe215ac492b4",
+          "message": "Fade the source-point defects of RegularizedIntegrals where the grid does not resolve the boundary curvature (#1100)\n\n* Fade the source-point defects of RegularizedIntegrals where the grid does not resolve the boundary curvature\n\n* Regenerate the free-boundary references with the faded source-point defects\n\nThe references come from philippbogdan/educational_VMEC@ce663b2 with the\npatch of #819, jonathanschilling/educational_VMEC#31, #42 and #43, the build\nof #1071, plus jonathanschilling/educational_VMEC#45. Without #45 this build\nreproduces the checked-in dumps within 2.3e-11 apart from the post-processing\noutputs. Dumps that #45 changes by more than 1e-12 are replaced: 55 of 158 for\ncth_like_free_bdy, 72 of 129 for solovev_free_bdy and 3 of 4 for\ncth_like_free_bdy_asym. Iteration counts are unchanged.\n\nThe educational_VMEC wout files take the variables that #45 changes by more\nthan 1e-12, potvac in its 63 used modes. vmecpp/test_data/wout_cth_like_free_bdy.nc\ntakes the values of VMEC++ on one thread with the settings of\noutput_quantities_test and the half-grid bsubsmns of educational_VMEC; the two\nagree within 2e-14 in rmnc, zmns and iotaf and 1.7e-13 in lmns.\n\n---------\n\nCo-authored-by: Philipp Jurasic <jurasic@proximafusion.com>\nCo-authored-by: Philipp Jurašić <166746189+jurasic-pf@users.noreply.github.com>",
+          "timestamp": "2026-12-11T09:52:15Z",
+          "tree_id": "2950c97c7a3cec0da3f05d82037ee960fc1c65c5",
+          "url": "https://github.com/proximafusion/vmecpp/commit/fde42e3580eba614bd3bb15dda59fe215ac492b4"
+        },
+        "date": 1796984110898,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_cli_startup",
+            "value": 0.961045332599997,
+            "range": "stddev: 0.03374406618502527",
+            "unit": "seconds",
+            "extra": "rounds: 5"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_w7x",
+            "value": 2.1832507499999942,
+            "range": "stddev: 0.045764836879041405",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma",
+            "value": 0.8880679450000079,
+            "range": "stddev: 0.0009530161245006476",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma_6x8",
+            "value": 1.3793704893333256,
+            "range": "stddev: 0.04478597582546872",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_response_table_from_coils",
+            "value": 0.5573315670000056,
+            "range": "stddev: 0.02900512044957024",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_free_boundary",
+            "value": 5.795080510999981,
+            "range": "stddev: 0.023557945573358646",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_adjoint_gradient",
+            "value": 2.771601159999989,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
+            "value": 0.30380556500000466,
             "range": "stddev: 0",
             "unit": "seconds",
             "extra": "rounds: 1"
