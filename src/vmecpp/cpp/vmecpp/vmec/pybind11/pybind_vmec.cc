@@ -1247,6 +1247,32 @@ void AssembleBlockTridiagonalOnModels(
   });
 }
 
+Eigen::MatrixXd ForceProductsOnModels(
+    const std::vector<VmecModel *> &models,
+    const Eigen::Ref<const Eigen::MatrixXd> &vectors, bool exact,
+    double eps_rel) {
+  if (models.empty()) {
+    throw std::runtime_error("force_products_on_models requires a model");
+  }
+  const int num_cols = static_cast<int>(vectors.cols());
+  Eigen::MatrixXd products(vectors.rows(), vectors.cols());
+  RunOnWorkers(
+      static_cast<int>(models.size()), num_cols, [&](int worker_id, int col) {
+        products.col(col) =
+            models[worker_id]->ForceProduct(vectors.col(col), exact, eps_rel);
+      });
+  return products;
+}
+
+void EvaluateOnModels(const std::vector<VmecModel *> &models,
+                      const Eigen::VectorXd &state, bool precondition) {
+  const int num_models = static_cast<int>(models.size());
+  RunOnWorkers(num_models, num_models, [&](int /*worker_id*/, int index) {
+    models[index]->SetState(state);
+    models[index]->Evaluate(/*iter1=*/2, /*iter2=*/2, precondition);
+  });
+}
+
 class BlockTridiagonalFactors {
  public:
   BlockTridiagonalFactors(std::vector<Eigen::MatrixXd> lu,
@@ -1423,6 +1449,7 @@ PYBIND11_MODULE(_vmecpp, m) {
       .def_readwrite("lgiveup", &VmecINDATA::lgiveup)
       .def_readwrite("fgiveup", &VmecINDATA::fgiveup)
       .def_readwrite("lforbal", &VmecINDATA::lforbal)
+      .def_readwrite("return_vacuum_field", &VmecINDATA::return_vacuum_field)
       .def_readwrite("lambda_preconditioner_scale",
                      &VmecINDATA::lambda_preconditioner_scale)
       .def_readwrite("lambda_precondition_checkerboard_terms",
@@ -1692,6 +1719,21 @@ PYBIND11_MODULE(_vmecpp, m) {
       .def_readonly("raxis_asym", &vmecpp::Threed1AxisGeometry::raxis_asym)
       .def_readonly("zaxis_asym", &vmecpp::Threed1AxisGeometry::zaxis_asym);
 
+  py::class_<vmecpp::Threed1FreeBoundary>(m, "Threed1FreeBoundary")
+      .def_readonly("rb", &vmecpp::Threed1FreeBoundary::rb)
+      .def_readonly("phib", &vmecpp::Threed1FreeBoundary::phib)
+      .def_readonly("zb", &vmecpp::Threed1FreeBoundary::zb)
+      .def_readonly("bsqmhdi", &vmecpp::Threed1FreeBoundary::bsqmhdi)
+      .def_readonly("bsqvaci", &vmecpp::Threed1FreeBoundary::bsqvaci)
+      .def_readonly("bsqmhdf", &vmecpp::Threed1FreeBoundary::bsqmhdf)
+      .def_readonly("bsqvacf", &vmecpp::Threed1FreeBoundary::bsqvacf)
+      .def_readonly("bredge", &vmecpp::Threed1FreeBoundary::bredge)
+      .def_readonly("bpedge", &vmecpp::Threed1FreeBoundary::bpedge)
+      .def_readonly("bzedge", &vmecpp::Threed1FreeBoundary::bzedge)
+      .def_readonly("brv", &vmecpp::Threed1FreeBoundary::brv)
+      .def_readonly("bphiv", &vmecpp::Threed1FreeBoundary::bphiv)
+      .def_readonly("bzv", &vmecpp::Threed1FreeBoundary::bzv);
+
   py::class_<vmecpp::Threed1Betas>(m, "Threed1Betas")
       .def_readonly("betatot", &vmecpp::Threed1Betas::betatot)
       .def_readonly("betapol", &vmecpp::Threed1Betas::betapol)
@@ -1911,6 +1953,8 @@ PYBIND11_MODULE(_vmecpp, m) {
       .def_readonly("threed1_betas", &vmecpp::OutputQuantities::threed1_betas)
       .def_readonly("threed1_shafranov_integrals",
                     &vmecpp::OutputQuantities::threed1_shafranov_integrals)
+      .def_readonly("threed1_free_boundary",
+                    &vmecpp::OutputQuantities::threed1_free_boundary)
       .def_readonly("wout", &vmecpp::OutputQuantities::wout)
       .def_readonly("indata", &vmecpp::OutputQuantities::indata)
       .def(
@@ -2361,4 +2405,12 @@ PYBIND11_MODULE(_vmecpp, m) {
         py::arg("group_indices"), py::arg("row_offsets"), py::arg("row_gather"),
         py::arg("row_targets"), py::arg("blocks_flat"), py::arg("exact"),
         py::arg("eps_rel"));
+
+  m.def("force_products_on_models", &ForceProductsOnModels, py::arg("models"),
+        py::arg("vectors"), py::arg("exact"), py::arg("eps_rel"),
+        py::call_guard<py::gil_scoped_release>());
+
+  m.def("evaluate_on_models", &EvaluateOnModels, py::arg("models"),
+        py::arg("state"), py::arg("precondition"),
+        py::call_guard<py::gil_scoped_release>());
 }  // NOLINT(readability/fn_size)
