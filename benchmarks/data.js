@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796984429913,
+  "lastUpdate": 1796985455073,
   "repoUrl": "https://github.com/proximafusion/vmecpp",
   "entries": {
     "Benchmark": [
@@ -28839,6 +28839,86 @@ window.BENCHMARK_DATA = {
           {
             "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
             "value": 0.30380556500000466,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "albert@tugraz.at",
+            "name": "Christopher Albert",
+            "username": "krystophny"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "50948b6cce64a4f63f9e020a7d0f53c73ab7d0e6",
+          "message": "Refresh final fields when an iteration callback stops (#1010)\n\nRefresh final fields after an iteration callback stops",
+          "timestamp": "2026-12-11T09:53:23Z",
+          "tree_id": "30a9015ebdeb3dd88b509aa1a3dfdfedfe9b7917",
+          "url": "https://github.com/proximafusion/vmecpp/commit/50948b6cce64a4f63f9e020a7d0f53c73ab7d0e6"
+        },
+        "date": 1796985447225,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_cli_startup",
+            "value": 1.1622708065999974,
+            "range": "stddev: 0.005461445359064874",
+            "unit": "seconds",
+            "extra": "rounds: 5"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_w7x",
+            "value": 2.976442206999991,
+            "range": "stddev: 0.05739417369125716",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma",
+            "value": 1.1209217713333335,
+            "range": "stddev: 0.0024391672511698535",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma_6x8",
+            "value": 1.9621523513333348,
+            "range": "stddev: 0.03491921555604492",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_response_table_from_coils",
+            "value": 0.6438215726666385,
+            "range": "stddev: 0.02229537316051337",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_free_boundary",
+            "value": 6.885167487333338,
+            "range": "stddev: 0.050040873162348995",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_adjoint_gradient",
+            "value": 3.0897213650000026,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
+            "value": 0.2903679920000286,
             "range": "stddev: 0",
             "unit": "seconds",
             "extra": "rounds: 1"
