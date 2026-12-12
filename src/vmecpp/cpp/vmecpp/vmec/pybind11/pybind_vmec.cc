@@ -13,6 +13,7 @@
 #include <atomic>
 #include <exception>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -90,11 +91,11 @@ T &GetValueOrThrow(absl::StatusOr<T> &s) {
 }
 
 // Adapts a Python iteration callback to vmecpp::IterationCallback: the hook
-// acquires the GIL, hands the callback a copy of the state that Python owns,
-// takes curr_h back from that copy, treats a None return as "keep going", and
-// stops the run on an exception, which Rethrow raises once the run has
-// returned. A return value that does not convert to a bool stops the run with
-// a TypeError.
+// acquires the GIL, hands the callback the exact C++ state through a
+// shared_ptr holder (no SolverState copy), takes curr_h back from it, treats a
+// None return as "keep going", and stops the run on an exception, which
+// Rethrow raises once the run has returned. A return value that does not
+// convert to a bool stops the run with a TypeError.
 struct PythonIterationCallback {
   py::object callable;
   std::optional<py::error_already_set> error;
@@ -105,25 +106,69 @@ struct PythonIterationCallback {
     }
     return [this](vmecpp::SolverState &m_state) -> bool {
       py::gil_scoped_acquire acquire;
+      std::shared_ptr<vmecpp::detail::LazySolverState> lazy;
+      py::object py_state;
+      std::weak_ptr<vmecpp::SolverState> cpp_state_weak;
+
+      const auto finalize = [&lazy, &py_state, &cpp_state_weak]() {
+        if (!lazy) {
+          return;
+        }
+        // py_state holds one Python reference; more means the user stashed the
+        // state. More than two SolverState owners means it escaped into C++
+        // too. Freeze puts the live buffers into the payload while
+        // NotifyIterationCallback is still running; Detach only drops the
+        // generators.
+        if ((py_state && py_state.ref_count() > 1) ||
+            cpp_state_weak.use_count() > 2) {
+          lazy->Freeze();
+        } else {
+          lazy->Detach();
+        }
+        lazy->exit_handled = true;
+      };
+
       try {
-        py::object state = py::cast(m_state, py::return_value_policy::copy);
-        py::object keep_going = callable(state);
-        m_state.curr_h = state.cast<const vmecpp::SolverState &>().curr_h;
-        if (keep_going.is_none()) {
-          return true;
+        lazy = m_state.LazyState();
+        std::shared_ptr<vmecpp::SolverState> cpp_state_sptr =
+            m_state.SharedOwner();
+        if (cpp_state_sptr == nullptr) {
+          // Eager states and states without a heap owner get a snapshot for
+          // Python.
+          cpp_state_sptr = std::make_shared<vmecpp::SolverState>(m_state);
         }
-        try {
-          return py::cast<bool>(keep_going);
-        } catch (const py::cast_error &) {
-          PyErr_Format(PyExc_TypeError,
-                       "iteration_callback must return None or a bool, but "
-                       "returned an object of type %s",
-                       Py_TYPE(keep_going.ptr())->tp_name);
-          throw py::error_already_set();
+        py_state = py::cast(cpp_state_sptr);
+        // Drop the hook's own owner before the decision below: after this, the
+        // solver's state_sptr and the Python object are the two expected
+        // owners.
+        cpp_state_weak = cpp_state_sptr;
+        cpp_state_sptr.reset();
+
+        bool keep_going_bool = true;
+        {
+          py::object keep_going = callable(py_state);
+          m_state.curr_h = py_state.cast<const vmecpp::SolverState &>().curr_h;
+          if (!keep_going.is_none()) {
+            try {
+              keep_going_bool = py::cast<bool>(keep_going);
+            } catch (const py::cast_error &) {
+              PyErr_Format(PyExc_TypeError,
+                           "iteration_callback must return None or a bool, but "
+                           "returned an object of type %s",
+                           Py_TYPE(keep_going.ptr())->tp_name);
+              throw py::error_already_set();
+            }
+          }
         }
+        finalize();
+        return keep_going_bool;
       } catch (py::error_already_set &e) {
+        finalize();
         error.emplace(std::move(e));
         return false;
+      } catch (...) {
+        finalize();
+        throw;
       }
     };
   }
@@ -1991,7 +2036,8 @@ PYBIND11_MODULE(_vmecpp, m) {
       .def_readonly("nzeta", &vmecpp::HalfGridFields::nzeta)
       .def_readonly("nfp", &vmecpp::HalfGridFields::nfp)
       .def_readonly("signgs", &vmecpp::HalfGridFields::signgs);
-  py::class_<vmecpp::SolverState>(m, "SolverState")
+  py::class_<vmecpp::SolverState, std::shared_ptr<vmecpp::SolverState>>(
+      m, "SolverState")
       .def_readonly("iteration", &vmecpp::SolverState::iteration)
       .def_readonly("multigrid_step", &vmecpp::SolverState::multigrid_step)
       .def_readonly("ns", &vmecpp::SolverState::ns)
@@ -2008,8 +2054,22 @@ PYBIND11_MODULE(_vmecpp, m) {
       .def_readonly("vacuum_pressure_active",
                     &vmecpp::SolverState::vacuum_pressure_active)
       .def_readonly("mhd_energy", &vmecpp::SolverState::mhd_energy)
-      .def_readonly("geometry", &vmecpp::SolverState::geometry)
-      .def_readonly("half_grid", &vmecpp::SolverState::half_grid)
+      .def_property_readonly(
+          "geometry",
+          [](const vmecpp::SolverState &state) -> const vmecpp::Geometry & {
+            return state.MaterializedGeometry();
+          },
+          py::return_value_policy::reference_internal)
+      .def_property_readonly(
+          "half_grid",
+          [](const vmecpp::SolverState &state)
+              -> const vmecpp::HalfGridFields & {
+            return state.MaterializedHalfGrid();
+          },
+          py::return_value_policy::reference_internal)
+      .def_property_readonly("has_geometry", &vmecpp::SolverState::has_geometry)
+      .def_property_readonly("has_half_grid",
+                             &vmecpp::SolverState::has_half_grid)
       .def_readwrite("curr_h", &vmecpp::SolverState::curr_h);
   m.def("make_geometry", [](const vmecpp::OutputQuantities &output) {
     return vmecpp::MakeGeometry(output.indata, output.vmec_internal_results,
@@ -2045,7 +2105,8 @@ PYBIND11_MODULE(_vmecpp, m) {
         {
           py::gil_scoped_release release;
           ret = vmecpp::run(indata, std::move(initial_state), max_threads,
-                            verbose, interrupt_check, iteration_hook.Hook());
+                            verbose, interrupt_check, iteration_hook.Hook(),
+                            /*lazy_iteration_state=*/true);
         }
         iteration_hook.Rethrow();
         if (was_interrupted) {
@@ -2187,7 +2248,8 @@ PYBIND11_MODULE(_vmecpp, m) {
           py::gil_scoped_release release;
           ret = vmecpp::run(indata, magnetic_response_table,
                             std::move(initial_state), max_threads, verbose,
-                            interrupt_check, iteration_hook.Hook());
+                            interrupt_check, iteration_hook.Hook(),
+                            /*lazy_iteration_state=*/true);
         }
         iteration_hook.Rethrow();
         if (was_interrupted) {
@@ -2225,7 +2287,8 @@ PYBIND11_MODULE(_vmecpp, m) {
           py::gil_scoped_release release;
           ret = vmecpp::run(indata, field.Function(), std::move(initial_state),
                             max_threads, verbose, interrupt_check,
-                            iteration_hook.Hook());
+                            iteration_hook.Hook(),
+                            /*lazy_iteration_state=*/true);
         }
         field.Rethrow();
         iteration_hook.Rethrow();

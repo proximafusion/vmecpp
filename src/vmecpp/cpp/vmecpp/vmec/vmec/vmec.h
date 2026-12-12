@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -102,10 +103,127 @@ struct HalfGridFields {
   int signgs = 0;
 };
 
+struct SolverState;
+
+namespace detail {
+
+// The lazily materialized payload of a SolverState. The generators read the
+// live Vmec buffers and are valid only on the thread that runs
+// NotifyIterationCallback; finalizing the payload before that callback returns
+// is what makes a stashed SolverState safe to read after the run.
+struct LazySolverState {
+  using GeometryGenerator = std::function<Geometry()>;
+  using HalfGridGenerator = std::function<HalfGridFields()>;
+
+  LazySolverState(GeometryGenerator geometry_generator,
+                  HalfGridGenerator half_grid_generator)
+      : geometry_generator(std::move(geometry_generator)),
+        half_grid_generator(std::move(half_grid_generator)) {}
+
+  const Geometry& MaterializeGeometry() {
+    if (!geometry) {
+      if (!geometry_generator) {
+        throw std::runtime_error(
+            "SolverState.geometry is no longer available: the solver has moved "
+            "on. Stash the state during the iteration callback to keep it.");
+      }
+      geometry = geometry_generator();
+      geometry_generator = nullptr;
+    }
+    return *geometry;
+  }
+
+  const HalfGridFields& MaterializeHalfGrid() {
+    if (!half_grid) {
+      if (!half_grid_generator) {
+        throw std::runtime_error(
+            "SolverState.half_grid is no longer available: the solver has "
+            "moved on. Stash the state during the iteration callback to keep "
+            "it.");
+      }
+      half_grid = half_grid_generator();
+      half_grid_generator = nullptr;
+    }
+    return *half_grid;
+  }
+
+  bool has_geometry() const { return geometry.has_value(); }
+  bool has_half_grid() const { return half_grid.has_value(); }
+
+  // Materialize everything that has not been requested yet, then release the
+  // generators. This is what keeps a state stored by the callback valid after
+  // Vmec::run has moved its live buffers on.
+  void Freeze() {
+    if (!geometry && geometry_generator) {
+      geometry = geometry_generator();
+    }
+    if (!half_grid && half_grid_generator) {
+      half_grid = half_grid_generator();
+    }
+    geometry_generator = nullptr;
+    half_grid_generator = nullptr;
+  }
+
+  // Release the generators without computing the payload. A later request for
+  // an unmaterialized field throws instead of reading moved solver buffers.
+  void Detach() noexcept {
+    geometry_generator = nullptr;
+    half_grid_generator = nullptr;
+  }
+
+  GeometryGenerator geometry_generator;
+  HalfGridGenerator half_grid_generator;
+  std::optional<Geometry> geometry;
+  std::optional<HalfGridFields> half_grid;
+  // Set by the Python hook once it has applied its refcount-based Freeze/Detach
+  // decision. NotifyIterationCallback's exit guard freezes any payload that is
+  // still unhandled.
+  bool exit_handled = false;
+  // The shared_ptr that owns this state, so the Python hook can cast the exact
+  // C++ instance without copying it.
+  std::weak_ptr<SolverState> owner;
+};
+
+}  // namespace detail
+
 // The state of the solver after the force iteration that just completed,
 // handed to an IterationCallback by the master thread while the other threads
 // wait.
 struct SolverState {
+  // User-declared constructors make SolverState a non-aggregate; assign its
+  // fields instead of using aggregate initialization.
+  SolverState() = default;
+
+  // A copy is an eager value snapshot: materialize a lazy payload and leave the
+  // copy without generators, so it does not retain the live Vmec buffers.
+  SolverState(const SolverState& other) { *this = other; }
+  SolverState(SolverState&&) = default;
+
+  SolverState& operator=(const SolverState& other) {
+    if (this == &other) {
+      return *this;
+    }
+    iteration = other.iteration;
+    multigrid_step = other.multigrid_step;
+    ns = other.ns;
+    fsqr = other.fsqr;
+    fsqz = other.fsqz;
+    fsql = other.fsql;
+    ftol = other.ftol;
+    delt = other.delt;
+    restart_reason = other.restart_reason;
+    jacobian_resets = other.jacobian_resets;
+    vacuum_pressure_active = other.vacuum_pressure_active;
+    mhd_energy = other.mhd_energy;
+    geometry = other.MaterializedGeometry();
+    half_grid = other.MaterializedHalfGrid();
+    curr_h = other.curr_h;
+    lazy_ = nullptr;
+    return *this;
+  }
+
+  SolverState& operator=(SolverState&&) = default;
+
   // iteration counter of the current multigrid stage, as printed
   int iteration;
   // index into ns_array of the current stage; -1 for the inserted ns = 3 stage
@@ -127,16 +245,49 @@ struct SolverState {
   bool vacuum_pressure_active;
   // MHD energy of the state
   double mhd_energy;
-  // R, Z and lambda coefficients of the state, as MakeGeometry lays them out
+  // R, Z and lambda coefficients of the state, as MakeGeometry lays them out.
+  // For a lazily materialized state this field is only synchronized when the
+  // state is copied; use MaterializedGeometry() to read the cached payload.
   Geometry geometry;
   // the fields of the force evaluation of this iteration, which the time step
   // that followed it has moved geometry away from, except on the iteration
-  // that converges
+  // that converges. Like geometry, read it through MaterializedHalfGrid().
   HalfGridFields half_grid;
   // [ns - 1] with ncurr = 1, the enclosed toroidal current that the force
   // evaluations prescribe, in the units of buco: each evaluation solves for
   // chi' so that buco equals it. Empty with ncurr = 0.
   Eigen::VectorXd curr_h;
+
+  void SetLazyState(std::shared_ptr<detail::LazySolverState> lazy) {
+    lazy_ = std::move(lazy);
+  }
+
+  // The lazy payload, or nullptr for an eager state. The solver and the Python
+  // hook hold their own shared_ptr across the callback, so finalization does
+  // not depend on this SolverState still owning the payload.
+  const std::shared_ptr<detail::LazySolverState>& LazyState() const {
+    return lazy_;
+  }
+
+  std::shared_ptr<SolverState> SharedOwner() const {
+    return lazy_ ? lazy_->owner.lock() : nullptr;
+  }
+
+  const Geometry& MaterializedGeometry() const {
+    return lazy_ ? lazy_->MaterializeGeometry() : geometry;
+  }
+
+  const HalfGridFields& MaterializedHalfGrid() const {
+    return lazy_ ? lazy_->MaterializeHalfGrid() : half_grid;
+  }
+
+  bool has_geometry() const { return lazy_ ? lazy_->has_geometry() : true; }
+  bool has_half_grid() const { return lazy_ ? lazy_->has_half_grid() : true; }
+
+ private:
+  // Created and finalized on the iteration-callback thread; no other thread
+  // touches it.
+  std::shared_ptr<detail::LazySolverState> lazy_;
 };
 
 // Called once per force iteration; return false to stop the run, which then
@@ -152,7 +303,8 @@ absl::StatusOr<OutputQuantities> run(
     std::optional<int> max_threads = std::nullopt,
     OutputMode verbose = OutputMode::kLegacy,
     InterruptCallback interrupt_callback = nullptr,
-    IterationCallback iteration_callback = nullptr);
+    IterationCallback iteration_callback = nullptr,
+    bool lazy_iteration_state = false);
 
 // This overload enables free-boundary runs with an in-memory mgrid file.
 // The mgrid_file entry in `indata` will be ignored.
@@ -165,7 +317,8 @@ absl::StatusOr<OutputQuantities> run(
     std::optional<int> max_threads = std::nullopt,
     OutputMode verbose = OutputMode::kLegacy,
     InterruptCallback interrupt_callback = nullptr,
-    IterationCallback iteration_callback = nullptr);
+    IterationCallback iteration_callback = nullptr,
+    bool lazy_iteration_state = false);
 
 // This overload enables free-boundary runs with an external magnetic field
 // given as a function of position; mgrid_file and extcur in `indata` are
@@ -176,7 +329,8 @@ absl::StatusOr<OutputQuantities> run(
     std::optional<int> max_threads = std::nullopt,
     OutputMode verbose = OutputMode::kLegacy,
     InterruptCallback interrupt_callback = nullptr,
-    IterationCallback iteration_callback = nullptr);
+    IterationCallback iteration_callback = nullptr,
+    bool lazy_iteration_state = false);
 
 class Vmec {
  public:
@@ -187,7 +341,8 @@ class Vmec {
                 std::optional<int> max_threads = std::nullopt,
                 OutputMode verbose = OutputMode::kLegacy,
                 InterruptCallback interrupt_callback = nullptr,
-                IterationCallback iteration_callback = nullptr);
+                IterationCallback iteration_callback = nullptr,
+                bool lazy_iteration_state = false);
 
   // Vmec must not be moved or copied because members (t_, b_, h_) store
   // raw pointers to sibling members (s_, t_). Moving would leave those
@@ -214,7 +369,8 @@ class Vmec {
       std::optional<int> max_threads = std::nullopt,
       OutputMode verbose = OutputMode::kLegacy,
       InterruptCallback interrupt_callback = nullptr,
-      IterationCallback iteration_callback = nullptr);
+      IterationCallback iteration_callback = nullptr,
+      bool lazy_iteration_state = false);
 
   // Factory method for a free-boundary run whose external magnetic field is
   // `magnetic_field` instead of an mgrid.
@@ -223,7 +379,8 @@ class Vmec {
       std::optional<int> max_threads = std::nullopt,
       OutputMode verbose = OutputMode::kLegacy,
       InterruptCallback interrupt_callback = nullptr,
-      IterationCallback iteration_callback = nullptr);
+      IterationCallback iteration_callback = nullptr,
+      bool lazy_iteration_state = false);
 
   // checkpoint_multi_grid_step selects which entry of ns_array the checkpoints
   // taken in InitializeRadial fire on, counting from 1. Without it those
@@ -424,6 +581,11 @@ class Vmec {
 
   // optional callback that receives every force iteration
   IterationCallback iteration_callback_;
+
+  // When set, NotifyIterationCallback hands out a SolverState whose geometry
+  // and half_grid are materialized on first access (Python's lazy state).
+  // C++ callers keep the eager value semantics.
+  bool lazy_iteration_state_ = false;
 
   // set to true when the iteration callback asks to stop the run
   bool stopped_by_callback_ = false;
