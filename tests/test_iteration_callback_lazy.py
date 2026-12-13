@@ -12,14 +12,17 @@ checking whether Python still owns the state object.
 import copy
 import dataclasses
 import pickle
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import jax
+import jax.core
 import numpy as np
 import pytest
 
 import vmecpp
-from vmecpp import _free_boundary
+from vmecpp import _free_boundary, geometry
 from vmecpp.cpp import _vmecpp  # type: ignore
 
 REPO_ROOT = Path(__file__).parent.parent
@@ -224,6 +227,33 @@ def test_a_stashed_state_survives_the_run_and_keeps_its_own_values():
     )
 
 
+@pytest.mark.parametrize(
+    ("field", "other", "owner", "method"),
+    [
+        ("geometry", "half_grid", geometry, "from_cpp"),
+        ("half_grid", "geometry", vmecpp.HalfGridFields, "_from_cpp"),
+    ],
+)
+def test_concurrent_first_access_shares_cached_payload(
+    monkeypatch, field, other, owner, method
+):
+    state = _stash_states(vmecpp.VmecInput.from_file(SOLOVEV), stop_after=1)[0]
+    getattr(state, other)
+    convert = getattr(owner, method)
+    barrier = Barrier(2)
+
+    def overlapping_conversion(payload):
+        barrier.wait(timeout=10)
+        return convert(payload)
+
+    monkeypatch.setattr(owner, method, overlapping_conversion)
+    with ThreadPoolExecutor(max_workers=2) as readers:
+        first = readers.submit(getattr, state, field)
+        second = readers.submit(getattr, state, field)
+        assert first.result() is second.result() is getattr(state, field)
+    assert state._cpp_state is None
+
+
 def test_materializing_both_payloads_releases_the_cpp_state():
     vmec_input = vmecpp.VmecInput.from_file(SOLOVEV)
     stashed = _stash_states(vmec_input, stop_after=1)
@@ -276,12 +306,9 @@ def test_python_run_lazy_and_stashed_snapshots():
 
     def scalar_only(state):
         assert isinstance(state, vmecpp.SolverState)
+        cpp_state = vars(state)["_cpp_state"]
         scalar_seen.append(
-            (
-                state.iteration,
-                state._cpp_state.has_geometry,
-                state._cpp_state.has_half_grid,
-            )
+            (state.iteration, cpp_state.has_geometry, cpp_state.has_half_grid)
         )
         return state.iteration < 4
 
@@ -324,7 +351,7 @@ def test_first_geometry_access_inside_jit_caches_concrete_arrays():
         stashed = _stash_states(vmec_input, stop_after=1)
 
     state = stashed[0]
-    assert state._geometry_cache is None
+    assert "_geometry_cache" not in vars(state)
     assert state._cpp_state.has_geometry
     expected_sum = float(np.asarray(eager_states[0].geometry.r_cc).sum())
 
