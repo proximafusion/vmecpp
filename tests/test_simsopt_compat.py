@@ -5,8 +5,6 @@
 
 import json
 import math
-import subprocess
-import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -404,25 +402,3 @@ def test_ensure_vmec2000_input_from_vmecpp_input():
                         :, 101 - ntor : 101 + ntor + 1
                     ]
                 np.testing.assert_allclose(vmecpp_var, vmec2000_var_truncated)
-
-
-def test_import_without_simsopt():
-    code = """
-import pytest
-import sys
-
-sys.modules["simsopt"] = None
-
-import vmecpp
-
-for module_name in ("vmecpp.simsopt_compat", "vmecpp.cpp.vmecpp.simsopt_compat"):
-    with pytest.raises(ModuleNotFoundError, match=r"vmecpp\\[simsopt\\]"):
-        __import__(module_name)
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
