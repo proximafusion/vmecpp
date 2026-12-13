@@ -260,6 +260,22 @@ def test_save_load_after_intermediate_release(tmp_path: Path):
         "covariant_b_derivatives": "bsubsu",
     }
     with netCDF4.Dataset(path, "r") as saved:
+        # The buffers are disposable, but their scalar neighbors are still
+        # part of the persisted diagnostics. Check against independent outputs.
+        first = saved.groups["threed1_first_table_intermediate"].variables
+        geometry = saved.groups["threed1_geometric_and_magnetic_quantities"]
+        diagnostics = saved.groups[
+            "threed1_geometric_and_magnetic_quantities_intermediate"
+        ].variables
+        assert cpp_output.wout.betaxis > 0.0
+        assert first["beta_axis"][()] == cpp_output.wout.betaxis
+        assert diagnostics["anorm"][()] == pytest.approx(
+            2 * np.pi / (cpp_output.wout.ns - 1)
+        )
+        assert diagnostics["circumference_sum"][()] > 0.0
+        assert 2 * np.pi * diagnostics["circumference_sum"][()] == pytest.approx(
+            geometry.variables["circum_p"][()]
+        )
         for group_name in released:
             for variable in saved.groups[group_name].variables.values():
                 assert variable.shape == () or all(

@@ -1399,14 +1399,12 @@ struct OutputQuantities {
   // checkpoint.
   MercierStabilityIntermediateQuantities mercier_intermediate;
   MercierFileContents mercier;
-  // Consumed by ComputeWOutFileContents and reset by ReleaseIntermediates at
-  // the end of a full run (checkpoint == VmecCheckpoint::NONE); kept when
-  // returning early at a checkpoint.
+  // The arrays are released after ComputeWOutFileContents on a full run.
+  // Keep beta_axis for serialization.
   Threed1FirstTableIntermediate threed1_first_table_intermediate;
   Threed1FirstTable threed1_first_table;
-  // Consumed by ComputeThreed1ShafranovIntegrals and reset right after it on a
-  // full run (checkpoint == VmecCheckpoint::NONE); kept when returning early at
-  // a checkpoint.
+  // The arrays are released after ComputeThreed1ShafranovIntegrals on a
+  // full run. Keep the scalar diagnostics for serialization.
   Threed1GeometricAndMagneticQuantitiesIntermediate
       threed1_geometric_magnetic_intermediate;
   Threed1GeometricAndMagneticQuantities threed1_geometric_magnetic;
@@ -1421,13 +1419,9 @@ struct OutputQuantities {
   bool operator==(const OutputQuantities&) const = default;
   bool operator!=(const OutputQuantities& o) const { return !(*this == o); }
 
-  // Reset b_cylindrical and threed1_first_table_intermediate after their last
-  // consumers inside ComputeOutputQuantities have run. The other released
-  // intermediates are reset earlier, as soon as they are no longer needed.
-  // A full run (checkpoint == VmecCheckpoint::NONE) calls this before
-  // returning, so Save writes the two fields as empty datasets and Load
-  // restores them as empty; a run that returns at a checkpoint keeps them and
-  // the earlier intermediates populated.
+  // Release the cylindrical and first-table arrays after their last use.
+  // On a full run Save writes empty arrays and preserves computed scalars.
+  // Checkpoints retain all intermediate arrays computed so far.
   void ReleaseIntermediates();
 
   // Write the output quantities to the HDF5 file at the specified path.

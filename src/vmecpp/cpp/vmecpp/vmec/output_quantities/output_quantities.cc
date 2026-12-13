@@ -1521,7 +1521,16 @@ void vmecpp::OutputQuantities::ReleaseIntermediates() {
   // The other released intermediates are reset as soon as their last consumer
   // has run; see ComputeOutputQuantities.
   b_cylindrical = CylindricalComponentsOfB{};
-  threed1_first_table_intermediate = Threed1FirstTableIntermediate{};
+  // Save also serializes beta_axis. Drop only the dynamically sized data.
+  auto& first = threed1_first_table_intermediate;
+  first.tau.resize(0, 0);
+  for (auto* buffer :
+       {&first.beta_vol, &first.overr, &first.presf, &first.phipf_loc,
+        &first.phi1, &first.chi1, &first.chi, &first.bvcoH, &first.bucoH,
+        &first.jcurv, &first.jcuru, &first.presgrad, &first.vpphi, &first.equif,
+        &first.bucof, &first.bvcof}) {
+    buffer->resize(0);
+  }
 }
 
 vmecpp::Threed1FreeBoundary vmecpp::ComputeThreed1FreeBoundary(
@@ -1789,10 +1798,14 @@ vmecpp::OutputQuantities vmecpp::ComputeOutputQuantities(
     }
 
     if (checkpoint == VmecCheckpoint::NONE) {
-      // ComputeThreed1ShafranovIntegrals was the last reader of these
-      // intermediates.
-      output_quantities.threed1_geometric_magnetic_intermediate =
-          Threed1GeometricAndMagneticQuantitiesIntermediate{};
+      // The Shafranov integrals are the last consumer of these arrays.
+      // Retain the computed scalar diagnostics for Save and Load.
+      auto& geo = output_quantities.threed1_geometric_magnetic_intermediate;
+      for (auto* buffer :
+           {&geo.surf_area, &geo.btor_vac, &geo.btor1, &geo.dbtor, &geo.phat,
+            &geo.redge, &geo.jPS2, &geo.r3v}) {
+        buffer->resize(0);
+      }
     }
 
     // NOTE: We slightly deviate from Fortran VMEC here,
