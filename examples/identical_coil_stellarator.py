@@ -7,6 +7,7 @@ with W7-X."""
 import dataclasses
 
 import numpy as np
+from scipy.ndimage import label
 from scipy.optimize import fminbound, root_scalar
 from simsopt.field import BiotSavart, Coil, Current, coils_via_symmetries
 from simsopt.geo import CurveXYZFourier
@@ -537,16 +538,46 @@ def wout_ripple(wout, js, periods=120, steps=192):
 
 def closure(strength):
     """Share of the range of B[\\theta, \\phi] whose contours close poloidally."""
-    count = strength.shape[1]
-    lowest = strength.argmin(axis=1)
-    step = np.diff(np.append(lowest, lowest[0]))
-    # helical contours: the minimum of B in \phi winds once through the period
-    if abs(np.sum((step + count // 2) % count - count // 2)) >= count // 2:
+    b = np.asarray(strength, dtype=float)
+    lo, hi = float(b.min()), float(b.max())
+    span = hi - lo
+    if span == 0.0:
         return 0.0
-    # poloidal contours from the largest minimum of B in \phi to the smallest maximum
-    lowest_ridge = strength.max(axis=1).min()
-    highest_valley = strength.min(axis=1).max()
-    return float((lowest_ridge - highest_valley) / (strength.max() - strength.min()))
+    valley, ridge = float(b.min(axis=1).max()), float(b.max(axis=1).min())
+    if ridge <= valley:
+        return 0.0
+    n0, n1 = b.shape
+    tiled = np.tile(b, (2, 3))
+
+    def poloidal(mask):
+        components, _ = label(mask)
+        top = components[0, n1 : 2 * n1]
+        return bool(np.any((top > 0) & (top == components[n0, n1 : 2 * n1])))
+
+    eps = 1.0e-12 * span
+    if not (poloidal(tiled <= ridge - eps) and poloidal(tiled >= valley + eps)):
+        return 0.0
+    if not poloidal(tiled <= valley + eps):
+        a, c = valley, ridge
+        for _ in range(44):
+            mid = 0.5 * (a + c)
+            if poloidal(tiled <= mid):
+                c = mid
+            else:
+                a = mid
+        valley = 0.5 * (a + c)
+    if not poloidal(tiled >= ridge - eps):
+        a, c = valley, ridge
+        if not poloidal(tiled >= a + eps):
+            return 0.0
+        for _ in range(44):
+            mid = 0.5 * (a + c)
+            if poloidal(tiled >= mid):
+                a = mid
+            else:
+                c = mid
+        ridge = 0.5 * (a + c)
+    return float(max(0.0, (ridge - valley) / span))
 
 
 def wout_closure(wout, js, angles=128):

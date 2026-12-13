@@ -105,8 +105,11 @@ def test_closure_of_an_analytic_field():
     np.testing.assert_allclose(ck.closure(strength), (1.07 - 0.93) / 0.26, rtol=1e-12)
     # B of \zeta alone is quasi-isodynamic.
     np.testing.assert_allclose(ck.closure(1.0 + 0.1 * np.cos(zeta)), 1.0, rtol=1e-12)
-    # The contours of the quasi-helical B = 1 + 0.1 \cos(\theta - \zeta) are helical.
-    np.testing.assert_allclose(ck.closure(1.0 + 0.1 * np.cos(theta - zeta)), 0.0)
+    # The contours of the quasi-helical B = 1 + 0.1 \cos(p \theta - q \zeta) are helical.
+    for p, q in ((1, 1), (1, 2), (2, 1)):
+        np.testing.assert_allclose(
+            ck.closure(1.0 + 0.1 * np.cos(p * theta - q * zeta)), 0.0
+        )
 
 
 def test_interior_against_tracing(solved):
