@@ -180,8 +180,9 @@ jobs:
           wheel_filename=$(ls selected-wheel/*.whl)
           echo "Found matching wheel: $wheel_filename"
           pip install "$wheel_filename"
+          python -c "import importlib.util, vmecpp; assert importlib.util.find_spec('simsopt') is None"
 
-          pip install pytest
+          pip install "${wheel_filename}[simsopt]" pytest
           python -m pytest tests/
 
 
