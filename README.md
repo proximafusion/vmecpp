@@ -116,6 +116,7 @@ and interact with `vmecpp`'s state from a Python repl, or generate animations of
 
 [SIMSOPT](https://simsopt.readthedocs.io) is a popular stellarator optimization framework.
 VMEC++ implements a SIMSOPT-friendly wrapper that makes it easy to use it with SIMSOPT.
+Install the optional `simsopt` extra with `pip install "vmecpp[simsopt]"`.
 
 ```python
 import vmecpp.simsopt_compat
@@ -208,7 +209,7 @@ The easiest method for installing `vmecpp` is using pip:
 pip install vmecpp
 ```
 
-For usage as part of MPI-parallelized SIMSOPT applications, you might want to also install MPI on your machine and `pip install mpi4py`.
+To include the optional SIMSOPT wrapper (`vmecpp.simsopt_compat`), install `pip install "vmecpp[simsopt]"`. For usage as part of MPI-parallelized SIMSOPT applications, you might want to also install MPI on your machine and `pip install mpi4py`.
 
 Alternatively you can build the latest `vmecpp` directly from source according to the appropriate instructions below.
 
