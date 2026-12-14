@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796985846737,
+  "lastUpdate": 1797270698123,
   "repoUrl": "https://github.com/proximafusion/vmecpp",
   "entries": {
     "Benchmark": [
@@ -28919,6 +28919,86 @@ window.BENCHMARK_DATA = {
           {
             "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
             "value": 0.2903679920000286,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "sicimzuhal@gmail.com",
+            "name": "Zuhal Karadavut",
+            "username": "zuhalsicim"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "ddc80c9b6e56d5b76509e1ae8ce0e966ff2c89dd",
+          "message": "Make simsopt an optional dependency (#1116)\n\n* Make simsopt an optional dependency\n\n* Address review comments on tests and CI workflows",
+          "timestamp": "2026-12-14T17:27:56Z",
+          "tree_id": "a57b3efebc835cf8e6519f505fb14b7da0cf4366",
+          "url": "https://github.com/proximafusion/vmecpp/commit/ddc80c9b6e56d5b76509e1ae8ce0e966ff2c89dd"
+        },
+        "date": 1797270690667,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_cli_startup",
+            "value": 1.0327802553999845,
+            "range": "stddev: 0.0034094841250801276",
+            "unit": "seconds",
+            "extra": "rounds: 5"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_w7x",
+            "value": 2.712231336333351,
+            "range": "stddev: 0.03267548316929899",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma",
+            "value": 1.0638026540000094,
+            "range": "stddev: 0.006792819365108222",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma_6x8",
+            "value": 1.8030677263333434,
+            "range": "stddev: 0.024096594127064646",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_response_table_from_coils",
+            "value": 0.6119397179999737,
+            "range": "stddev: 0.026902309458060703",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_free_boundary",
+            "value": 6.4191345159999855,
+            "range": "stddev: 0.05371656168380902",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_adjoint_gradient",
+            "value": 1.7771485970000072,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
+            "value": 0.2886750670000424,
             "range": "stddev: 0",
             "unit": "seconds",
             "extra": "rounds: 1"
