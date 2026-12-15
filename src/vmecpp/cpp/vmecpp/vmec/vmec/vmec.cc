@@ -733,14 +733,16 @@ absl::StatusOr<bool> Vmec::run(const VmecCheckpoint& checkpoint,
         return evaluated;
       }
     }
-  } else
+  } else if (status_ == VmecStatus::NORMAL_TERMINATION ||
+             stopped_by_callback_) {
+#else
+  if (status_ == VmecStatus::NORMAL_TERMINATION || stopped_by_callback_) {
 #endif  // VMECPP_USE_CUDA
-    if (status_ == VmecStatus::NORMAL_TERMINATION || stopped_by_callback_) {
-      absl::Status evaluated = EvaluateFinalState();
-      if (!evaluated.ok()) {
-        return evaluated;
-      }
+    absl::Status evaluated = EvaluateFinalState();
+    if (!evaluated.ok()) {
+      return evaluated;
     }
+  }
 
 #ifdef VMECPP_USE_CUDA
   for (auto& mhd : m_) {
@@ -1670,53 +1672,52 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
 #pragma omp single
 #endif  // _OPENMP
       ApplyPerConfigurationRestarts(iter2);
-    } else
+    } else if (indata_.iteration_style == IterationStyle::PARVMEC) {
+#else
+    if (indata_.iteration_style == IterationStyle::PARVMEC) {
 #endif  // VMECPP_USE_CUDA
-      if (indata_.iteration_style == IterationStyle::PARVMEC) {
-        // PARVMEC control: store when both residual minima improve; revert via
-        // BAD_PROGRESS (delt0r /= 1.03, no ijacob) when either exceeds 1e4 *
-        // its minimum after 10 steps.
-        const double fsq_invariant = fc_.fsqr + fc_.fsqz + fc_.fsql;
-        if (fc_.fsq <= fc_.res0 && fsq_invariant <= fc_.res1) {
-          RestartIteration(fc_.delt0r, thread_id,
-                           indata_.backup_evaluated_state);
-        } else if ((iter2 - iter1_) > 10 &&
-                   (fc_.fsq > 1.0e4 * fc_.res0 ||
-                    fsq_invariant > 1.0e4 * fc_.res1)) {
-#ifdef _OPENMP
-#pragma omp single
-#endif  // _OPENMP
-          fc_.restart_reason = RestartReason::BAD_PROGRESS;
-        }
-      } else if (fc_.fsq <= fc_.res0 && (iter2 - iter1_) > 10) {
-        // Store current state (restart_reason=NO_RESTART)
-        // --> was able to reduce force consistenly over at least 10 iterations
+      // PARVMEC control: store when both residual minima improve; revert via
+      // BAD_PROGRESS (delt0r /= 1.03, no ijacob) when either exceeds 1e4 * its
+      // minimum after 10 steps.
+      const double fsq_invariant = fc_.fsqr + fc_.fsqz + fc_.fsql;
+      if (fc_.fsq <= fc_.res0 && fsq_invariant <= fc_.res1) {
         RestartIteration(fc_.delt0r, thread_id, indata_.backup_evaluated_state);
-      } else if (fc_.fsq > 100.0 * fc_.res0 && iter2 > iter1_) {
-        // Residuals are growing in time, reduce time step
-
-#ifdef _OPENMP
-#pragma omp single
-#endif  // _OPENMP
-        fc_.restart_reason = RestartReason::BAD_JACOBIAN;
-      } else if ((iter2 - iter1_) > fc_.kPreconditionerUpdateInterval / 2 &&
-                 iter2 > 2 * fc_.kPreconditionerUpdateInterval &&
-                 fc_.fsqr + fc_.fsqz > 1.0e-2) {
-        // quite some iterations and quite large forces
-        // --> restart with different timestep
-
-        // Lowering this threshold is a behaviour change, not a tuning knob: it
-        // makes the restart fire earlier, which changes the iteration path and
-        // so the converged state. Against the reference outputs, 1e-3 moves 3
-        // of the 45 test targets outside tolerance and 1e-4 moves 10. It may
-        // still be the right thing for cases that stall at ~2e-3, but it needs
-        // the reference outputs regenerated with it.
-
+      } else if ((iter2 - iter1_) > 10 && (fc_.fsq > 1.0e4 * fc_.res0 ||
+                                           fsq_invariant > 1.0e4 * fc_.res1)) {
 #ifdef _OPENMP
 #pragma omp single
 #endif  // _OPENMP
         fc_.restart_reason = RestartReason::BAD_PROGRESS;
       }
+    } else if (fc_.fsq <= fc_.res0 && (iter2 - iter1_) > 10) {
+      // Store current state (restart_reason=NO_RESTART)
+      // --> was able to reduce force consistenly over at least 10 iterations
+      RestartIteration(fc_.delt0r, thread_id, indata_.backup_evaluated_state);
+    } else if (fc_.fsq > 100.0 * fc_.res0 && iter2 > iter1_) {
+      // Residuals are growing in time, reduce time step
+
+#ifdef _OPENMP
+#pragma omp single
+#endif  // _OPENMP
+      fc_.restart_reason = RestartReason::BAD_JACOBIAN;
+    } else if ((iter2 - iter1_) > fc_.kPreconditionerUpdateInterval / 2 &&
+               iter2 > 2 * fc_.kPreconditionerUpdateInterval &&
+               fc_.fsqr + fc_.fsqz > 1.0e-2) {
+      // quite some iterations and quite large forces
+      // --> restart with different timestep
+
+      // Lowering this threshold is a behaviour change, not a tuning knob: it
+      // makes the restart fire earlier, which changes the iteration path and
+      // so the converged state. Against the reference outputs, 1e-3 moves 3
+      // of the 45 test targets outside tolerance and 1e-4 moves 10. It may
+      // still be the right thing for cases that stall at ~2e-3, but it needs
+      // the reference outputs regenerated with it.
+
+#ifdef _OPENMP
+#pragma omp single
+#endif  // _OPENMP
+      fc_.restart_reason = RestartReason::BAD_PROGRESS;
+    }
 
     const RestartReason restart_reason = fc_.restart_reason;
 // protect read of restart_reason above from write (in different thread) below
@@ -2230,13 +2231,15 @@ absl::StatusOr<bool> Vmec::Evolve(VmecCheckpoint checkpoint,
           m_liter_flag = false;
           status_ = VmecStatus::SUCCESSFUL_TERMINATION;
         }
-      } else
+      } else if (fc_.fsqr <= fc_.ftolv && fc_.fsqz <= fc_.ftolv &&
+                 fc_.fsql <= fc_.ftolv) {
+#else
+      if (fc_.fsqr <= fc_.ftolv && fc_.fsqz <= fc_.ftolv &&
+          fc_.fsql <= fc_.ftolv) {
 #endif  // VMECPP_USE_CUDA
-        if (fc_.fsqr <= fc_.ftolv && fc_.fsqz <= fc_.ftolv &&
-            fc_.fsql <= fc_.ftolv) {
-          m_liter_flag = false;
-          status_ = VmecStatus::SUCCESSFUL_TERMINATION;
-        }
+        m_liter_flag = false;
+        status_ = VmecStatus::SUCCESSFUL_TERMINATION;
+      }
     }
   }  // #pragma omp single (there is an implicit omp barrier here)
 
