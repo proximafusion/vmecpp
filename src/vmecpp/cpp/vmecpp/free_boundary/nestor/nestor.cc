@@ -4,6 +4,10 @@
 // SPDX-License-Identifier: MIT
 #include "vmecpp/free_boundary/nestor/nestor.h"
 
+#ifdef VMECPP_USE_CUDA
+#include "vmecpp/free_boundary/nestor/nestor_cuda.h"
+#endif  // VMECPP_USE_CUDA
+
 #include <algorithm>
 #include <cmath>
 
@@ -17,7 +21,12 @@ Nestor::Nestor(const Sizes* s, const TangentialPartitioning* tp,
                std::span<double> vacuum_b_r_share,
                std::span<double> vacuum_b_phi_share,
                std::span<double> vacuum_b_z_share,
-               std::span<double> reduce_slots)
+               std::span<double> reduce_slots
+#ifdef VMECPP_USE_CUDA
+               ,
+               const MGridProvider* mgrid, NestorCudaState* cuda_state
+#endif  // VMECPP_USE_CUDA
+               )
     : FreeBoundaryBase(s, tp, magnetic_field, bSqVacShare, vacuum_b_r_share,
                        vacuum_b_phi_share, vacuum_b_z_share),
       nf(s_.ntor),
@@ -27,7 +36,13 @@ Nestor::Nestor(const Sizes* s, const TangentialPartitioning* tp,
       ls_(s, &fb_, tp, nf, mf, matrixShare, lu_decomposition, bvecShare,
           reduce_slots),
       bvecShare(bvecShare),
-      reduce_slots_(reduce_slots) {
+      reduce_slots_(reduce_slots)
+#ifdef VMECPP_USE_CUDA
+      ,
+      mgrid_(mgrid),
+      cuda_state_(cuda_state)
+#endif  // VMECPP_USE_CUDA
+{
   int numLocal = tp_.ztMax - tp_.ztMin;
 
   potU.setZero(numLocal);
@@ -50,6 +65,27 @@ absl::StatusOr<bool> Nestor::update(
       at_checkpoint_iteration) {
     return true;
   }
+
+#ifdef VMECPP_USE_CUDA
+  if (cuda_state_ != nullptr && mgrid_ != nullptr && !s_.lasym &&
+      vmec_checkpoint == VmecCheckpoint::NONE) {
+#ifdef _OPENMP
+#pragma omp single
+#endif  // _OPENMP
+    {
+      cuda_state_->RunUpdate(s_, *mgrid_, rCC, rSS, zSC, zCS, signOfJacobian,
+                             rAxis, zAxis, bSubUVac, bSubVVac,
+                             netToroidalCurrent, ivacskip, bvecShare,
+                             bSqVacShare, vacuum_b_r_share_,
+                             vacuum_b_phi_share_, vacuum_b_z_share_);
+    }
+    const absl::Status& status = cuda_state_->LastStatus();
+    if (!status.ok()) {
+      return status;
+    }
+    return false;
+  }
+#endif  // VMECPP_USE_CUDA
 
   bool fullUpdate = (ivacskip == 0);
 
