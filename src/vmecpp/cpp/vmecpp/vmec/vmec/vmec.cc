@@ -1247,9 +1247,10 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
       }
 
       if (retry_from_three_surfaces) {
-#ifdef _OPENMP
+#if defined(_OPENMP) && !defined(_MSC_VER)
+// MSVC implements OpenMP 2.0 without the atomic write clause.
 #pragma omp atomic write
-#endif  // _OPENMP
+#endif  // defined(_OPENMP) && !defined(_MSC_VER)
         retry_from_three_surfaces_ = true;
       }
 
@@ -1446,7 +1447,9 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
         {
           if (interrupt_callback_ && interrupt_callback_()) {
             m_liter_flag = false;
+#if defined(_OPENMP) && !defined(_MSC_VER)
 #pragma omp atomic write
+#endif  // defined(_OPENMP) && !defined(_MSC_VER)
             interrupted_ = true;
             std::cout << "Received interrupt signal from Python thread.\n";
           }
@@ -1504,9 +1507,9 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
       }
     }
 
-#ifdef _OPENMP
+#if defined(_OPENMP) && !defined(_MSC_VER)
 #pragma omp atomic write
-#endif  // _OPENMP
+#endif  // defined(_OPENMP) && !defined(_MSC_VER)
     // update iter2_ for all threads, all threads have the same value of iter2,
     // it does not matter who does it.
     // bad resets didn't increment, iter2 in VMEC 8.52, so we need to compute
@@ -1756,9 +1759,9 @@ void Vmec::NotifyIterationCallback(int iter2, RestartReason restart_reason,
   if (!keep_going || !callback_status_.ok()) {
     m_liter_flag = false;
     status_ = VmecStatus::MORE_ITERATIONS_NEEDED;
-#ifdef _OPENMP
+#if defined(_OPENMP) && !defined(_MSC_VER)
 #pragma omp atomic write
-#endif  // _OPENMP
+#endif  // defined(_OPENMP) && !defined(_MSC_VER)
     stopped_by_callback_ = true;
   }
 }
