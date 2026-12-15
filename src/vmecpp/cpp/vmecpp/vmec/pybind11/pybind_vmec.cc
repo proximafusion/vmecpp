@@ -11,6 +11,7 @@
 
 #include <Eigen/Dense>
 #include <atomic>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <mutex>
@@ -287,6 +288,12 @@ class VmecModel {
   static std::unique_ptr<VmecModel> Create(
       const VmecINDATA &indata, int ns,
       const std::optional<vmecpp::HotRestartState> &initial_state) {
+#ifdef VMECPP_USE_CUDA
+    throw std::runtime_error(
+        "VmecModel drives the host iteration and is not available in the "
+        "CUDA build (VMECPP_USE_CUDA); use vmecpp.run or vmecpp.run_batch, or "
+        "build without VMECPP_USE_CUDA for the iteration API");
+#endif  // VMECPP_USE_CUDA
     auto vmec_or = vmecpp::Vmec::FromIndata(
         indata, /*magnetic_response_table=*/nullptr, /*max_threads=*/1,
         vmecpp::OutputMode::kSilent);
@@ -1335,6 +1342,12 @@ PYBIND11_MODULE(_vmecpp, m) {
   m.attr("VMECPP_ENABLE_ENZYME") = false;
 #endif
 
+#ifdef VMECPP_USE_CUDA
+  m.attr("VMECPP_USE_CUDA") = true;
+#else
+  m.attr("VMECPP_USE_CUDA") = false;
+#endif
+
   // C++ stdout and stderr cannot easily be captured or redirected from Python.
   // This adds a Python context manager that can be used to redirect them like
   // this:
@@ -2240,6 +2253,54 @@ PYBIND11_MODULE(_vmecpp, m) {
       py::arg("verbose") = vmecpp::OutputMode::kProgress,
       py::arg("iteration_callback") = py::none());
 
+  m.def(
+      "run_batched_gpu",
+      [](const std::vector<VmecINDATA> &indata_list, vmecpp::OutputMode verbose,
+         bool return_spectra, bool distinct) -> py::object {
+        bool was_interrupted = false;
+        auto interrupt_check = [&was_interrupted]() -> bool {
+          if (was_interrupted) {
+            return true;
+          }
+          py::gil_scoped_acquire acquire;
+          if (PyErr_CheckSignals() != 0) {
+            was_interrupted = true;
+            return true;
+          }
+          return false;
+        };
+        absl::StatusOr<vmecpp::BatchedGpuResult> ret;
+        {
+          py::gil_scoped_release release;
+          ret = vmecpp::RunBatchedGpu(indata_list, verbose, return_spectra,
+                                      distinct, interrupt_check);
+        }
+        if (was_interrupted) {
+          throw py::error_already_set();
+        }
+        if (!ret.ok()) {
+          throw std::runtime_error(std::string(ret.status().message()));
+        }
+        if (return_spectra) {
+          py::object spectra_obj = py::none();
+          if (ret->has_spectra) {
+            const auto [sn, sns, smpol, sntor] = ret->spectra_shape;
+            const py::ssize_t spec_len =
+                static_cast<py::ssize_t>(sns) * smpol * (sntor + 1);
+            py::array_t<double> arr({static_cast<py::ssize_t>(6),
+                                     static_cast<py::ssize_t>(sn), spec_len});
+            std::memcpy(arr.mutable_data(), ret->spectra.data(),
+                        ret->spectra.size() * sizeof(double));
+            spectra_obj = std::move(arr);
+          }
+          return py::make_tuple(py::cast(std::move(ret->outputs)), spectra_obj);
+        }
+        return py::cast(std::move(ret->outputs));
+      },
+      py::arg("indata_list"),
+      py::arg("verbose") = vmecpp::OutputMode::kProgress,
+      py::arg("return_spectra") = false, py::arg("distinct") = false);
+
   // Single-resolution iteration model: exposes the forward model and the
   // time-step / restart primitives so the equilibrium iteration can be driven
   // from Python (see vmecpp._iteration).
@@ -2361,4 +2422,7 @@ PYBIND11_MODULE(_vmecpp, m) {
         py::arg("group_indices"), py::arg("row_offsets"), py::arg("row_gather"),
         py::arg("row_targets"), py::arg("blocks_flat"), py::arg("exact"),
         py::arg("eps_rel"));
+
+  m.def("_release_cuda_workspace", &vmecpp::ReleaseCudaThreadWorkspace,
+        py::call_guard<py::gil_scoped_release>());
 }  // NOLINT(readability/fn_size)
