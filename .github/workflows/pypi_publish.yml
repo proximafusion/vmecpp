@@ -179,8 +179,7 @@ jobs:
           pip download --no-index --no-deps --find-links=wheelhouse/ --dest selected-wheel/ vmecpp
           wheel_filename=$(ls selected-wheel/*.whl)
           echo "Found matching wheel: $wheel_filename"
-          pip install "$wheel_filename"
-
+          pip install "$wheel_filename"[simsopt]
           pip install pytest
           python -m pytest tests/
 

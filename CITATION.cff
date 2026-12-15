@@ -16,7 +16,7 @@ authors:
   given-names: Veronika
 message: "If you use VMEC++ in your research, please cite it using these metadata."
 cff-version: 1.2.0
-doi: 10.5281/zenodo.14800158
+doi: 10.5281/zenodo.25012184
 license: MIT
 title: VMEC++
 type: software
