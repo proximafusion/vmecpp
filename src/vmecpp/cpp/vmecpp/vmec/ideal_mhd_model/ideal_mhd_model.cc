@@ -761,45 +761,69 @@ absl::StatusOr<bool> IdealMhdModel::update(
 
   // start of bcovar (ends in updateForces)
 
-  computeMetricElements();
-  if (checkpoint == VmecCheckpoint::METRIC &&
-      iter2 >= iterations_before_checkpointing) {
-    return true;
+  bool seg2_replayed = false;
+#ifdef VMECPP_USE_CUDA
+  seg2_replayed = BeginUpdateSegment2GraphOrReplay(
+      /*bypass_graph=*/iter2 == 1 || checkpoint != VmecCheckpoint::NONE);
+#endif  // VMECPP_USE_CUDA
+
+  if (!seg2_replayed) {
+    computeMetricElements();
+    if (checkpoint == VmecCheckpoint::METRIC &&
+        iter2 >= iterations_before_checkpointing) {
+      return true;
+    }
+
+    updateDifferentialVolume();
+
+    if (iter2 == 1) {
+      computeInitialVolume();
+    }
+    if (checkpoint == VmecCheckpoint::VOLUME &&
+        iter2 >= iterations_before_checkpointing) {
+      return true;
+    }
+
+    computeBContra();
+    if (checkpoint == VmecCheckpoint::B_CONTRA &&
+        iter2 >= iterations_before_checkpointing) {
+      return true;
+    }
+
+    computeBCo();
+    if (checkpoint == VmecCheckpoint::B_CO &&
+        iter2 >= iterations_before_checkpointing) {
+      return true;
+    }
+
+    pressureAndEnergies();
+    if (checkpoint == VmecCheckpoint::ENERGY &&
+        iter2 >= iterations_before_checkpointing) {
+#ifdef VMECPP_USE_CUDA
+      FlushPressureScalarsToHost(m_h_.thermalEnergy, m_h_.magneticEnergy,
+                                 m_h_.mhdEnergy, /*sync_stream=*/true);
+#endif  // VMECPP_USE_CUDA
+      return true;
+    }
+
+    radialForceBalance();
+    if (checkpoint == VmecCheckpoint::RADIAL_FORCE_BALANCE &&
+        iter2 >= iterations_before_checkpointing) {
+      return true;
+    }
+
+#ifdef VMECPP_USE_CUDA
+    hybridLambdaForce();
+    if (checkpoint == VmecCheckpoint::HYBRID_LAMBDA_FORCE &&
+        iter2 >= iterations_before_checkpointing) {
+      return true;
+    }
+#endif  // VMECPP_USE_CUDA
   }
 
-  updateDifferentialVolume();
-
-  if (iter2 == 1) {
-    computeInitialVolume();
-  }
-  if (checkpoint == VmecCheckpoint::VOLUME &&
-      iter2 >= iterations_before_checkpointing) {
-    return true;
-  }
-
-  computeBContra();
-  if (checkpoint == VmecCheckpoint::B_CONTRA &&
-      iter2 >= iterations_before_checkpointing) {
-    return true;
-  }
-
-  computeBCo();
-  if (checkpoint == VmecCheckpoint::B_CO &&
-      iter2 >= iterations_before_checkpointing) {
-    return true;
-  }
-
-  pressureAndEnergies();
-  if (checkpoint == VmecCheckpoint::ENERGY &&
-      iter2 >= iterations_before_checkpointing) {
-    return true;
-  }
-
-  radialForceBalance();
-  if (checkpoint == VmecCheckpoint::RADIAL_FORCE_BALANCE &&
-      iter2 >= iterations_before_checkpointing) {
-    return true;
-  }
+#ifdef VMECPP_USE_CUDA
+  EndUpdateSegment2GraphOrLaunch();
+#endif  // VMECPP_USE_CUDA
 
 #ifndef VMECPP_USE_CUDA
   // This computes the poloidal current close to the axis (rBtor0).
@@ -830,13 +854,13 @@ absl::StatusOr<bool> IdealMhdModel::update(
                  0.5 * m_p_.bucoH[r_.nsMaxH - 2 - r_.nsMinH]) *
                 signOfJacobian * 2.0 * M_PI;
   }
-#endif
 
   hybridLambdaForce();
   if (checkpoint == VmecCheckpoint::HYBRID_LAMBDA_FORCE &&
       iter2 >= iterations_before_checkpointing) {
     return true;
   }
+#endif
 
   // NOTE: No need to return here in case of iequi != 0,
   // since we don't overwrite stuff in-place in VMEC++.
@@ -880,6 +904,8 @@ absl::StatusOr<bool> IdealMhdModel::update(
     // need preconditioner matrix elements for constraint force multiplier
 
 #ifdef VMECPP_USE_CUDA
+    FlushPressureScalarsToHost(m_h_.thermalEnergy, m_h_.magneticEnergy,
+                               m_h_.mhdEnergy);
     if (PtsXInitializedCuda()) {
       FlushDecomposedXToHostCuda(
           /*cfg=*/0, r_.nsMaxF1 - r_.nsMinF1, s_.mpol, s_.ntor, s_.lthreed,
@@ -1361,21 +1387,35 @@ absl::StatusOr<bool> IdealMhdModel::update(
   // NOTE: if (iequi != 1) { ... continue with code below ...
   // -> iequi==1 computations for outputs are done in OutputQuantities
 
-  effectiveConstraintForce();
+  bool seg3_replayed = false;
+#ifdef VMECPP_USE_CUDA
+  seg3_replayed = BeginUpdateSegment3GraphOrReplay(
+      /*bypass_graph=*/checkpoint != VmecCheckpoint::NONE,
+      /*vacuum_active=*/m_fc_.lfreeb &&
+          m_vacuum_pressure_state_ >= VacuumPressureState::kInitialized);
+#endif  // VMECPP_USE_CUDA
 
-  deAliasConstraintForce();
-  if (checkpoint == VmecCheckpoint::ALIAS &&
-      iter2 >= iterations_before_checkpointing) {
-    return true;
+  if (!seg3_replayed) {
+    effectiveConstraintForce();
+
+    deAliasConstraintForce();
+    if (checkpoint == VmecCheckpoint::ALIAS &&
+        iter2 >= iterations_before_checkpointing) {
+      return true;
+    }
+
+    computeMHDForces();
+
+    assembleTotalForces();
+    if (checkpoint == VmecCheckpoint::REALSPACE_FORCES &&
+        iter2 >= iterations_before_checkpointing) {
+      return true;
+    }
   }
 
-  computeMHDForces();
-
-  assembleTotalForces();
-  if (checkpoint == VmecCheckpoint::REALSPACE_FORCES &&
-      iter2 >= iterations_before_checkpointing) {
-    return true;
-  }
+#ifdef VMECPP_USE_CUDA
+  EndUpdateSegment3GraphOrLaunch();
+#endif  // VMECPP_USE_CUDA
 
   forcesToFourier(m_physical_f);
   if (checkpoint == VmecCheckpoint::FWD_DFT_FORCES &&
@@ -1468,6 +1508,8 @@ absl::StatusOr<bool> IdealMhdModel::update(
                 localFResInvar[1], localFResInvar[2], /*is_precd=*/false,
                 &localLcfsForce,
                 m_fc_.per_cfg_control ? &edge_per_cfg_ : nullptr);
+  FlushPressureScalarsToHost(m_h_.thermalEnergy, m_h_.magneticEnergy,
+                             m_h_.mhdEnergy);
   evalFResInvar(localFResInvar);
   if (m_fc_.lfreeb) {
     m_fc_.lcfs_force = localLcfsForce * m_h_.fNormRZ * 0.25;
@@ -1499,6 +1541,39 @@ absl::StatusOr<bool> IdealMhdModel::update(
 
   // PERFORM PRECONDITIONING AND COMPUTE RESIDUES
 
+#ifdef VMECPP_USE_CUDA
+  const int seg4_jMax = (m_fc_.lfreeb && m_vacuum_pressure_state_ >=
+                                             VacuumPressureState::kInitialized)
+                            ? m_fc_.ns
+                            : (m_fc_.ns - 1);
+  const bool seg4_replayed = BeginUpdateSegment4GraphOrReplay(
+      /*bypass_graph=*/checkpoint != VmecCheckpoint::NONE, seg4_jMax);
+  if (!seg4_replayed) {
+    applyM1Preconditioner(m_decomposed_f);
+    if (checkpoint == VmecCheckpoint::APPLY_M1_PRECONDITIONER &&
+        iter2 >= iterations_before_checkpointing) {
+      return true;
+    }
+
+    assembleRZPreconditioner();
+    if (checkpoint == VmecCheckpoint::ASSEMBLE_RZ_PRECONDITIONER &&
+        iter2 >= iterations_before_checkpointing) {
+      return true;
+    }
+
+    absl::Status status = applyRZPreconditioner(m_decomposed_f);
+    if (!status.ok()) {
+      return status;
+    }
+
+    applyLambdaPreconditioner(m_decomposed_f);
+    if (checkpoint == VmecCheckpoint::APPLY_RADIAL_PRECONDITIONER &&
+        iter2 >= iterations_before_checkpointing) {
+      return true;
+    }
+  }
+  EndUpdateSegment4GraphOrLaunch();
+#else
   applyM1Preconditioner(m_decomposed_f);
   if (checkpoint == VmecCheckpoint::APPLY_M1_PRECONDITIONER &&
       iter2 >= iterations_before_checkpointing) {
@@ -1521,6 +1596,7 @@ absl::StatusOr<bool> IdealMhdModel::update(
       iter2 >= iterations_before_checkpointing) {
     return true;
   }
+#endif  // VMECPP_USE_CUDA
 
   // Re-freeze after preconditioning. The radial preconditioner is per-mode so
   // it cannot reintroduce frozen modes; this keeps the preconditioned residual

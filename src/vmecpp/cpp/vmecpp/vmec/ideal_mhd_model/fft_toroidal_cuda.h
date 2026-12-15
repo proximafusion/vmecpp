@@ -285,6 +285,25 @@ void ReleaseCudaWorkspace();
 // after a stream synchronization.
 void FlushFwdGeomScalarsToHost(double* m_r1_e, double* m_r1_o, double* m_z1_e);
 
+// Commits the pinned thermal, magnetic, and total MHD energy scalars of
+// configuration zero to host memory (optionally synchronizing the stream).
+void FlushPressureScalarsToHost(double& m_thermal_out, double& m_magnetic_out,
+                                double& m_mhd_out, bool sync_stream = false);
+
+// CUDA Graph capture/replay boundaries for segments 2, 3, and 4 of
+// IdealMhdModel::update. Each Begin call replays an already-captured graph and
+// returns true, or returns false (after beginning stream capture once warmup
+// iterations have populated lazy device allocations) so the caller executes the
+// segment's kernel wrappers.
+bool BeginUpdateSegment2GraphOrReplay(bool bypass_graph);
+void EndUpdateSegment2GraphOrLaunch();
+
+bool BeginUpdateSegment3GraphOrReplay(bool bypass_graph, bool vacuum_active);
+void EndUpdateSegment3GraphOrLaunch();
+
+bool BeginUpdateSegment4GraphOrReplay(bool bypass_graph, int jMax);
+void EndUpdateSegment4GraphOrLaunch();
+
 // Snapshots the current device position state before a time step advances it.
 void SnapshotEvaluatedPtsXCuda();
 void SnapshotEvaluatedPtsXPerCfgCuda(const std::vector<std::uint8_t>& mask);

@@ -88,6 +88,7 @@ void ResidualsCuda(const RadialPartitioning& r, const Sizes& s,
                             cudaMemcpyDeviceToHost, st),
             "d2h residuals");
   CudaCheck(cudaStreamSynchronize(st), "residuals stream sync");
+  S.CommitPressureScalarsIfSynced();
   m_fResR_out = cache[0];
   m_fResZ_out = cache[1];
   m_fResL_out = cache[2];

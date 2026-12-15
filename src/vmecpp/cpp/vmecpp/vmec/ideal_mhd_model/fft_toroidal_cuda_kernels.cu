@@ -273,6 +273,172 @@ __global__ __launch_bounds__(128, 5) void k_scatter_main_and_con(
   }
 }
 
+__global__ __launch_bounds__(128, 5) void k_scatter_main_and_con_packed(
+    int n_config, int ns_local, int ns_con_local, int mpol, int nZeta,
+    int nThetaReduced, int nThetaEff, const double* __restrict__ Y,
+    const double* __restrict__ cosmu, const double* __restrict__ sinmu,
+    const double* __restrict__ cosmum, const double* __restrict__ sinmum,
+    const double* __restrict__ xmpq, const double* __restrict__ sqrtSF,
+    double* __restrict__ r1_e, double* __restrict__ r1_o,
+    double* __restrict__ ru_e, double* __restrict__ ru_o,
+    double* __restrict__ rv_e, double* __restrict__ rv_o,
+    double* __restrict__ z1_e, double* __restrict__ z1_o,
+    double* __restrict__ zu_e, double* __restrict__ zu_o,
+    double* __restrict__ zv_e, double* __restrict__ zv_o,
+    double* __restrict__ lu_e, double* __restrict__ lu_o,
+    double* __restrict__ lv_e, double* __restrict__ lv_o,
+    double* __restrict__ rCon, double* __restrict__ zCon,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int warp_id = static_cast<int>(threadIdx.y);
+  const int z_global = static_cast<int>(blockIdx.z * blockDim.y) + warp_id;
+  const int config = z_global / ns_local;
+  const int jF_local = z_global - config * ns_local;
+  if (config >= n_config || jF_local >= ns_local) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
+  const int lane = static_cast<int>(threadIdx.x);
+  const int ks_per_warp = static_cast<int>(blockDim.x) / nThetaReduced;
+
+  const std::size_t cfg_y =
+      static_cast<std::size_t>(config) * ns_local * mpol * kBatch * nZeta;
+  const std::size_t cfg_full =
+      static_cast<std::size_t>(config) * ns_local * nZeta * nThetaEff;
+  const std::size_t cfg_con =
+      static_cast<std::size_t>(config) * ns_con_local * nZeta * nThetaEff;
+
+  extern __shared__ double s_Y_block[];
+  const int tile = mpol * kBatch;
+  double* s_Y_warp =
+      s_Y_block + static_cast<std::size_t>(warp_id) * ks_per_warp * tile;
+
+  const int total_slots = ks_per_warp * tile;
+  for (int t = lane; t < total_slots; t += 32) {
+    const int which_kk = t / tile;
+    const int within = t - which_kk * tile;
+    const int m_local = within / kBatch;
+    const int q_local = within - m_local * kBatch;
+    const int k_load = static_cast<int>(blockIdx.y) * ks_per_warp + which_kk;
+    double val = 0.0;
+    if (k_load < nZeta) {
+      const std::size_t y_base =
+          static_cast<std::size_t>((jF_local * mpol + m_local) * kBatch);
+      val = Y[cfg_y + (y_base + static_cast<std::size_t>(q_local)) * nZeta +
+              k_load];
+    }
+    s_Y_warp[t] = val;
+  }
+  __syncwarp();
+
+  const int kk = lane / nThetaReduced;
+  const int l = lane - kk * nThetaReduced;
+  const int k = static_cast<int>(blockIdx.y) * ks_per_warp + kk;
+  if (kk >= ks_per_warp || k >= nZeta || l >= nThetaReduced) {
+    return;
+  }
+  const double* s_Y = s_Y_warp + static_cast<std::size_t>(kk) * tile;
+
+  double r1e_acc = 0.0;
+  double r1o_acc = 0.0;
+  double rue_acc = 0.0;
+  double ruo_acc = 0.0;
+  double rve_acc = 0.0;
+  double rvo_acc = 0.0;
+  double z1e_acc = 0.0;
+  double z1o_acc = 0.0;
+  double zue_acc = 0.0;
+  double zuo_acc = 0.0;
+  double zve_acc = 0.0;
+  double zvo_acc = 0.0;
+  double lue_acc = 0.0;
+  double luo_acc = 0.0;
+  double lve_acc = 0.0;
+  double lvo_acc = 0.0;
+  double rcon_acc = 0.0;
+  double zcon_acc = 0.0;
+
+  const double sqrtSF_jF = sqrtSF[jF_local];
+
+  for (int m = 0; m < mpol; ++m) {
+    const double rmkcc = s_Y[m * kBatch + kRmkcc];
+    const double rmkss = s_Y[m * kBatch + kRmkss];
+    const double rmkccN = s_Y[m * kBatch + kRmkccN];
+    const double rmkssN = s_Y[m * kBatch + kRmkssN];
+    const double zmksc = s_Y[m * kBatch + kZmksc];
+    const double zmkcs = s_Y[m * kBatch + kZmkcs];
+    const double zmkscN = s_Y[m * kBatch + kZmkscN];
+    const double zmkcsN = s_Y[m * kBatch + kZmkcsN];
+    const double lmksc = s_Y[m * kBatch + kLmksc];
+    const double lmkcs = s_Y[m * kBatch + kLmkcs];
+    const double lmkscN = s_Y[m * kBatch + kLmkscN];
+    const double lmkcsN = s_Y[m * kBatch + kLmkcsN];
+
+    const int bml = m * nThetaReduced + l;
+    const double cmu = cosmu[bml];
+    const double smu = sinmu[bml];
+    const double cmum = cosmum[bml];
+    const double smum = sinmum[bml];
+    const bool m_even = ((m & 1) == 0);
+
+    const double r1_contrib = rmkcc * cmu + rmkss * smu;
+    const double ru_contrib = rmkcc * smum + rmkss * cmum;
+    const double rv_contrib = rmkccN * cmu + rmkssN * smu;
+    const double z1_contrib = zmksc * smu + zmkcs * cmu;
+    const double zu_contrib = zmksc * cmum + zmkcs * smum;
+    const double zv_contrib = zmkscN * smu + zmkcsN * cmu;
+    const double lu_contrib = lmksc * cmum + lmkcs * smum;
+    const double lv_contrib = -(lmkscN * smu + lmkcsN * cmu);
+    if (m_even) {
+      r1e_acc += r1_contrib;
+      rue_acc += ru_contrib;
+      rve_acc += rv_contrib;
+      z1e_acc += z1_contrib;
+      zue_acc += zu_contrib;
+      zve_acc += zv_contrib;
+      lue_acc += lu_contrib;
+      lve_acc += lv_contrib;
+    } else {
+      r1o_acc += r1_contrib;
+      ruo_acc += ru_contrib;
+      rvo_acc += rv_contrib;
+      z1o_acc += z1_contrib;
+      zuo_acc += zu_contrib;
+      zvo_acc += zv_contrib;
+      luo_acc += lu_contrib;
+      lvo_acc += lv_contrib;
+    }
+    const double con_factor = m_even ? xmpq[m] : xmpq[m] * sqrtSF_jF;
+    rcon_acc += r1_contrib * con_factor;
+    zcon_acc += z1_contrib * con_factor;
+  }
+
+  const std::size_t local_idx =
+      static_cast<std::size_t>((jF_local * nZeta + k) * nThetaEff + l);
+  const std::size_t idx = cfg_full + local_idx;
+  r1_e[idx] = r1e_acc;
+  r1_o[idx] = r1o_acc;
+  ru_e[idx] = rue_acc;
+  ru_o[idx] = ruo_acc;
+  rv_e[idx] = rve_acc;
+  rv_o[idx] = rvo_acc;
+  z1_e[idx] = z1e_acc;
+  z1_o[idx] = z1o_acc;
+  zu_e[idx] = zue_acc;
+  zu_o[idx] = zuo_acc;
+  zv_e[idx] = zve_acc;
+  zv_o[idx] = zvo_acc;
+  lu_e[idx] = lue_acc;
+  lu_o[idx] = luo_acc;
+  lv_e[idx] = lve_acc;
+  lv_o[idx] = lvo_acc;
+  if (jF_local < ns_con_local) {
+    rCon[cfg_con + local_idx] = rcon_acc;
+    zCon[cfg_con + local_idx] = zcon_acc;
+  }
+}
+
 __global__ void k_extrapolate_towards_axis(
     int n_config, int ns_local, int mpol, int ntor, bool lthreed,
     double* __restrict__ rmncc, double* __restrict__ rmnss,
@@ -1366,6 +1532,317 @@ __global__ __launch_bounds__(64, 12) void k_compute_mhd_forces(
     gbubu_o = g * bu * bu;
     gbubv_o = g * bu * bv;
     gbvbv_o = g * bv * bv;
+    sqrtSHo = sqrtSH[jH_out_local];
+  }
+
+  const int jF_full_local = jF_global - nsMinF1;
+  if (jF_full_local < 0 || jF_full_local >= ns_local) {
+    return;
+  }
+  const std::size_t g_idx = cfg_full +
+                            static_cast<std::size_t>(jF_full_local) * nZnT +
+                            static_cast<std::size_t>(kl);
+  const double r1e = r1_e[g_idx];
+  const double r1o = r1_o[g_idx];
+  const double rue = ru_e[g_idx];
+  const double ruo = ru_o[g_idx];
+  const double zue = zu_e[g_idx];
+  const double zuo = zu_o[g_idx];
+  const double z1o = z1_o[g_idx];
+
+  const double sqrtSF_jF = sqrtSF[jF_full_local];
+  const double sFull = sqrtSF_jF * sqrtSF_jF;
+
+  const double invDS = 1.0 / deltaS;
+  const double invSHo = 1.0 / sqrtSHo;
+  const double invSHi = 1.0 / sqrtSHi;
+  const double P_avg = 0.5 * (P_o + P_i);
+  const double P_wavg = 0.5 * (P_o * invSHo + P_i * invSHi);
+  const double gbubu_avg = 0.5 * (gbubu_o + gbubu_i);
+  const double gbubu_wavg = 0.5 * (gbubu_o * sqrtSHo + gbubu_i * sqrtSHi);
+  const double gbvbv_avg = 0.5 * (gbvbv_o + gbvbv_i);
+  const double gbvbv_wavg = 0.5 * (gbvbv_o * sqrtSHo + gbvbv_i * sqrtSHi);
+
+  const double armn_e_v = (zup_o - zup_i) * invDS + 0.5 * (taup_o + taup_i) -
+                          gbvbv_avg * r1e - gbvbv_wavg * r1o;
+  const double armn_o_v = (zup_o * sqrtSHo - zup_i * sqrtSHi) * invDS -
+                          0.5 * P_wavg * zue - 0.5 * P_avg * zuo +
+                          0.5 * (taup_o * sqrtSHo + taup_i * sqrtSHi) -
+                          gbvbv_wavg * r1e - gbvbv_avg * r1o * sFull;
+
+  const double azmn_e_v = -(rup_o - rup_i) * invDS;
+  const double azmn_o_v = -(rup_o * sqrtSHo - rup_i * sqrtSHi) * invDS +
+                          0.5 * P_wavg * rue + 0.5 * P_avg * ruo;
+
+  double brmn_e_v = 0.5 * (zsp_o + zsp_i) + 0.5 * P_wavg * z1o -
+                    gbubu_avg * rue - gbubu_wavg * ruo;
+  double brmn_o_v = 0.5 * (zsp_o * sqrtSHo + zsp_i * sqrtSHi) +
+                    0.5 * P_avg * z1o - gbubu_wavg * rue -
+                    gbubu_avg * ruo * sFull;
+
+  double bzmn_e_v = -0.5 * (rsp_o + rsp_i) - 0.5 * P_wavg * r1o -
+                    gbubu_avg * zue - gbubu_wavg * zuo;
+  double bzmn_o_v = -0.5 * (rsp_o * sqrtSHo + rsp_i * sqrtSHi) -
+                    0.5 * P_avg * r1o - gbubu_wavg * zue -
+                    gbubu_avg * zuo * sFull;
+
+  if (lthreed) {
+    const double gbubv_avg = 0.5 * (gbubv_o + gbubv_i);
+    const double gbubv_wavg = 0.5 * (gbubv_o * sqrtSHo + gbubv_i * sqrtSHi);
+    const double rve = rv_e[g_idx];
+    const double rvo = rv_o[g_idx];
+    const double zve = zv_e[g_idx];
+    const double zvo = zv_o[g_idx];
+
+    brmn_e_v -= gbubv_avg * rve + gbubv_wavg * rvo;
+    brmn_o_v -= gbubv_wavg * rve + gbubv_avg * rvo * sFull;
+    bzmn_e_v -= gbubv_avg * zve + gbubv_wavg * zvo;
+    bzmn_o_v -= gbubv_wavg * zve + gbubv_avg * zvo * sFull;
+
+    crmn_e[f_idx] =
+        gbubv_avg * rue + gbubv_wavg * ruo + gbvbv_avg * rve + gbvbv_wavg * rvo;
+    crmn_o[f_idx] = gbubv_wavg * rue + gbubv_avg * ruo * sFull +
+                    gbvbv_wavg * rve + gbvbv_avg * rvo * sFull;
+    czmn_e[f_idx] =
+        gbubv_avg * zue + gbubv_wavg * zuo + gbvbv_avg * zve + gbvbv_wavg * zvo;
+    czmn_o[f_idx] = gbubv_wavg * zue + gbubv_avg * zuo * sFull +
+                    gbvbv_wavg * zve + gbvbv_avg * zvo * sFull;
+  }
+
+  armn_e[f_idx] = armn_e_v;
+  armn_o[f_idx] = armn_o_v;
+  azmn_e[f_idx] = azmn_e_v;
+  azmn_o[f_idx] = azmn_o_v;
+  brmn_e[f_idx] = brmn_e_v;
+  brmn_o[f_idx] = brmn_o_v;
+  bzmn_e[f_idx] = bzmn_e_v;
+  bzmn_o[f_idx] = bzmn_o_v;
+}
+
+__global__ __launch_bounds__(128, 6) void k_compute_mhd_forces_pair(
+    int n_config, int ns_local, int ns_force_local, int nZnT, bool lthreed,
+    int nsMinF, int nsMinF1, int nsMinH, int nsMaxH, int jMaxRZ, double deltaS,
+    const double* __restrict__ r1_e, const double* __restrict__ r1_o,
+    const double* __restrict__ ru_e, const double* __restrict__ ru_o,
+    const double* __restrict__ rv_e, const double* __restrict__ rv_o,
+    const double* __restrict__ zu_e, const double* __restrict__ zu_o,
+    const double* __restrict__ zv_e, const double* __restrict__ zv_o,
+    const double* __restrict__ z1_o, const double* __restrict__ r12,
+    const double* __restrict__ ru12, const double* __restrict__ zu12,
+    const double* __restrict__ rs, const double* __restrict__ zs,
+    const double* __restrict__ tau, const double* __restrict__ totalPressure,
+    const double* __restrict__ gsqrt, const double* __restrict__ bsupu,
+    const double* __restrict__ bsupv, const double* __restrict__ sqrtSF,
+    const double* __restrict__ sqrtSH, double* __restrict__ armn_e,
+    double* __restrict__ armn_o, double* __restrict__ azmn_e,
+    double* __restrict__ azmn_o, double* __restrict__ brmn_e,
+    double* __restrict__ brmn_o, double* __restrict__ bzmn_e,
+    double* __restrict__ bzmn_o, double* __restrict__ crmn_e,
+    double* __restrict__ crmn_o, double* __restrict__ czmn_e,
+    double* __restrict__ czmn_o,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
+  const int jF_pair = static_cast<int>(blockIdx.y);
+  const int my_jF_offset = static_cast<int>(threadIdx.y);
+  const int jF_local = jF_pair * 2 + my_jF_offset;
+  const int kl = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  const int ns_h_total = nsMaxH - nsMinH;
+  const std::size_t cfg_full =
+      static_cast<std::size_t>(config) * ns_local * nZnT;
+  const std::size_t cfg_half =
+      static_cast<std::size_t>(config) * ns_h_total * nZnT;
+  const std::size_t cfg_force =
+      static_cast<std::size_t>(config) * ns_force_local * nZnT;
+
+  const int jF_lo_global = jF_pair * 2 + nsMinF;
+  const int jH_shared_local = jF_lo_global - nsMinH;
+  const bool shared_valid =
+      (jH_shared_local >= 0 && jH_shared_local < ns_h_total);
+
+  const int sj = static_cast<int>(threadIdx.x);
+  const int sw = static_cast<int>(blockDim.x);
+  extern __shared__ double s_pair_buf[];
+  double* s_tp = s_pair_buf + 0 * sw;
+  double* s_r12 = s_pair_buf + 1 * sw;
+  double* s_ru12 = s_pair_buf + 2 * sw;
+  double* s_zu12 = s_pair_buf + 3 * sw;
+  double* s_rs = s_pair_buf + 4 * sw;
+  double* s_zs = s_pair_buf + 5 * sw;
+  double* s_tau = s_pair_buf + 6 * sw;
+  double* s_gsqrt = s_pair_buf + 7 * sw;
+  double* s_bsupu = s_pair_buf + 8 * sw;
+  double* s_bsupv = s_pair_buf + 9 * sw;
+
+  if (my_jF_offset == 0 && shared_valid && kl < nZnT) {
+    const std::size_t i_shared =
+        cfg_half + static_cast<std::size_t>(jH_shared_local) * nZnT +
+        static_cast<std::size_t>(kl);
+    s_tp[sj] = totalPressure[i_shared];
+    s_r12[sj] = r12[i_shared];
+    s_ru12[sj] = ru12[i_shared];
+    s_zu12[sj] = zu12[i_shared];
+    s_rs[sj] = rs[i_shared];
+    s_zs[sj] = zs[i_shared];
+    s_tau[sj] = tau[i_shared];
+    s_gsqrt[sj] = gsqrt[i_shared];
+    s_bsupu[sj] = bsupu[i_shared];
+    s_bsupv[sj] = bsupv[i_shared];
+  }
+  __syncthreads();
+
+  if (jF_local >= ns_force_local || kl >= nZnT) {
+    return;
+  }
+  const std::size_t f_idx = cfg_force +
+                            static_cast<std::size_t>(jF_local) * nZnT +
+                            static_cast<std::size_t>(kl);
+  const int jF_global = jF_local + nsMinF;
+
+  if (jF_global >= jMaxRZ) {
+    armn_e[f_idx] = 0.0;
+    armn_o[f_idx] = 0.0;
+    azmn_e[f_idx] = 0.0;
+    azmn_o[f_idx] = 0.0;
+    brmn_e[f_idx] = 0.0;
+    brmn_o[f_idx] = 0.0;
+    bzmn_e[f_idx] = 0.0;
+    bzmn_o[f_idx] = 0.0;
+    if (lthreed) {
+      crmn_e[f_idx] = 0.0;
+      crmn_o[f_idx] = 0.0;
+      czmn_e[f_idx] = 0.0;
+      czmn_o[f_idx] = 0.0;
+    }
+    return;
+  }
+
+  const int jH_in_local = jF_global - 1 - nsMinH;
+  const int jH_out_local = jF_global - nsMinH;
+  const bool jH_in_is_shared = (jH_in_local == jH_shared_local) && shared_valid;
+  const bool jH_out_is_shared =
+      (jH_out_local == jH_shared_local) && shared_valid;
+
+  double sqrtSHi = 1.0;
+  double sqrtSHo = 1.0;
+  double P_i = 0.0;
+  double rup_i = 0.0;
+  double zup_i = 0.0;
+  double rsp_i = 0.0;
+  double zsp_i = 0.0;
+  double taup_i = 0.0;
+  double gbubu_i = 0.0;
+  double gbubv_i = 0.0;
+  double gbvbv_i = 0.0;
+  if (jF_global > 0 && jH_in_local >= 0 && jH_in_local < ns_h_total) {
+    double tp;
+    double r12v;
+    double ru12v;
+    double zu12v;
+    double rsv;
+    double zsv;
+    double tauv;
+    double gv;
+    double bu;
+    double bv;
+    if (jH_in_is_shared) {
+      tp = s_tp[sj];
+      r12v = s_r12[sj];
+      ru12v = s_ru12[sj];
+      zu12v = s_zu12[sj];
+      rsv = s_rs[sj];
+      zsv = s_zs[sj];
+      tauv = s_tau[sj];
+      gv = s_gsqrt[sj];
+      bu = s_bsupu[sj];
+      bv = s_bsupv[sj];
+    } else {
+      const std::size_t i_in = cfg_half +
+                               static_cast<std::size_t>(jH_in_local) * nZnT +
+                               static_cast<std::size_t>(kl);
+      tp = totalPressure[i_in];
+      r12v = r12[i_in];
+      ru12v = ru12[i_in];
+      zu12v = zu12[i_in];
+      rsv = rs[i_in];
+      zsv = zs[i_in];
+      tauv = tau[i_in];
+      gv = gsqrt[i_in];
+      bu = bsupu[i_in];
+      bv = bsupv[i_in];
+    }
+    P_i = r12v * tp;
+    rup_i = ru12v * P_i;
+    zup_i = zu12v * P_i;
+    rsp_i = rsv * P_i;
+    zsp_i = zsv * P_i;
+    taup_i = tauv * tp;
+    gbubu_i = gv * bu * bu;
+    gbubv_i = gv * bu * bv;
+    gbvbv_i = gv * bv * bv;
+    sqrtSHi = sqrtSH[jH_in_local];
+  }
+
+  double P_o = 0.0;
+  double rup_o = 0.0;
+  double zup_o = 0.0;
+  double rsp_o = 0.0;
+  double zsp_o = 0.0;
+  double taup_o = 0.0;
+  double gbubu_o = 0.0;
+  double gbubv_o = 0.0;
+  double gbvbv_o = 0.0;
+  if (jH_out_local >= 0 && jH_out_local < ns_h_total) {
+    double tp;
+    double r12v;
+    double ru12v;
+    double zu12v;
+    double rsv;
+    double zsv;
+    double tauv;
+    double gv;
+    double bu;
+    double bv;
+    if (jH_out_is_shared) {
+      tp = s_tp[sj];
+      r12v = s_r12[sj];
+      ru12v = s_ru12[sj];
+      zu12v = s_zu12[sj];
+      rsv = s_rs[sj];
+      zsv = s_zs[sj];
+      tauv = s_tau[sj];
+      gv = s_gsqrt[sj];
+      bu = s_bsupu[sj];
+      bv = s_bsupv[sj];
+    } else {
+      const std::size_t i_out = cfg_half +
+                                static_cast<std::size_t>(jH_out_local) * nZnT +
+                                static_cast<std::size_t>(kl);
+      tp = totalPressure[i_out];
+      r12v = r12[i_out];
+      ru12v = ru12[i_out];
+      zu12v = zu12[i_out];
+      rsv = rs[i_out];
+      zsv = zs[i_out];
+      tauv = tau[i_out];
+      gv = gsqrt[i_out];
+      bu = bsupu[i_out];
+      bv = bsupv[i_out];
+    }
+    P_o = r12v * tp;
+    rup_o = ru12v * P_o;
+    zup_o = zu12v * P_o;
+    rsp_o = rsv * P_o;
+    zsp_o = zsv * P_o;
+    taup_o = tauv * tp;
+    gbubu_o = gv * bu * bu;
+    gbubv_o = gv * bu * bv;
+    gbvbv_o = gv * bv * bv;
     sqrtSHo = sqrtSH[jH_out_local];
   }
 
@@ -2698,6 +3175,60 @@ __global__ void k_dealias_inv(
   const int k = static_cast<int>(blockIdx.y);
   const int l = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF >= ns_force_local || k >= nZeta || l >= nThetaReduced) {
+    return;
+  }
+  const std::size_t cfg_spec =
+      static_cast<std::size_t>(config) * ns_force_local * mpol * (ntor + 1);
+  const std::size_t cfg_grid =
+      static_cast<std::size_t>(config) * ns_con_local * nZeta * nThetaEff;
+  double acc = 0.0;
+  for (int m = 1; m < mpol - 1; ++m) {
+    const double fac = faccon[m];
+    if (fac == 0.0) {
+      continue;
+    }
+    double w0 = 0.0;
+    double w1 = 0.0;
+    const std::size_t idx_base =
+        cfg_spec + static_cast<std::size_t>((jF * mpol + m) * (ntor + 1));
+    for (int n = 0; n <= ntor; ++n) {
+      const int kn = k * nnyq2_plus_1 + n;
+      w0 += gsc[idx_base + static_cast<std::size_t>(n)] * cosnv[kn];
+      w1 += gcs[idx_base + static_cast<std::size_t>(n)] * sinnv[kn];
+    }
+    const int bml = m * nThetaReduced + l;
+    acc += fac * (w0 * sinmu[bml] + w1 * cosmu[bml]);
+  }
+  m_gCon[cfg_grid +
+         static_cast<std::size_t>((jF * nZeta + k) * nThetaEff + l)] = acc;
+}
+
+__global__ void k_dealias_inv_packed(
+    int n_config, int ns_force_local, int ns_con_local, int mpol, int ntor,
+    int nZeta, int nThetaReduced, int nThetaEff, int nnyq2_plus_1,
+    const double* __restrict__ gsc, const double* __restrict__ gcs,
+    const double* __restrict__ sinmu, const double* __restrict__ cosmu,
+    const double* __restrict__ cosnv, const double* __restrict__ sinnv,
+    const double* __restrict__ faccon, double* __restrict__ m_gCon,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  int ks_per_warp = static_cast<int>(blockDim.x) / nThetaReduced;
+  if (ks_per_warp < 1) {
+    ks_per_warp = 1;
+  }
+  const int z_idx = static_cast<int>(blockIdx.z);
+  const int config = z_idx / ns_force_local;
+  const int jF = z_idx - config * ns_force_local;
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
+  const int kk = static_cast<int>(threadIdx.x) / nThetaReduced;
+  const int l = static_cast<int>(threadIdx.x) - kk * nThetaReduced;
+  const int k = static_cast<int>(blockIdx.y) * ks_per_warp + kk;
+  if (jF >= ns_force_local || kk >= ks_per_warp || k >= nZeta ||
+      l >= nThetaReduced) {
     return;
   }
   const std::size_t cfg_spec =

@@ -170,4 +170,174 @@ void FlushFwdGeomScalarsToHost(double* m_r1_e, double* m_r1_o, double* m_z1_e) {
   S.fwd_geom_pending = false;
 }
 
+void FlushPressureScalarsToHost(double& m_thermal_out, double& m_magnetic_out,
+                                double& m_mhd_out, bool sync_stream) {
+  auto& S = State();
+  if (sync_stream && S.stream != nullptr) {
+    CudaCheck(cudaStreamSynchronize(S.stream), "pressure scalars stream sync");
+  }
+  S.CommitPressureScalarsIfSynced();
+  if (S.pressure_scalars_cache.size() >= 3) {
+    m_thermal_out = S.pressure_scalars_cache[0];
+    m_magnetic_out = S.pressure_scalars_cache[1];
+    m_mhd_out = S.pressure_scalars_cache[2];
+  }
+}
+
+namespace {
+constexpr int kGraphWarmupCalls = 2;
+}  // namespace
+
+bool BeginUpdateSegment2GraphOrReplay(bool bypass_graph) {
+  auto& S = State();
+  if (S.stream == nullptr || bypass_graph) {
+    if (S.seg2_warmup_calls < kGraphWarmupCalls && S.stream != nullptr) {
+      S.seg2_warmup_calls += 1;
+    }
+    return false;
+  }
+  if (S.seg2_graph_captured) {
+    CudaCheck(cudaGraphLaunch(S.seg2_graph_exec, S.stream),
+              "seg2 graph launch (replay)");
+    S.pressure_scalars_pending = true;
+    return true;
+  }
+  if (S.seg2_warmup_calls < kGraphWarmupCalls) {
+    S.seg2_warmup_calls += 1;
+    return false;
+  }
+  CudaCheck(cudaStreamBeginCapture(S.stream, cudaStreamCaptureModeThreadLocal),
+            "begin capture seg2 graph");
+  S.seg2_in_capture = true;
+  return false;
+}
+
+void EndUpdateSegment2GraphOrLaunch() {
+  auto& S = State();
+  if (S.stream == nullptr || !S.seg2_in_capture) {
+    return;
+  }
+  CudaCheck(cudaStreamEndCapture(S.stream, &S.seg2_graph),
+            "end capture seg2 graph");
+  CudaCheck(cudaGraphInstantiate(&S.seg2_graph_exec, S.seg2_graph, 0),
+            "graph instantiate seg2");
+  S.seg2_graph_captured = true;
+  S.seg2_in_capture = false;
+  CudaCheck(cudaGraphLaunch(S.seg2_graph_exec, S.stream),
+            "seg2 graph launch (first)");
+  S.pressure_scalars_pending = true;
+}
+
+bool BeginUpdateSegment3GraphOrReplay(bool bypass_graph, bool vacuum_active) {
+  auto& S = State();
+  if (S.stream == nullptr) {
+    return false;
+  }
+  const int key =
+      (vacuum_active ? 1 : 0) | ((S.bufs.d_rbsq && S.rbsq_staged) ? 2 : 0);
+  if (S.seg3_graph_captured && S.seg3_capture_key != key) {
+    if (S.seg3_graph_exec != nullptr) {
+      cudaGraphExecDestroy(S.seg3_graph_exec);
+      S.seg3_graph_exec = nullptr;
+    }
+    if (S.seg3_graph != nullptr) {
+      cudaGraphDestroy(S.seg3_graph);
+      S.seg3_graph = nullptr;
+    }
+    S.seg3_graph_captured = false;
+    S.seg3_warmup_calls = 0;
+    S.seg3_capture_key = -1;
+  }
+  if (bypass_graph) {
+    if (S.seg3_warmup_calls < kGraphWarmupCalls) {
+      S.seg3_warmup_calls += 1;
+    }
+    return false;
+  }
+  if (S.seg3_graph_captured) {
+    CudaCheck(cudaGraphLaunch(S.seg3_graph_exec, S.stream),
+              "seg3 graph launch (replay)");
+    return true;
+  }
+  if (S.seg3_warmup_calls < kGraphWarmupCalls) {
+    S.seg3_warmup_calls += 1;
+    return false;
+  }
+  S.seg3_pending_key = key;
+  CudaCheck(cudaStreamBeginCapture(S.stream, cudaStreamCaptureModeThreadLocal),
+            "begin capture seg3 graph");
+  S.seg3_in_capture = true;
+  return false;
+}
+
+void EndUpdateSegment3GraphOrLaunch() {
+  auto& S = State();
+  if (S.stream == nullptr || !S.seg3_in_capture) {
+    return;
+  }
+  CudaCheck(cudaStreamEndCapture(S.stream, &S.seg3_graph),
+            "end capture seg3 graph");
+  CudaCheck(cudaGraphInstantiate(&S.seg3_graph_exec, S.seg3_graph, 0),
+            "graph instantiate seg3");
+  S.seg3_graph_captured = true;
+  S.seg3_capture_key = S.seg3_pending_key;
+  S.seg3_in_capture = false;
+  CudaCheck(cudaGraphLaunch(S.seg3_graph_exec, S.stream),
+            "seg3 graph launch (first)");
+}
+
+bool BeginUpdateSegment4GraphOrReplay(bool bypass_graph, int jMax) {
+  auto& S = State();
+  if (S.stream == nullptr) {
+    return false;
+  }
+  if (S.seg4_graph_captured && jMax != S.seg4_last_jMax) {
+    if (S.seg4_graph_exec != nullptr) {
+      cudaGraphExecDestroy(S.seg4_graph_exec);
+      S.seg4_graph_exec = nullptr;
+    }
+    if (S.seg4_graph != nullptr) {
+      cudaGraphDestroy(S.seg4_graph);
+      S.seg4_graph = nullptr;
+    }
+    S.seg4_graph_captured = false;
+    S.seg4_warmup_calls = 0;
+  }
+  S.seg4_last_jMax = jMax;
+  if (bypass_graph) {
+    if (S.seg4_warmup_calls < kGraphWarmupCalls) {
+      S.seg4_warmup_calls += 1;
+    }
+    return false;
+  }
+  if (S.seg4_graph_captured) {
+    CudaCheck(cudaGraphLaunch(S.seg4_graph_exec, S.stream),
+              "seg4 graph launch (replay)");
+    return true;
+  }
+  if (S.seg4_warmup_calls < kGraphWarmupCalls) {
+    S.seg4_warmup_calls += 1;
+    return false;
+  }
+  CudaCheck(cudaStreamBeginCapture(S.stream, cudaStreamCaptureModeThreadLocal),
+            "begin capture seg4 graph");
+  S.seg4_in_capture = true;
+  return false;
+}
+
+void EndUpdateSegment4GraphOrLaunch() {
+  auto& S = State();
+  if (S.stream == nullptr || !S.seg4_in_capture) {
+    return;
+  }
+  CudaCheck(cudaStreamEndCapture(S.stream, &S.seg4_graph),
+            "end capture seg4 graph");
+  CudaCheck(cudaGraphInstantiate(&S.seg4_graph_exec, S.seg4_graph, 0),
+            "graph instantiate seg4");
+  S.seg4_graph_captured = true;
+  S.seg4_in_capture = false;
+  CudaCheck(cudaGraphLaunch(S.seg4_graph_exec, S.stream),
+            "seg4 graph launch (first)");
+}
+
 }  // namespace vmecpp

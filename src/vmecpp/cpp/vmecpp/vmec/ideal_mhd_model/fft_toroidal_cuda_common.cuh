@@ -399,6 +399,7 @@ struct CudaBuffers {
 
   DeviceBuffer<double> d_scalar;
   DeviceBuffer<double> d_pressure_scalars;
+  PinnedBuffer<double> h_pressure_scalars;
   DeviceBuffer<double> d_jac_minmax;
   DeviceBuffer<double> d_residuals_partial;
   DeviceBuffer<double> d_residuals_partials_K;
@@ -446,6 +447,28 @@ struct CudaToroidalState {
   cudaStream_t stream = nullptr;
   cufftHandle cufft_plan = 0;
   cufftHandle cufft_plan_r2c = 0;
+  int thomas_smem_attr_cached = 0;
+
+  cudaGraph_t seg2_graph = nullptr;
+  cudaGraphExec_t seg2_graph_exec = nullptr;
+  int seg2_warmup_calls = 0;
+  bool seg2_graph_captured = false;
+  bool seg2_in_capture = false;
+
+  cudaGraph_t seg3_graph = nullptr;
+  cudaGraphExec_t seg3_graph_exec = nullptr;
+  int seg3_warmup_calls = 0;
+  bool seg3_graph_captured = false;
+  bool seg3_in_capture = false;
+  int seg3_capture_key = -1;
+  int seg3_pending_key = -1;
+
+  cudaGraph_t seg4_graph = nullptr;
+  cudaGraphExec_t seg4_graph_exec = nullptr;
+  int seg4_warmup_calls = 0;
+  bool seg4_graph_captured = false;
+  bool seg4_in_capture = false;
+  int seg4_last_jMax = -1;
 
   CudaBuffers bufs;
 
@@ -479,6 +502,7 @@ struct CudaToroidalState {
   double* d_zCon = nullptr;
 
   bool fwd_geom_pending = false;
+  bool pressure_scalars_pending = false;
   int fwd_geom_outer_idx = -1;
   int fwd_geom_inner_idx = -1;
 
@@ -580,6 +604,59 @@ struct CudaToroidalState {
   CudaToroidalState& operator=(const CudaToroidalState&) = delete;
   ~CudaToroidalState() { ReleaseAll(/*shutting_down=*/true); }
 
+  void DestroyGraphs(bool call_cuda_api = true) noexcept {
+    if (call_cuda_api) {
+      if (seg2_graph_exec != nullptr) {
+        cudaGraphExecDestroy(seg2_graph_exec);
+      }
+      if (seg2_graph != nullptr) {
+        cudaGraphDestroy(seg2_graph);
+      }
+      if (seg3_graph_exec != nullptr) {
+        cudaGraphExecDestroy(seg3_graph_exec);
+      }
+      if (seg3_graph != nullptr) {
+        cudaGraphDestroy(seg3_graph);
+      }
+      if (seg4_graph_exec != nullptr) {
+        cudaGraphExecDestroy(seg4_graph_exec);
+      }
+      if (seg4_graph != nullptr) {
+        cudaGraphDestroy(seg4_graph);
+      }
+    }
+    seg2_graph = nullptr;
+    seg2_graph_exec = nullptr;
+    seg2_warmup_calls = 0;
+    seg2_graph_captured = false;
+    seg2_in_capture = false;
+
+    seg3_graph = nullptr;
+    seg3_graph_exec = nullptr;
+    seg3_warmup_calls = 0;
+    seg3_graph_captured = false;
+    seg3_in_capture = false;
+    seg3_capture_key = -1;
+    seg3_pending_key = -1;
+
+    seg4_graph = nullptr;
+    seg4_graph_exec = nullptr;
+    seg4_warmup_calls = 0;
+    seg4_graph_captured = false;
+    seg4_in_capture = false;
+    seg4_last_jMax = -1;
+  }
+
+  void CommitPressureScalarsIfSynced() {
+    if (!pressure_scalars_pending || !bufs.h_pressure_scalars) {
+      return;
+    }
+    const std::size_t count = static_cast<std::size_t>(3) * n_config_max;
+    pressure_scalars_cache.assign(bufs.h_pressure_scalars.data(),
+                                  bufs.h_pressure_scalars.data() + count);
+    pressure_scalars_pending = false;
+  }
+
   void DestroyPlans() noexcept {
     if (cufft_plan != 0) {
       cufftDestroy(cufft_plan);
@@ -608,6 +685,7 @@ struct CudaToroidalState {
     d_lu_e = d_lu_o = d_lv_e = d_lv_o = nullptr;
     d_rCon = d_zCon = nullptr;
     fwd_geom_pending = false;
+    pressure_scalars_pending = false;
     sqrtSH_staged = false;
     massH_staged = false;
     currH_staged = false;
@@ -670,6 +748,7 @@ struct CudaToroidalState {
 
   void ReleaseAll(bool shutting_down) noexcept {
     if (!shutting_down) {
+      DestroyGraphs(/*call_cuda_api=*/true);
       DestroyPlans();
       if (stream != nullptr) {
         const cudaError_t err = cudaStreamDestroy(stream);
@@ -683,13 +762,19 @@ struct CudaToroidalState {
       if (stream != nullptr) {
         const cudaError_t probe = cudaStreamQuery(stream);
         if (probe != cudaErrorCudartUnloading) {
+          DestroyGraphs(/*call_cuda_api=*/true);
           DestroyPlans();
           cudaStreamDestroy(stream);
+        } else {
+          DestroyGraphs(/*call_cuda_api=*/false);
         }
         stream = nullptr;
+      } else {
+        DestroyGraphs(/*call_cuda_api=*/false);
       }
     }
     ResetCachedShapes();
+    thomas_smem_attr_cached = 0;
     high_water_budget_bytes = 0;
     initialized = false;
     active_device = -1;
@@ -739,6 +824,7 @@ struct CudaToroidalState {
                int nZeta, int nThetaReduced, int nThetaEff,
                int n_config_max_in = 1) {
     EnsureInitialized();
+    DestroyGraphs(/*call_cuda_api=*/true);
 
     const int ns_alloc = ReserveNs(std::max(ns_local, ns_con_local));
     const long long target_budget = CudaBudgetRawBytes(
@@ -836,6 +922,7 @@ struct CudaToroidalState {
     rbsq_staged = false;
     rbsq_per_cfg_cached = -1;
     fwd_geom_pending = false;
+    pressure_scalars_pending = false;
 
     ns_h_cached = -1;
     nZnT_cached = -1;
@@ -973,6 +1060,10 @@ struct CudaToroidalState {
                                nZeta, nullptr, 1, nhalf, CUFFT_D2Z, batch),
                  "cufftPlanMany D2Z");
       CufftCheck(cufftSetStream(cufft_plan_r2c, stream), "cufftSetStream D2Z");
+    }
+
+    if (n_config_max > 1) {
+      EnsureActivePerCfgBuffer();
     }
 
     ns_local_cached = ns_local;
@@ -1155,6 +1246,7 @@ struct CudaToroidalState {
     const std::size_t n_cfg_sz = static_cast<std::size_t>(n_config_max);
     bufs.d_scalar.Ensure(n_cfg_sz, "alloc d_scalar");
     bufs.d_pressure_scalars.Ensure(3 * n_cfg_sz, "alloc d_pressure_scalars");
+    bufs.h_pressure_scalars.Ensure(3 * n_cfg_sz, "alloc h_pressure_scalars");
     bufs.d_jac_minmax.Ensure(2 * n_cfg_sz, "alloc d_jac_minmax");
     bufs.d_fnorm_scalars.Ensure(2 * n_cfg_sz, "alloc d_fnorm_scalars");
     bufs.d_residuals_partial.Ensure(kResidualsScalars * n_cfg_sz,
@@ -1359,6 +1451,11 @@ struct CudaToroidalState {
   }
 
   void ResetForNewVmecRun(int ns_max, int n_config, bool distinct) {
+    if (initialized && stream != nullptr) {
+      DestroyGraphs(/*call_cuda_api=*/true);
+    } else {
+      DestroyGraphs(/*call_cuda_api=*/false);
+    }
     ns_max_run = std::max(0, ns_max);
     n_config_run = std::max(1, n_config);
     batch_distinct_run = distinct;
@@ -2170,6 +2267,55 @@ __global__ void k_assemble_rz_preconditioner(
     double* __restrict__ d_dR, double* __restrict__ d_bR,
     double* __restrict__ d_aZ, double* __restrict__ d_dZ,
     double* __restrict__ d_bZ, int* __restrict__ d_jMin,
+    const std::uint8_t* __restrict__ d_active_per_cfg);
+
+__global__ __launch_bounds__(128, 5) void k_scatter_main_and_con_packed(
+    int n_config, int ns_local, int ns_con_local, int mpol, int nZeta,
+    int nThetaReduced, int nThetaEff, const double* __restrict__ Y,
+    const double* __restrict__ cosmu, const double* __restrict__ sinmu,
+    const double* __restrict__ cosmum, const double* __restrict__ sinmum,
+    const double* __restrict__ xmpq, const double* __restrict__ sqrtSF,
+    double* __restrict__ r1_e, double* __restrict__ r1_o,
+    double* __restrict__ ru_e, double* __restrict__ ru_o,
+    double* __restrict__ rv_e, double* __restrict__ rv_o,
+    double* __restrict__ z1_e, double* __restrict__ z1_o,
+    double* __restrict__ zu_e, double* __restrict__ zu_o,
+    double* __restrict__ zv_e, double* __restrict__ zv_o,
+    double* __restrict__ lu_e, double* __restrict__ lu_o,
+    double* __restrict__ lv_e, double* __restrict__ lv_o,
+    double* __restrict__ rCon, double* __restrict__ zCon,
+    const std::uint8_t* __restrict__ d_active_per_cfg);
+
+__global__ __launch_bounds__(128, 6) void k_compute_mhd_forces_pair(
+    int n_config, int ns_local, int ns_force_local, int nZnT, bool lthreed,
+    int nsMinF, int nsMinF1, int nsMinH, int nsMaxH, int jMaxRZ, double deltaS,
+    const double* __restrict__ r1_e, const double* __restrict__ r1_o,
+    const double* __restrict__ ru_e, const double* __restrict__ ru_o,
+    const double* __restrict__ rv_e, const double* __restrict__ rv_o,
+    const double* __restrict__ zu_e, const double* __restrict__ zu_o,
+    const double* __restrict__ zv_e, const double* __restrict__ zv_o,
+    const double* __restrict__ z1_o, const double* __restrict__ r12,
+    const double* __restrict__ ru12, const double* __restrict__ zu12,
+    const double* __restrict__ rs, const double* __restrict__ zs,
+    const double* __restrict__ tau, const double* __restrict__ totalPressure,
+    const double* __restrict__ gsqrt, const double* __restrict__ bsupu,
+    const double* __restrict__ bsupv, const double* __restrict__ sqrtSF,
+    const double* __restrict__ sqrtSH, double* __restrict__ armn_e,
+    double* __restrict__ armn_o, double* __restrict__ azmn_e,
+    double* __restrict__ azmn_o, double* __restrict__ brmn_e,
+    double* __restrict__ brmn_o, double* __restrict__ bzmn_e,
+    double* __restrict__ bzmn_o, double* __restrict__ crmn_e,
+    double* __restrict__ crmn_o, double* __restrict__ czmn_e,
+    double* __restrict__ czmn_o,
+    const std::uint8_t* __restrict__ d_active_per_cfg);
+
+__global__ void k_dealias_inv_packed(
+    int n_config, int ns_force_local, int ns_con_local, int mpol, int ntor,
+    int nZeta, int nThetaReduced, int nThetaEff, int nnyq2_plus_1,
+    const double* __restrict__ gsc, const double* __restrict__ gcs,
+    const double* __restrict__ sinmu, const double* __restrict__ cosmu,
+    const double* __restrict__ cosnv, const double* __restrict__ sinnv,
+    const double* __restrict__ faccon, double* __restrict__ m_gCon,
     const std::uint8_t* __restrict__ d_active_per_cfg);
 
 }  // namespace vmecpp

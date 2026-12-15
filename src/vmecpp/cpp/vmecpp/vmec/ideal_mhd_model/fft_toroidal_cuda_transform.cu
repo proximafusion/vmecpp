@@ -198,19 +198,38 @@ void FourierToReal3DSymmFastPoloidalCuda(const FourierGeometry& physical_x,
     constexpr int kWarpsPerBlock = 4;
     const int z_total = ns_local * S.n_config_max;
     const int z_blocks = (z_total + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    const dim3 scatter_blocks((nThetaReduced + 31) / 32, nZeta, z_blocks);
-    const dim3 scatter_tpb(32, kWarpsPerBlock, 1);
-    const std::size_t smem_bytes =
-        sizeof(double) * kWarpsPerBlock * mpol * kBatch;
-    k_scatter_main_and_con<<<scatter_blocks, scatter_tpb, smem_bytes, st>>>(
-        S.n_config_max, ns_local, ns_con_local, mpol, nZeta, nThetaReduced,
-        nThetaEff, S.bufs.d_Y.data(), S.bufs.d_cosmu.data(),
-        S.bufs.d_sinmu.data(), S.bufs.d_cosmum.data(), S.bufs.d_sinmum.data(),
-        S.d_xmpq, S.d_sqrtSF, S.d_r1_e, S.d_r1_o, S.d_ru_e, S.d_ru_o, S.d_rv_e,
-        S.d_rv_o, S.d_z1_e, S.d_z1_o, S.d_zu_e, S.d_zu_o, S.d_zv_e, S.d_zv_o,
-        S.d_lu_e, S.d_lu_o, S.d_lv_e, S.d_lv_o, S.d_rCon, S.d_zCon,
-        active_mask);
-    CudaCheck(cudaGetLastError(), "k_scatter_main_and_con launch");
+    const int ks_per_warp = (nThetaReduced > 0) ? (32 / nThetaReduced) : 0;
+    const std::size_t pk_smem = sizeof(double) * kWarpsPerBlock *
+                                static_cast<std::size_t>(ks_per_warp) * mpol *
+                                kBatch;
+    if (ks_per_warp >= 2 && (32 % nThetaReduced) == 0 && pk_smem <= 24 * 1024) {
+      const dim3 pk_blocks(1, (nZeta + ks_per_warp - 1) / ks_per_warp,
+                           z_blocks);
+      const dim3 pk_tpb(32, kWarpsPerBlock, 1);
+      k_scatter_main_and_con_packed<<<pk_blocks, pk_tpb, pk_smem, st>>>(
+          S.n_config_max, ns_local, ns_con_local, mpol, nZeta, nThetaReduced,
+          nThetaEff, S.bufs.d_Y.data(), S.bufs.d_cosmu.data(),
+          S.bufs.d_sinmu.data(), S.bufs.d_cosmum.data(), S.bufs.d_sinmum.data(),
+          S.d_xmpq, S.d_sqrtSF, S.d_r1_e, S.d_r1_o, S.d_ru_e, S.d_ru_o,
+          S.d_rv_e, S.d_rv_o, S.d_z1_e, S.d_z1_o, S.d_zu_e, S.d_zu_o, S.d_zv_e,
+          S.d_zv_o, S.d_lu_e, S.d_lu_o, S.d_lv_e, S.d_lv_o, S.d_rCon, S.d_zCon,
+          active_mask);
+      CudaCheck(cudaGetLastError(), "k_scatter_main_and_con_packed launch");
+    } else {
+      const dim3 scatter_blocks((nThetaReduced + 31) / 32, nZeta, z_blocks);
+      const dim3 scatter_tpb(32, kWarpsPerBlock, 1);
+      const std::size_t smem_bytes =
+          sizeof(double) * kWarpsPerBlock * mpol * kBatch;
+      k_scatter_main_and_con<<<scatter_blocks, scatter_tpb, smem_bytes, st>>>(
+          S.n_config_max, ns_local, ns_con_local, mpol, nZeta, nThetaReduced,
+          nThetaEff, S.bufs.d_Y.data(), S.bufs.d_cosmu.data(),
+          S.bufs.d_sinmu.data(), S.bufs.d_cosmum.data(), S.bufs.d_sinmum.data(),
+          S.d_xmpq, S.d_sqrtSF, S.d_r1_e, S.d_r1_o, S.d_ru_e, S.d_ru_o,
+          S.d_rv_e, S.d_rv_o, S.d_z1_e, S.d_z1_o, S.d_zu_e, S.d_zu_o, S.d_zv_e,
+          S.d_zv_o, S.d_lu_e, S.d_lu_o, S.d_lv_e, S.d_lv_o, S.d_rCon, S.d_zCon,
+          active_mask);
+      CudaCheck(cudaGetLastError(), "k_scatter_main_and_con launch");
+    }
   }
 
   const int nZnT = nZeta * nThetaEff;

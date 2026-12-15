@@ -147,3 +147,31 @@ restore copies the backup back into the position buffers and zeroes the
 device velocity buffers. An early bad Jacobian triggers host magnetic-axis
 recomputation and calls `InvalidatePtsXCuda()` so the retry stages clean state
 from the recomputed axis.
+
+## CUDA Graphs and Specialized Kernels
+
+Between host synchronization boundaries and cuFFT launches, `IdealMhdModel::update`
+captures three pure-kernel segments on the thread-local stream after two warmup
+iterations per multigrid stage and replays them via `cudaGraphLaunch`:
+
+- **Segment 2** (`computeMetricElements` through `hybridLambdaForce`): differential
+  volume, contravariant and covariant magnetic field, kinetic and magnetic
+  pressure reductions (staged to `CudaToroidalState`-owned page-locked memory),
+  radial force balance, and hybrid lambda force. Bypassed on `iter2 == 1` and
+  invalidated whenever `InvalidateStagedCurrHCuda()` updates prescribed current.
+- **Segment 3** (`effectiveConstraintForce` through `assembleTotalForces`):
+  spectral constraint force, forward/inverse de-aliasing, real-space MHD forces,
+  and total force assembly (keyed on vacuum-edge activation state so free-boundary
+  transitions re-capture automatically).
+- **Segment 4** (`applyM1Preconditioner` through `applyLambdaPreconditioner`):
+  `m = 1` diagonal preconditioning, `R`/`Z` tridiagonal assembly and solve, and
+  `lambda` preconditioning (keyed on `jMax`).
+
+All captured graphs are destroyed on new `Vmec::run` entry, multigrid `Reshape`,
+and thread workspace release, and graph capture is bypassed whenever a debug
+`VmecCheckpoint` is requested. When `nThetaReduced` divides the 32-lane warp size
+with at least two toroidal planes per warp (`nThetaReduced` in `{2, 4, 8, 16}`),
+`k_scatter_main_and_con_packed` and `k_dealias_inv_packed` pack multiple toroidal
+planes per warp so all 32 lanes execute; when `ns_force_local` is even,
+`k_compute_mhd_forces_pair` processes adjacent radial force surfaces per block,
+sharing the intermediate half-grid slab in shared memory.

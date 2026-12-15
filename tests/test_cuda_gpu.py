@@ -796,3 +796,75 @@ def test_active_cuda_device_preserved(cma_input):
         t.join()
         assert not errors, errors
         assert holder == [1]
+
+
+def test_midrun_callback_current_invalidates_captured_graph(cth_like_input):
+    # Mutate curr_h once at iteration 6 (after seg2 CUDA Graph capture on
+    # iteration 4) and verify exact parity with the CPU solver's trajectory.
+    vi = cth_like_input
+
+    def zero_after_graph_capture(state: vmecpp.SolverState) -> None:
+        if state.iteration >= 6:
+            state.curr_h[:] = 0.0
+
+    out = vmecpp.run(
+        vi,
+        max_threads=1,
+        verbose=False,
+        iteration_callback=zero_after_graph_capture,
+    )
+    assert out.wout.niter == 160
+    assert abs(out.wout.ctor) < 1e-8
+    _assert_reference(
+        out.wout,
+        {
+            "wb": 0.0012705549493859227,
+            "raxis_cc0": 0.786756772459726,
+            "iota_axis": 0.2999455786368805,
+            "iota_edge": 0.3520165696010476,
+        },
+    )
+
+
+def test_warp_packed_and_unpacked_poloidal_grids_agree(cma_input):
+    # ntheta = 30 -> nThetaReduced = 16 (warp-packed scatter + dealias_inv);
+    # ntheta = 38 -> nThetaReduced = 20 (unpacked fallback).
+    packed = vmecpp.run(
+        cma_input.model_copy(update={"ntheta": 30}), max_threads=1, verbose=False
+    )
+    unpacked = vmecpp.run(
+        cma_input.model_copy(update={"ntheta": 38}), max_threads=1, verbose=False
+    )
+    assert packed.wout.wb == pytest.approx(unpacked.wout.wb, rel=1e-5)
+    assert packed.wout.volume == pytest.approx(unpacked.wout.volume, rel=1e-5)
+
+
+def test_even_and_odd_force_surfaces_pair_kernel_parity(cma_input):
+    # ns = 49 -> ns_force_local = 48 (even: k_compute_mhd_forces_pair);
+    # ns = 50 -> ns_force_local = 49 (odd: k_compute_mhd_forces).
+    even_force = vmecpp.run(
+        cma_input.model_copy(
+            update={
+                "ns_array": np.array([17, 49]),
+                "ftol_array": np.array([1e-11, 1e-12]),
+                "niter_array": np.array([600, 2000]),
+            }
+        ),
+        max_threads=1,
+        verbose=False,
+    )
+    odd_force = vmecpp.run(
+        cma_input.model_copy(
+            update={
+                "ns_array": np.array([17, 50]),
+                "ftol_array": np.array([1e-11, 1e-12]),
+                "niter_array": np.array([600, 2000]),
+            }
+        ),
+        max_threads=1,
+        verbose=False,
+    )
+    assert even_force.wout.wb == pytest.approx(odd_force.wout.wb, rel=2e-4)
+    assert even_force.wout.iotaf[-1] == pytest.approx(
+        odd_force.wout.iotaf[-1], rel=2e-4
+    )

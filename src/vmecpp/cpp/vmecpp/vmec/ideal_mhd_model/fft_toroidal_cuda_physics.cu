@@ -361,7 +361,13 @@ void RzConIntoVolumeCuda(const RadialPartitioning& r, const Sizes& s,
   CudaCheck(cudaGetLastError(), "k_rzcon_into_volume launch");
 }
 
-void InvalidateStagedCurrHCuda() { State().currH_staged = false; }
+void InvalidateStagedCurrHCuda() {
+  auto& S = State();
+  S.currH_staged = false;
+  if (S.initialized && S.stream != nullptr) {
+    S.DestroyGraphs(/*call_cuda_api=*/true);
+  }
+}
 
 void ComputeBContraCuda(const RadialPartitioning& r, const Sizes& s,
                         const FlowControl& fc, int ncurr, double lamscale,
@@ -737,21 +743,43 @@ void ComputeMHDForcesCuda(const RadialPartitioning& r, const Sizes& s,
   const int jMaxRZ =
       lfreeb ? std::min(r.nsMaxF, fc.ns) : std::min(r.nsMaxF, fc.ns - 1);
   constexpr int kTpb = 64;
-  const dim3 blocks((s.nZnT + kTpb - 1) / kTpb, ns_force_local, S.n_config_max);
-  k_compute_mhd_forces<<<blocks, kTpb, 0, S.stream>>>(
-      S.n_config_max, S.ns_local_cached, ns_force_local, s.nZnT, s.lthreed,
-      r.nsMinF, r.nsMinF1, r.nsMinH, r.nsMaxH, jMaxRZ, deltaS, S.d_r1_e,
-      S.d_r1_o, S.d_ru_e, S.d_ru_o, S.d_rv_e, S.d_rv_o, S.d_zu_e, S.d_zu_o,
-      S.d_zv_e, S.d_zv_o, S.d_z1_o, S.bufs.d_r12.data(), S.bufs.d_ru12.data(),
-      S.bufs.d_zu12.data(), S.bufs.d_rs.data(), S.bufs.d_zs.data(),
-      S.bufs.d_tau.data(), S.bufs.d_totalPressure.data(), S.bufs.d_gsqrt.data(),
-      S.bufs.d_bsupu.data(), S.bufs.d_bsupv.data(), S.d_sqrtSF,
-      S.bufs.d_sqrtSH.data(), S.bufs.d_armn_e.data(), S.bufs.d_armn_o.data(),
-      S.bufs.d_azmn_e.data(), S.bufs.d_azmn_o.data(), S.bufs.d_brmn_e.data(),
-      S.bufs.d_brmn_o.data(), S.bufs.d_bzmn_e.data(), S.bufs.d_bzmn_o.data(),
-      S.bufs.d_crmn_e.data(), S.bufs.d_crmn_o.data(), S.bufs.d_czmn_e.data(),
-      S.bufs.d_czmn_o.data(), S.ActiveMaskPtr());
-  CudaCheck(cudaGetLastError(), "k_compute_mhd_forces launch");
+  if ((ns_force_local % 2) == 0) {
+    const dim3 blocks_p((s.nZnT + kTpb - 1) / kTpb, ns_force_local / 2,
+                        S.n_config_max);
+    const dim3 tpb_p(kTpb, 2, 1);
+    constexpr std::size_t kSmemBytes = sizeof(double) * 10 * kTpb;
+    k_compute_mhd_forces_pair<<<blocks_p, tpb_p, kSmemBytes, S.stream>>>(
+        S.n_config_max, S.ns_local_cached, ns_force_local, s.nZnT, s.lthreed,
+        r.nsMinF, r.nsMinF1, r.nsMinH, r.nsMaxH, jMaxRZ, deltaS, S.d_r1_e,
+        S.d_r1_o, S.d_ru_e, S.d_ru_o, S.d_rv_e, S.d_rv_o, S.d_zu_e, S.d_zu_o,
+        S.d_zv_e, S.d_zv_o, S.d_z1_o, S.bufs.d_r12.data(), S.bufs.d_ru12.data(),
+        S.bufs.d_zu12.data(), S.bufs.d_rs.data(), S.bufs.d_zs.data(),
+        S.bufs.d_tau.data(), S.bufs.d_totalPressure.data(),
+        S.bufs.d_gsqrt.data(), S.bufs.d_bsupu.data(), S.bufs.d_bsupv.data(),
+        S.d_sqrtSF, S.bufs.d_sqrtSH.data(), S.bufs.d_armn_e.data(),
+        S.bufs.d_armn_o.data(), S.bufs.d_azmn_e.data(), S.bufs.d_azmn_o.data(),
+        S.bufs.d_brmn_e.data(), S.bufs.d_brmn_o.data(), S.bufs.d_bzmn_e.data(),
+        S.bufs.d_bzmn_o.data(), S.bufs.d_crmn_e.data(), S.bufs.d_crmn_o.data(),
+        S.bufs.d_czmn_e.data(), S.bufs.d_czmn_o.data(), S.ActiveMaskPtr());
+    CudaCheck(cudaGetLastError(), "k_compute_mhd_forces_pair launch");
+  } else {
+    const dim3 blocks((s.nZnT + kTpb - 1) / kTpb, ns_force_local,
+                      S.n_config_max);
+    k_compute_mhd_forces<<<blocks, kTpb, 0, S.stream>>>(
+        S.n_config_max, S.ns_local_cached, ns_force_local, s.nZnT, s.lthreed,
+        r.nsMinF, r.nsMinF1, r.nsMinH, r.nsMaxH, jMaxRZ, deltaS, S.d_r1_e,
+        S.d_r1_o, S.d_ru_e, S.d_ru_o, S.d_rv_e, S.d_rv_o, S.d_zu_e, S.d_zu_o,
+        S.d_zv_e, S.d_zv_o, S.d_z1_o, S.bufs.d_r12.data(), S.bufs.d_ru12.data(),
+        S.bufs.d_zu12.data(), S.bufs.d_rs.data(), S.bufs.d_zs.data(),
+        S.bufs.d_tau.data(), S.bufs.d_totalPressure.data(),
+        S.bufs.d_gsqrt.data(), S.bufs.d_bsupu.data(), S.bufs.d_bsupv.data(),
+        S.d_sqrtSF, S.bufs.d_sqrtSH.data(), S.bufs.d_armn_e.data(),
+        S.bufs.d_armn_o.data(), S.bufs.d_azmn_e.data(), S.bufs.d_azmn_o.data(),
+        S.bufs.d_brmn_e.data(), S.bufs.d_brmn_o.data(), S.bufs.d_bzmn_e.data(),
+        S.bufs.d_bzmn_o.data(), S.bufs.d_crmn_e.data(), S.bufs.d_crmn_o.data(),
+        S.bufs.d_czmn_e.data(), S.bufs.d_czmn_o.data(), S.ActiveMaskPtr());
+    CudaCheck(cudaGetLastError(), "k_compute_mhd_forces launch");
+  }
 }
 
 void ComputeForceNormsCuda(const RadialPartitioning& r, const Sizes& s,
@@ -819,9 +847,15 @@ void ComputeForceNormsCuda(const RadialPartitioning& r, const Sizes& s,
   }
 
   CudaCheck(cudaStreamSynchronize(S.stream), "fnorm stream sync");
+  S.CommitPressureScalarsIfSynced();
 
-  const double energyDensity =
-      std::max(magneticEnergy, thermalEnergy) / plasmaVolume;
+  const double mag_e = (S.pressure_scalars_cache.size() >= 3)
+                           ? S.pressure_scalars_cache[1]
+                           : magneticEnergy;
+  const double thm_e = (S.pressure_scalars_cache.size() >= 3)
+                           ? S.pressure_scalars_cache[0]
+                           : thermalEnergy;
+  const double energyDensity = std::max(mag_e, thm_e) / plasmaVolume;
   m_fNormRZ_out =
       1.0 / (S.fnorm_scalars_cache[0] * energyDensity * energyDensity);
   m_fNormL_out = 1.0 / (S.fnorm_scalars_cache[1] * lamscale * lamscale);
@@ -940,28 +974,18 @@ void PressureAndEnergiesCuda(const RadialPartitioning& r, const Sizes& s,
       S.bufs.d_pressure_scalars.data(), active_mask);
   CudaCheck(cudaGetLastError(), "k_pres_final_reduce launch");
 
-  CudaCheck(cudaMemcpyAsync(&m_thermalEnergy_out,
-                            &S.bufs.d_pressure_scalars.data()[0],
-                            sizeof(double), cudaMemcpyDeviceToHost, S.stream),
-            "d2h pressure thermal");
-  CudaCheck(cudaMemcpyAsync(&m_magneticEnergy_out,
-                            &S.bufs.d_pressure_scalars.data()[1],
-                            sizeof(double), cudaMemcpyDeviceToHost, S.stream),
-            "d2h pressure magnetic");
-  CudaCheck(
-      cudaMemcpyAsync(&m_mhdEnergy_out, &S.bufs.d_pressure_scalars.data()[2],
-                      sizeof(double), cudaMemcpyDeviceToHost, S.stream),
-      "d2h pressure mhd");
-
-  const int n_cfg = S.n_config_max;
-  if (static_cast<int>(S.pressure_scalars_cache.size()) != 3 * n_cfg) {
-    S.pressure_scalars_cache.assign(static_cast<std::size_t>(3) * n_cfg, 0.0);
-  }
-  CudaCheck(cudaMemcpyAsync(S.pressure_scalars_cache.data(),
+  // Stage into page-locked memory owned by CudaToroidalState so captured seg2
+  // graphs never retain external Vmec member addresses or pageable vectors.
+  (void)m_thermalEnergy_out;
+  (void)m_magneticEnergy_out;
+  (void)m_mhdEnergy_out;
+  const std::size_t scalar_count = static_cast<std::size_t>(3) * S.n_config_max;
+  CudaCheck(cudaMemcpyAsync(S.bufs.h_pressure_scalars.data(),
                             S.bufs.d_pressure_scalars.data(),
-                            sizeof(double) * S.pressure_scalars_cache.size(),
+                            sizeof(double) * scalar_count,
                             cudaMemcpyDeviceToHost, S.stream),
-            "d2h pressure scalars per-cfg");
+            "d2h pressure scalars pinned");
+  S.pressure_scalars_pending = true;
 }
 
 void ComputeInitialVolumeCuda(const RadialPartitioning& r,
@@ -1010,6 +1034,7 @@ void UpdateVolumeCuda(const RadialPartitioning& r, const FlowControl& fc,
                       sizeof(double) * n_cfg, cudaMemcpyDeviceToHost, S.stream),
       "d2h plasmaVolume");
   CudaCheck(cudaStreamSynchronize(S.stream), "plasmaVolume stream sync");
+  S.CommitPressureScalarsIfSynced();
   m_plasmaVolume_out = S.plasma_volume_cache[0];
 }
 
@@ -1345,12 +1370,14 @@ void ApplyRZPreconditionerCuda(const RadialPartitioning& r, const Sizes& s,
       CudaCheck(cudaErrorInvalidValue,
                 "rz radial solve: ns exceeds device shared-memory capacity");
     }
-    if (blk_smem > static_cast<std::size_t>(48 * 1024)) {
+    if (blk_smem > static_cast<std::size_t>(48 * 1024) &&
+        static_cast<int>(blk_smem) > S.thomas_smem_attr_cached) {
       CudaCheck(
           cudaFuncSetAttribute(k_apply_rz_thomas_block,
                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                static_cast<int>(blk_smem)),
           "cudaFuncSetAttribute thomas_block");
+      S.thomas_smem_attr_cached = static_cast<int>(blk_smem);
     }
     const int total_rows = S.n_config_max * mnsize;
     k_apply_rz_thomas_block<<<total_rows, kTpbBlk, blk_smem, st>>>(
@@ -1432,17 +1459,32 @@ void DeAliasConstraintForceCuda(const RadialPartitioning& r, const Sizes& s,
   }
 
   {
-    constexpr int kTpb = 32;
-    const dim3 b((s.nThetaReduced + kTpb - 1) / kTpb, s.nZeta,
-                 ns_force_local * S.n_config_max);
-    k_dealias_inv<<<b, kTpb, 0, st>>>(
-        S.n_config_max, ns_force_local, ns_con_local, s.mpol, s.ntor, s.nZeta,
-        s.nThetaReduced, s.nThetaEff, nnyq2_plus_1, S.bufs.d_dealias_gsc.data(),
-        S.bufs.d_dealias_gcs.data(), S.bufs.d_sinmu.data(),
-        S.bufs.d_cosmu.data(), S.bufs.d_dealias_cosnv.data(),
-        S.bufs.d_dealias_sinnv.data(), S.bufs.d_dealias_faccon.data(),
-        S.bufs.d_gCon.data(), active_mask);
-    CudaCheck(cudaGetLastError(), "k_dealias_inv launch");
+    const int ks_per_warp = (s.nThetaReduced > 0) ? (32 / s.nThetaReduced) : 0;
+    if (ks_per_warp >= 2 && (32 % s.nThetaReduced) == 0) {
+      const dim3 bp(1, (s.nZeta + ks_per_warp - 1) / ks_per_warp,
+                    ns_force_local * S.n_config_max);
+      const dim3 tp(32, 1, 1);
+      k_dealias_inv_packed<<<bp, tp, 0, st>>>(
+          S.n_config_max, ns_force_local, ns_con_local, s.mpol, s.ntor, s.nZeta,
+          s.nThetaReduced, s.nThetaEff, nnyq2_plus_1,
+          S.bufs.d_dealias_gsc.data(), S.bufs.d_dealias_gcs.data(),
+          S.bufs.d_sinmu.data(), S.bufs.d_cosmu.data(),
+          S.bufs.d_dealias_cosnv.data(), S.bufs.d_dealias_sinnv.data(),
+          S.bufs.d_dealias_faccon.data(), S.bufs.d_gCon.data(), active_mask);
+      CudaCheck(cudaGetLastError(), "k_dealias_inv_packed launch");
+    } else {
+      constexpr int kTpb = 32;
+      const dim3 b((s.nThetaReduced + kTpb - 1) / kTpb, s.nZeta,
+                   ns_force_local * S.n_config_max);
+      k_dealias_inv<<<b, kTpb, 0, st>>>(
+          S.n_config_max, ns_force_local, ns_con_local, s.mpol, s.ntor, s.nZeta,
+          s.nThetaReduced, s.nThetaEff, nnyq2_plus_1,
+          S.bufs.d_dealias_gsc.data(), S.bufs.d_dealias_gcs.data(),
+          S.bufs.d_sinmu.data(), S.bufs.d_cosmu.data(),
+          S.bufs.d_dealias_cosnv.data(), S.bufs.d_dealias_sinnv.data(),
+          S.bufs.d_dealias_faccon.data(), S.bufs.d_gCon.data(), active_mask);
+      CudaCheck(cudaGetLastError(), "k_dealias_inv launch");
+    }
   }
 }
 
