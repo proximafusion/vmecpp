@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <exception>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -39,6 +40,10 @@
 #include "vmecpp/vmec/geometry/vmec_geometry.h"
 #include "vmecpp/vmec/output_quantities/output_quantities.h"
 #include "vmecpp/vmec/profile_parameterization_data/profile_parameterization_data.h"
+
+#ifdef VMECPP_USE_CUDA
+#include "vmecpp/vmec/ideal_mhd_model/fft_toroidal_cuda.h"
+#endif  // VMECPP_USE_CUDA
 
 namespace {
 
@@ -278,6 +283,35 @@ int VacuumNtor(const vmecpp::VmecINDATA& indata) {
 int VacuumNfp(const vmecpp::VmecINDATA& indata, const vmecpp::Sizes& s) {
   return (s.nZeta == 1) ? 1 : indata.nfp;
 }
+
+#ifdef VMECPP_USE_CUDA
+void FlushDecomposedXFromDevice(
+    const vmecpp::Sizes& s,
+    const std::vector<std::unique_ptr<vmecpp::RadialPartitioning>>& r,
+    std::vector<std::unique_ptr<vmecpp::FourierGeometry>>& m_decomposed_x) {
+  for (std::size_t t = 0; t < m_decomposed_x.size(); ++t) {
+    const int ns_local = r[t]->nsMaxF1 - r[t]->nsMinF1;
+    vmecpp::FlushDecomposedXToHostCuda(
+        ns_local, s.mpol, s.ntor, s.lthreed, m_decomposed_x[t]->rmncc.data(),
+        m_decomposed_x[t]->rmnss.data(), m_decomposed_x[t]->zmnsc.data(),
+        m_decomposed_x[t]->zmncs.data(), m_decomposed_x[t]->lmnsc.data(),
+        m_decomposed_x[t]->lmncs.data());
+  }
+}
+#endif  // VMECPP_USE_CUDA
+
+template <typename Fn>
+auto CatchDeviceErrors(Fn&& fn) -> decltype(fn()) {
+#ifdef VMECPP_USE_CUDA
+  try {
+    return fn();
+  } catch (const std::exception& e) {
+    return absl::InternalError(e.what());
+  }
+#else
+  return fn();
+#endif  // VMECPP_USE_CUDA
+}
 }  // namespace
 
 Vmec::Vmec(const VmecINDATA& indata, std::optional<int> max_threads,
@@ -346,6 +380,49 @@ absl::StatusOr<bool> Vmec::run(const VmecCheckpoint& checkpoint,
         absl::StrFormat("maximum_multi_grid_step must be at least 1, but is %d",
                         maximum_multi_grid_step));
   }
+
+#ifdef VMECPP_USE_CUDA
+  if (indata_.lasym) {
+    return absl::UnimplementedError(
+        "non-stellarator-symmetric (lasym) runs are not supported by the "
+        "CUDA build; rebuild without VMECPP_USE_CUDA for lasym inputs");
+  }
+  if (indata_.lforbal) {
+    return absl::UnimplementedError(
+        "lforbal (the m = 1 force-balance modification) is not supported by "
+        "the CUDA build; rebuild without VMECPP_USE_CUDA for lforbal inputs");
+  }
+  if (s_.nThetaReduced > 256) {
+    return absl::UnimplementedError(absl::StrFormat(
+        "the CUDA build supports nThetaReduced up to 256; this input has "
+        "nThetaReduced = %d",
+        s_.nThetaReduced));
+  }
+  const int ns_max_cuda =
+      (indata_.ns_array.size() > 0) ? indata_.ns_array.maxCoeff() : 0;
+  {
+    const int ns_supported = vmecpp::CudaMaxRadialResolution();
+    if (ns_max_cuda > ns_supported) {
+      return absl::UnimplementedError(absl::StrFormat(
+          "the CUDA build supports radial resolutions up to ns = %d on this "
+          "device; this input requests ns = %d",
+          ns_supported, ns_max_cuda));
+    }
+    long long needed_bytes = 0;
+    long long free_bytes = 0;
+    if (!vmecpp::CudaVramBudgetCuda(ns_max_cuda, s_.mpol, s_.ntor, s_.nZeta,
+                                    s_.nThetaEff, &needed_bytes, &free_bytes)) {
+      return absl::ResourceExhaustedError(absl::StrFormat(
+          "the CUDA device does not have enough free memory for this run: "
+          "estimated need %lld MiB at ns = %d, free %lld MiB",
+          needed_bytes >> 20, ns_max_cuda, free_bytes >> 20));
+    }
+  }
+  vmecpp::ResetCudaStateForNewVmecRun(ns_max_cuda);
+  struct CudaRunScope {
+    ~CudaRunScope() { vmecpp::ClearPtsXInitializedCuda(); }
+  } cuda_run_scope;
+#endif  // VMECPP_USE_CUDA
 
   if (indata_.lfreeb && !magnetic_field_) {
     if (!mgrid_.IsLoaded()) {
@@ -606,6 +683,13 @@ absl::StatusOr<bool> Vmec::run(const VmecCheckpoint& checkpoint,
     }
   }
 
+#ifdef VMECPP_USE_CUDA
+  for (auto& mhd : m_) {
+    mhd->FlushForOutputCuda();
+  }
+  FlushDecomposedXFromDevice(s_, r_, decomposed_x_);
+#endif  // VMECPP_USE_CUDA
+
   // A converged free-boundary result must not rest on a vacuum field that was
   // clamped to the grid edge. h_.vacuum_status holds the last vacuum solve, so
   // a boundary that only left the grid transiently has already cleared it.
@@ -760,6 +844,10 @@ absl::StatusOr<bool> Vmec::InitializeRadial(
       old_xc_scaled_.resize(num_threads_);
       old_r_.resize(num_threads_);
 
+#ifdef VMECPP_USE_CUDA
+      FlushDecomposedXFromDevice(s_, r_, decomposed_x_);
+#endif  // VMECPP_USE_CUDA
+
       // expect that previous solution is available at this point
       for (int thread_id = 0; thread_id < num_threads_; ++thread_id) {
         old_xc_scaled_[thread_id] = std::make_unique<FourierGeometry>(
@@ -771,12 +859,18 @@ absl::StatusOr<bool> Vmec::InitializeRadial(
       }  // thread_id
     }
 
+#ifdef VMECPP_USE_CUDA
+    vmecpp::InvalidatePtsXCuda();
+    num_threads_ = GrantedThreads(vmec_adjust_num_threads(
+        /*max_threads=*/1, fc_.num_surfaces_to_distribute));
+#else
     // adjust parallellism for nsval at hand. The radial partitioning below
     // assigns every surface to one of num_threads_ threads, so num_threads_ is
     // the team the runtime grants, which OMP_THREAD_LIMIT or an enclosing
     // parallel region can make smaller than the request.
     num_threads_ = GrantedThreads(vmec_adjust_num_threads(
         fc_.max_threads(), fc_.num_surfaces_to_distribute));
+#endif  // VMECPP_USE_CUDA
 
     // Set up the free-boundary vacuum solvers, partitioned over the tangential
     // grid (nZnT) among the num_threads_ radial threads. The solvers persist
@@ -1055,9 +1149,12 @@ absl::StatusOr<bool> Vmec::SolveEquilibrium(
 #pragma omp barrier
 #endif  // _OPENMP
 
-      s = SolveEquilibriumLoop(
-          thread_id, iterations_before_checkpointing, checkpoint,
-          /*m_lreset_internal=*/m_lreset_internal, /*m_liter_flag=*/liter_flag);
+      s = CatchDeviceErrors([&] {
+        return SolveEquilibriumLoop(thread_id, iterations_before_checkpointing,
+                                    checkpoint,
+                                    /*m_lreset_internal=*/m_lreset_internal,
+                                    /*m_liter_flag=*/liter_flag);
+      });
     }
 // nowait because critical below has an implicit barrier
 #ifdef _OPENMP
@@ -1217,6 +1314,9 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
         // prepare parameters to functions that get called due to
         // m_lreset_internal and restart_reason == BAD_JACOBIAN
         fc_.restart_reason = RestartReason::BAD_JACOBIAN;
+#ifdef VMECPP_USE_CUDA
+        vmecpp::InvalidatePtsXCuda();
+#endif  // VMECPP_USE_CUDA
       }
 
       // Signals to re-initialize the state vector
@@ -1423,6 +1523,7 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
       // first iteration or
       // iterations cancelled already (last iteration)
       if (iter2 % indata_.nstep == 0 || iter2 == 1 || !m_liter_flag) {
+#ifndef VMECPP_USE_CUDA
         // The backup holds the last accepted state, which is the one whose
         // force residuals are printed on this same line; decomposed_x_ has
         // already been advanced by the current time step. It is the decomposed
@@ -1430,6 +1531,7 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
         // the spectral width of the scaled coefficients, as in Fortran VMEC,
         // which takes its spectrum from xc.
         physical_x_backup_[thread_id]->ComputeSpectralWidth(t_, *p_[thread_id]);
+#endif  // !VMECPP_USE_CUDA
 
         // NOTE: IIRC, this still needs to be called to keep the spectral width
         // updated. Screen output will be controlled by checking the `verbose_`
@@ -1530,8 +1632,12 @@ void Vmec::RestartIteration(double& m_delt0r, int thread_id,
     // zero velocity
     decomposed_v_[thread_id]->setZero();
 
+#ifdef VMECPP_USE_CUDA
+    vmecpp::RestorePtsXFromBackupCuda();
+#else
     // restore state from backup
     *decomposed_x_[thread_id] = *physical_x_backup_[thread_id];
+#endif  // VMECPP_USE_CUDA
 
 #ifdef _OPENMP
 #pragma omp barrier
@@ -1559,8 +1665,12 @@ void Vmec::RestartIteration(double& m_delt0r, int thread_id,
     // zero velocity
     decomposed_v_[thread_id]->setZero();
 
+#ifdef VMECPP_USE_CUDA
+    vmecpp::RestorePtsXFromBackupCuda();
+#else
     // restore state from backup
     *decomposed_x_[thread_id] = *physical_x_backup_[thread_id];
+#endif  // VMECPP_USE_CUDA
 
 #ifdef _OPENMP
 #pragma omp barrier
@@ -1579,6 +1689,9 @@ void Vmec::RestartIteration(double& m_delt0r, int thread_id,
     // NO_RESTART or HUGE_INITIAL_FORCES
     // save current state vector, e.g. restart_reason == NO_RESTART
 
+#ifdef VMECPP_USE_CUDA
+    vmecpp::BackupPtsXCuda(backup_evaluated_state);
+#else
     // update backup
     if (backup_evaluated_state) {
       // decomposed_x_ is already advanced and unevaluated.
@@ -1586,6 +1699,7 @@ void Vmec::RestartIteration(double& m_delt0r, int thread_id,
     } else {
       *physical_x_backup_[thread_id] = *decomposed_x_[thread_id];
     }
+#endif  // VMECPP_USE_CUDA
   }
 #ifdef _OPENMP
 #pragma omp barrier
@@ -1717,6 +1831,12 @@ absl::StatusOr<bool> Vmec::Evolve(VmecCheckpoint checkpoint,
 
 void Vmec::NotifyIterationCallback(int iter2, RestartReason restart_reason,
                                    bool& m_liter_flag) {
+#ifdef VMECPP_USE_CUDA
+  for (auto& mhd : m_) {
+    mhd->FlushForOutputCuda();
+  }
+  FlushDecomposedXFromDevice(s_, r_, decomposed_x_);
+#endif  // VMECPP_USE_CUDA
   SolverState state{
       .iteration = iter2,
       .multigrid_step = multigrid_step_,
@@ -1750,6 +1870,9 @@ void Vmec::NotifyIterationCallback(int iter2, RestartReason restart_reason,
       for (int jH = r.nsMinH; jH < r.nsMaxH; ++jH) {
         p_[thread_id]->currH[jH - r.nsMinH] = state.curr_h[jH];
       }
+#ifdef VMECPP_USE_CUDA
+      vmecpp::InvalidateStagedCurrHCuda();
+#endif  // VMECPP_USE_CUDA
     }
   }
 
@@ -1830,6 +1953,45 @@ Eigen::VectorXd Vmec::EnclosedCurrent() const {
 }
 
 void Vmec::Printout(double delt0r, int thread_id, int iter2) {
+#ifdef VMECPP_USE_CUDA
+  {
+    const int ns_local = r_[thread_id]->nsMaxF1 - r_[thread_id]->nsMinF1;
+    vmecpp::FlushDecomposedXToHostCuda(ns_local, s_.mpol, s_.ntor, s_.lthreed,
+                                       decomposed_x_[thread_id]->rmncc.data(),
+                                       decomposed_x_[thread_id]->rmnss.data(),
+                                       decomposed_x_[thread_id]->zmnsc.data(),
+                                       decomposed_x_[thread_id]->zmncs.data(),
+                                       decomposed_x_[thread_id]->lmnsc.data(),
+                                       decomposed_x_[thread_id]->lmncs.data());
+    vmecpp::FlushBackupXToHostCuda(ns_local, s_.mpol, s_.ntor, s_.lthreed,
+                                   physical_x_backup_[thread_id]->rmncc.data(),
+                                   physical_x_backup_[thread_id]->rmnss.data(),
+                                   physical_x_backup_[thread_id]->zmnsc.data(),
+                                   physical_x_backup_[thread_id]->zmncs.data(),
+                                   physical_x_backup_[thread_id]->lmnsc.data(),
+                                   physical_x_backup_[thread_id]->lmncs.data());
+    physical_x_backup_[thread_id]->ComputeSpectralWidth(t_, *p_[thread_id]);
+    const int ns_h = r_[thread_id]->nsMaxH - r_[thread_id]->nsMinH;
+    std::vector<double> dvdsh_staged(std::max(ns_h, 0), 0.0);
+    vmecpp::FlushDVdsHToHostCuda(ns_h, dvdsh_staged.data());
+    SpectralWidthContribution swc = {.numerator = 0.0, .denominator = 0.0};
+    const auto& spectral_width = p_[thread_id]->spectral_width;
+    const int nsMinH = r_[thread_id]->nsMinH;
+    const int nsMaxH = r_[thread_id]->nsMaxH;
+    const int nsMinF1 = r_[thread_id]->nsMinF1;
+    for (int jH = nsMinH; jH < nsMaxH; ++jH) {
+      if (jH < nsMaxH - 1 || jH == fc_.ns - 2) {
+        const double width_on_half_grid =
+            (spectral_width[jH + 1 - nsMinF1] + spectral_width[jH - nsMinF1]) /
+            2.0;
+        swc.numerator += width_on_half_grid * dvdsh_staged[jH - nsMinH];
+        swc.denominator += dvdsh_staged[jH - nsMinH];
+      }
+    }
+    h_.ResetSpectralWidthAccumulators();
+    h_.RegisterSpectralWidthContribution(swc);
+  }
+#else
 #ifdef _OPENMP
 #pragma omp single
 #endif  // _OPENMP
@@ -1840,6 +2002,7 @@ void Vmec::Printout(double delt0r, int thread_id, int iter2) {
 #ifdef _OPENMP
 #pragma omp barrier
 #endif  // _OPENMP
+#endif  // VMECPP_USE_CUDA
 
   if (r_[thread_id]->nsMaxF1 == fc_.ns) {
     // only the thread that computes the free-boundary force can compute
@@ -1923,11 +2086,13 @@ absl::Status Vmec::EvaluateFinalState() {
 #endif  // _OPENMP
 
     bool need_restart = false;
-    const absl::StatusOr<bool> evaluated = m_[thread_id]->update(
-        *decomposed_x_[thread_id], *physical_x_[thread_id],
-        *decomposed_f_[thread_id], *physical_f_[thread_id], need_restart,
-        last_preconditioner_update_, last_full_update_nestor_, fc_, iter1_,
-        iter2_, VmecCheckpoint::NONE, INT_MAX, verbose_);
+    const absl::StatusOr<bool> evaluated = CatchDeviceErrors([&] {
+      return m_[thread_id]->update(
+          *decomposed_x_[thread_id], *physical_x_[thread_id],
+          *decomposed_f_[thread_id], *physical_f_[thread_id], need_restart,
+          last_preconditioner_update_, last_full_update_nestor_, fc_, iter1_,
+          iter2_, VmecCheckpoint::NONE, INT_MAX, verbose_);
+    });
 
 #ifdef _OPENMP
 #pragma omp critical
@@ -1963,7 +2128,13 @@ void Vmec::PerformTimeStep(double fac, double b1, double time_step,
   // Keep the last state with a valid force evaluation.
   if (fc_.restart_reason == RestartReason::NO_RESTART ||
       fc_.restart_reason == RestartReason::HUGE_INITIAL_FORCES) {
+#ifdef VMECPP_USE_CUDA
+    if (indata_.backup_evaluated_state) {
+      vmecpp::SnapshotEvaluatedPtsXCuda();
+    }
+#else
     *last_evaluated_x_[thread_id] = *decomposed_x_[thread_id];
+#endif  // VMECPP_USE_CUDA
   }
 
   performTimeStep(s_, fc_, *r_[thread_id], fac, b1, time_step,
@@ -1989,6 +2160,18 @@ void Vmec::performTimeStep(const Sizes& s, const FlowControl& fc,
   // THIS IS THE TIME-STEP ALGORITHM. IT IS ESSENTIALLY A CONJUGATE
   // GRADIENT METHOD, WITHOUT THE LINE SEARCHES (FLETCHER-REEVES),
   // BASED ON A METHOD GIVEN BY P. GARABEDIAN
+#ifdef VMECPP_USE_CUDA
+  (void)fc;
+  (void)m_decomposed_v;
+  (void)decomposed_f;
+  (void)m_h_;
+  vmecpp::PerformTimeStepCuda(
+      r, s, velocity_scale, conjugation_parameter, time_step,
+      m_decomposed_x.rmncc.data(), m_decomposed_x.rmnss.data(),
+      m_decomposed_x.zmnsc.data(), m_decomposed_x.zmncs.data(),
+      m_decomposed_x.lmnsc.data(), m_decomposed_x.lmncs.data());
+  return;
+#endif  // VMECPP_USE_CUDA
 
   for (int jF = r.nsMinF; jF < r.nsMaxFIncludingLcfs; ++jF) {
     for (int m = 0; m < s.mpol; ++m) {
@@ -2507,5 +2690,11 @@ void Vmec::InterpolateToNextMultigridStep(
     }  // n
   }  // m
 }  // InterpolateToNextMultigridStep
+
+void ReleaseCudaThreadWorkspace() {
+#ifdef VMECPP_USE_CUDA
+  ReleaseCudaWorkspace();
+#endif  // VMECPP_USE_CUDA
+}
 
 }  // namespace vmecpp
