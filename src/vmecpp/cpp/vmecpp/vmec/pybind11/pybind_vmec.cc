@@ -30,6 +30,9 @@
 #include "vmecpp/vmec/geometry/vmec_geometry.h"
 #include "vmecpp/vmec/output_quantities/output_quantities.h"
 #include "vmecpp/vmec/vmec/vmec.h"
+#ifdef VMECPP_USE_CUDA
+#include "vmecpp/free_boundary/nestor/nestor_cuda.h"
+#endif  // VMECPP_USE_CUDA
 
 namespace py = pybind11;
 using Eigen::VectorXd;
@@ -1333,6 +1336,14 @@ PYBIND11_MODULE(_vmecpp, m) {
   m.attr("VMECPP_ENABLE_ENZYME") = true;
 #else
   m.attr("VMECPP_ENABLE_ENZYME") = false;
+#endif
+
+#ifdef VMECPP_USE_CUDA
+  m.attr("VMECPP_USE_CUDA") = true;
+  m.def("_cuda_nestor_available", &vmecpp::NestorCudaAvailable);
+#else
+  m.attr("VMECPP_USE_CUDA") = false;
+  m.def("_cuda_nestor_available", []() { return false; });
 #endif
 
   // C++ stdout and stderr cannot easily be captured or redirected from Python.
