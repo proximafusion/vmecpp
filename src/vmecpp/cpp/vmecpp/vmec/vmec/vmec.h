@@ -5,6 +5,7 @@
 #ifndef VMECPP_VMEC_VMEC_VMEC_H_
 #define VMECPP_VMEC_VMEC_VMEC_H_
 
+#include <array>
 #include <atomic>
 #include <climits>
 #include <functional>
@@ -182,6 +183,33 @@ absl::StatusOr<OutputQuantities> run(
 // owned by the calling thread. No-op in CPU builds.
 void ReleaseCudaThreadWorkspace();
 
+struct BatchedGpuResult {
+  std::vector<OutputQuantities> outputs;
+  std::vector<double> spectra;
+  std::array<int, 4> spectra_shape{0, 0, 0, 0};
+  bool has_spectra = false;
+};
+
+#ifdef VMECPP_USE_CUDA
+struct BatchTracePrefix {
+  std::vector<double> r;
+  std::vector<double> z;
+  std::vector<double> lambda;
+  std::vector<double> energy;
+  std::vector<double> delbsq;
+  std::vector<double> lcfs_force;
+  std::vector<RestartReason> reasons;
+};
+#endif  // VMECPP_USE_CUDA
+
+// Solves N equilibria of a shared Fourier/radial shape in one CUDA-resident
+// iteration loop and releases the multi-configuration device workspace before
+// returning.
+absl::StatusOr<BatchedGpuResult> RunBatchedGpu(
+    const std::vector<VmecINDATA>& indata_list,
+    OutputMode verbose = OutputMode::kProgress, bool return_spectra = false,
+    bool distinct = false, InterruptCallback interrupt_callback = nullptr);
+
 class Vmec {
  public:
   // Prefer using the FromIndata factory method, which handles both fixed-
@@ -265,6 +293,11 @@ class Vmec {
   // decomposed_x_ (already advanced by PerformTimeStep).
   void RestartIteration(double& m_delt0r, int thread_id,
                         bool backup_evaluated_state = false);
+#ifdef VMECPP_USE_CUDA
+  void ApplyPerConfigurationRestarts(int iter2);
+  absl::StatusOr<std::vector<OutputQuantities>> DeriveDistinctBatchOutputs(
+      const std::vector<BatchTracePrefix>& trace_prefix);
+#endif  // VMECPP_USE_CUDA
   absl::StatusOr<bool> Evolve(VmecCheckpoint checkpoint, int maximum_iterations,
                               double time_step, int thread_id,
                               bool& m_liter_flag);
@@ -349,6 +382,14 @@ class Vmec {
   std::vector<std::unique_ptr<RadialPartitioning>> r_;
   std::vector<std::unique_ptr<ThreadLocalStorage>> ls_;
   std::vector<std::unique_ptr<RadialProfiles>> p_;
+#ifdef VMECPP_USE_CUDA
+  std::vector<VmecINDATA> batch_indata_;
+  int batch_size_ = 1;
+  std::vector<int> batch_ijacob_;
+  std::vector<std::unique_ptr<RadialProfiles>> p_percfg_;
+  std::vector<VmecConstants> constants_percfg_;
+  std::vector<std::uint8_t> just_converged_per_cfg_;
+#endif  // VMECPP_USE_CUDA
   std::vector<std::unique_ptr<FreeBoundaryBase>> fb_vac_;
   std::vector<std::unique_ptr<TangentialPartitioning>> tp_vac_;
   std::vector<std::unique_ptr<IdealMhdModel>> m_;
@@ -374,6 +415,15 @@ class Vmec {
   // One row per vacuum thread for SumOverThreads, wide enough for the widest
   // sum of the vacuum team, which is the response matrix.
   Eigen::VectorXd vacuum_reduce_slots_;
+
+#ifdef VMECPP_USE_CUDA
+  std::vector<std::unique_ptr<HandoverStorage>> h_extra_cfg_;
+  std::vector<std::unique_ptr<FreeBoundaryBase>> fb_extra_cfg_;
+  std::vector<Eigen::VectorXd> fb_matrix_per_cfg_;
+  std::vector<Eigen::PartialPivLU<Eigen::MatrixXd>> fb_lu_per_cfg_;
+  std::vector<Eigen::VectorXd> fb_bvec_per_cfg_;
+  std::vector<Eigen::VectorXd> fb_reduce_slots_per_cfg_;
+#endif  // VMECPP_USE_CUDA
 
  private:
   enum class SolveEqLoopStatus : std::uint8_t {

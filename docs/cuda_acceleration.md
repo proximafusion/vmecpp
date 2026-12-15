@@ -25,8 +25,8 @@ against Abseil, plus cuFFT) and an NVIDIA GPU of compute capability 7.0 or
 newer. `CMAKE_CUDA_ARCHITECTURES` defaults to `70;80;89`. With the option off,
 the build contains no CUDA reference and requires no CUDA toolkit. With it on,
 the CUDA implementation replaces the CPU iteration body at compile time, and
-`vmecpp.run` and `vmec_standalone` use it for every supported input.
-`VMECPP_HWCAPS_DISPATCH` defaults off under the CUDA build.
+`vmecpp.run`, `vmecpp.run_batch`, and `vmec_standalone` use it for every
+supported input. `VMECPP_HWCAPS_DISPATCH` defaults off under the CUDA build.
 
 ## Scope and Workspace Lifecycle
 
@@ -86,12 +86,38 @@ traces.
 `pytest tests/` runs the test suite on a CUDA build: supported inputs solve on
 the GPU against the CPU reference tolerances, while tests that exercise
 `lasym`, `lforbal`, or `VmecModel` are skipped with the build's refusal reason
-(`tests/conftest.py`). `tests/test_cuda_gpu.py` covers fixed- and
-free-boundary regressions, `iteration_callback` state inspection and current
-prescription, hot restarts, geometry mode caps, multi-threaded execution, and
-workspace memory reclamation; W7-X runs under `pytest -m slow`. The
-`.github/workflows/cuda_build.yaml` workflow compiles the CUDA path and links
-the Python extension on pull requests and merge groups.
+(`tests/conftest.py`). `tests/test_cuda_gpu.py` covers fixed- and free-boundary regressions, batched
+broadcast and distinct multi-equilibrium execution, `iteration_callback` state
+inspection and current prescription, hot restarts, geometry mode caps,
+multi-threaded execution, and workspace memory reclamation; W7-X single and
+batched cases run under `pytest -m slow`. The `.github/workflows/cuda_build.yaml`
+workflow compiles the CUDA path and links the Python extension on pull requests
+and merge groups.
+
+## Batched Multi-Equilibrium Execution
+
+`vmecpp.run_batch` (backed by `_vmecpp.run_batched_gpu` and
+`vmecpp::RunBatchedGpu`) solves `N` equilibria of a shared shape (`mpol`,
+`ntor`, `nfp`, `lasym = false`, and `ns_array[0]`) in a single device-resident
+iteration loop. Every device kernel and batched cuFFT plan indexes configuration
+slots along an outer batch dimension, amortizing kernel-launch overhead and
+saturating GPU streaming multiprocessors across configurations.
+
+In distinct mode (`distinct=True`, the default of `vmecpp.run_batch`), a
+pre-initialization pass runs each configuration's first iteration with single-run
+magnetic-axis recovery, stages each configuration's initial spectra, radial
+profiles (`phipF`, `phipH`, `currH`, `iotaH`, `massH`), and `lamscale` to the
+device, and drives each configuration with its own Garabedian damping ring,
+time step, preconditioner cadence, and restart backup (`d_active_per_cfg`
+freezes configurations in place as soon as they meet `ftolv`). Multigrid stage
+transitions upscale every configuration's decomposed spectra on the device, and
+free-boundary batches assign an independent NESTOR solver and `HandoverStorage`
+to each configuration slot across a shared external coil field. Per-configuration
+`OutputQuantities` are derived directly in C++ via `ComputeOutputQuantities`,
+and `RunBatchedGpu` releases its multi-configuration device workspace before
+returning so batch allocations do not persist after the call. In broadcast mode
+(`distinct=False`), configuration zero's input is replicated across all `N`
+slots and a single-element output list is returned.
 
 ## Free-Boundary Execution
 

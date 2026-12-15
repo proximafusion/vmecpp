@@ -14,6 +14,7 @@ output field of the two builds.
 
 import ctypes
 import ctypes.util
+import inspect
 import itertools
 import threading
 from pathlib import Path
@@ -41,6 +42,13 @@ CMA = {
     "iota_axis": 0.570264288752222,
     "iota_edge": 0.6218448872334087,
     "rbtor": 0.47722561589354373,
+}
+CMA_SCALED = {
+    "wb": 0.001116786940324043,
+    "raxis_cc0": 1.0194082547955607,
+    "iota_axis": 0.5702642887440372,
+    "iota_edge": 0.6218448872372695,
+    "rbtor": 0.46786825087607187,
 }
 CTH_LIKE = {
     "wb": 0.0012834668943108437,
@@ -105,6 +113,10 @@ SOLOVEV = {
     "raxis_cc0": 3.989401072835298,
     "b0": 0.20333105580548258,
     "rbtor": 0.7230383356305398,
+}
+SOLOVEV_PRESSURE = {
+    "raxis_cc0": 3.9894012650815647,
+    "b0": 0.2033310263187132,
 }
 CIRCULAR_TOKAMAK = {
     "wb": 172.39494071067708,
@@ -221,6 +233,26 @@ def w7x_input():
     return vmecpp.VmecInput.from_file(W7X_JSON)
 
 
+@pytest.fixture
+def distinct_pair(cma_input):
+    scaled = cma_input.model_copy(deep=True)
+    scaled.rbc = scaled.rbc * 1.02
+    scaled.zbs = scaled.zbs * 1.02
+    return [cma_input._to_cpp_vmecindata(), scaled._to_cpp_vmecindata()]
+
+
+def _assert_same_equilibrium(actual, expected, rel: float) -> None:
+    for name in ("rmnc", "zmns"):
+        reference = np.asarray(getattr(expected, name))
+        np.testing.assert_allclose(
+            np.asarray(getattr(actual, name)),
+            reference,
+            rtol=0.0,
+            atol=rel * np.max(np.abs(reference)),
+            err_msg=name,
+        )
+
+
 def test_single_cma_canonical(cma_input):
     out = vmecpp.run(cma_input, max_threads=1, verbose=False)
     _assert_reference(out.wout, CMA)
@@ -301,7 +333,7 @@ def test_repeated_run_bit_identical(cma_input):
     _assert_bit_identical(second.wout, first.wout)
 
 
-def test_scope_guards(cma_input):
+def test_scope_guards_and_memory_preflight(cma_input, solovev_input):
     vi = cma_input
 
     vi_theta = vi.model_copy(deep=True)
@@ -316,7 +348,209 @@ def test_scope_guards(cma_input):
     with pytest.raises(Exception, match="radial resolution"):
         vmecpp.run(vi_ns, max_threads=1, verbose=False)
 
+    vi_big = vi.model_copy(
+        update={
+            "ntheta": 200,
+            "nzeta": 100,
+            "ns_array": np.array([5]),
+            "ftol_array": np.array([1e-6]),
+            "niter_array": np.array([10]),
+        }
+    )
+    with pytest.raises(RuntimeError, match="free memory"):
+        _vmecpp.run_batched_gpu(
+            [vi_big._to_cpp_vmecindata()] * 13000,
+            verbose=_vmecpp.OutputMode.SILENT,
+        )
+
+    vi_wide = solovev_input.model_copy(
+        update={
+            "ns_array": np.array([1101]),
+            "ftol_array": np.array([1e-12]),
+            "niter_array": np.array([10]),
+        }
+    )
+    with pytest.raises(RuntimeError, match="holds at most 59 configurations"):
+        vmecpp.run_batch([vi_wide] * 60)
+
     out = vmecpp.run(vi, max_threads=1, verbose=False)
+    _assert_reference(out.wout, CMA)
+
+
+def test_broadcast_returns_single_output(cma_input):
+    outs = _vmecpp.run_batched_gpu(
+        [cma_input._to_cpp_vmecindata()] * 4,
+        verbose=_vmecpp.OutputMode.SILENT,
+    )
+    assert len(outs) == 1
+    _assert_reference(vmecpp.VmecWOut._from_cpp_wout(outs[0].wout), CMA)
+
+
+def test_two_call_distinct_identical(distinct_pair):
+    outs1, sp1 = _vmecpp.run_batched_gpu(
+        distinct_pair,
+        verbose=_vmecpp.OutputMode.SILENT,
+        return_spectra=True,
+        distinct=True,
+    )
+    outs2, sp2 = _vmecpp.run_batched_gpu(
+        distinct_pair,
+        verbose=_vmecpp.OutputMode.SILENT,
+        return_spectra=True,
+        distinct=True,
+    )
+    assert len(outs1) == 2
+    first = [vmecpp.VmecWOut._from_cpp_wout(o.wout) for o in outs1]
+    second = [vmecpp.VmecWOut._from_cpp_wout(o.wout) for o in outs2]
+    _assert_reference(first[0], CMA)
+    _assert_reference(first[1], CMA_SCALED)
+    assert np.array_equal(sp1, sp2)
+    for actual, expected in zip(second, first, strict=True):
+        _assert_bit_identical(actual, expected)
+
+
+def test_run_batch_distinct_api(cma_input):
+    assert "max_threads" not in inspect.signature(vmecpp.run_batch).parameters
+    vi = cma_input
+    vi2 = vi.model_copy(deep=True)
+    vi2.rbc = vi2.rbc * 1.02
+    vi2.zbs = vi2.zbs * 1.02
+    outs = vmecpp.run_batch([vi, vi2])
+    assert len(outs) == 2
+    _assert_reference(outs[0].wout, CMA)
+    _assert_reference(outs[1].wout, CMA_SCALED)
+
+    single = vmecpp.run_batch([vi], distinct=False)
+    assert len(single) == 1
+    _assert_reference(single[0].wout, CMA)
+
+
+def test_distinct_batch_raises_for_an_unconverged_configuration(cma_input):
+    vi = cma_input
+    vi2 = vi.model_copy(deep=True)
+    vi2.rbc[1, vi.ntor] *= 1.05
+    vi2.zbs[1, vi.ntor] *= 1.05
+    singles = [vmecpp.run(v, max_threads=1, verbose=False) for v in (vi, vi2)]
+    counts = [single.wout.niter for single in singles]
+    fast = min(counts)
+    assert fast < max(counts)
+    niter_array = np.array(vi.niter_array)
+    niter_array[-1] = fast - 1
+    short = [v.model_copy(update={"niter_array": niter_array}) for v in (vi, vi2)]
+    with pytest.raises(RuntimeError, match="did not converge"):
+        vmecpp.run_batch(short)
+    best_effort = vmecpp.run_batch(
+        [
+            v.model_copy(update={"return_outputs_even_if_not_converged": True})
+            for v in short
+        ],
+    )
+    assert [out.wout.niter for out in best_effort] == [fast, fast]
+    slow = best_effort[counts.index(max(counts))].wout
+    assert max(slow.fsqr, slow.fsqz, slow.fsql) > slow.ftolv
+
+
+def test_distinct_batch_outputs_carry_their_own_traces(cma_input):
+    vi = cma_input
+    vi2 = vi.model_copy(deep=True)
+    vi2.rbc[1, vi.ntor] *= 1.05
+    vi2.zbs[1, vi.ntor] *= 1.05
+    singles = [vmecpp.run(v, max_threads=1, verbose=False) for v in (vi, vi2)]
+    outs = vmecpp.run_batch([vi, vi2])
+    for out, single in zip(outs, singles, strict=True):
+        assert out.wout.itfsq == len(out.wout.restart_reason_timetrace) > 1
+        assert out.wout.fsqt[0] == pytest.approx(single.wout.fsqt[0], rel=1e-10)
+    assert outs[0].wout.fsqt[0] != pytest.approx(outs[1].wout.fsqt[0], rel=1e-3)
+    assert outs[0].wout.niter != outs[1].wout.niter
+
+
+def test_distinct_batch_outputs_follow_their_single_runs(cma_input):
+    vi = cma_input
+    inputs = [vi, vi.model_copy(deep=True)]
+    inputs[1].rbc[1, vi.ntor] *= 1.05
+    inputs[1].zbs[1, vi.ntor] *= 1.05
+    outs = vmecpp.run_batch(inputs)
+    restarts = [np.asarray(out.wout.restart_reason_timetrace) for out in outs]
+    assert restarts[0][0] != restarts[1][0]
+    for inp, out, reasons in zip(inputs, outs, restarts, strict=True):
+        single = vmecpp.run(inp, max_threads=1, verbose=False).wout
+        assert out.wout.niter == single.niter
+        np.testing.assert_array_equal(
+            reasons, np.asarray(single.restart_reason_timetrace)
+        )
+        _assert_same_equilibrium(out.wout, single, rel=1e-10)
+
+
+def test_distinct_batch_traces_follow_their_single_runs(cth_like_input):
+    vi = cth_like_input
+    inputs = [
+        vi.model_copy(update={"rbc": vi.rbc * f, "zbs": vi.zbs * f})
+        for f in (1.0, 1.0 + 0.02 / 6, 1.0 + 0.04 / 6)
+    ]
+    outs = vmecpp.run_batch(inputs)
+    assert len({out.wout.niter for out in outs}) == 3
+    for inp, out in zip(inputs, outs, strict=True):
+        single = vmecpp.run(inp, max_threads=1, verbose=False)
+        assert out.wout.niter == single.wout.niter
+        np.testing.assert_allclose(
+            np.asarray(out.wout.fsqt), np.asarray(single.wout.fsqt), rtol=1e-9
+        )
+        _assert_same_equilibrium(out.wout, single.wout, rel=1e-12)
+
+
+def test_distinct_batch_differing_phiedge_and_profiles_match_singles(cth_like_input):
+    a = cth_like_input
+    b = a.model_copy(
+        update={
+            "phiedge": a.phiedge * 1.15,
+            "pres_scale": a.pres_scale * 1.25,
+            "curtor": a.curtor * 0.85,
+        }
+    )
+    singles = [vmecpp.run(inp, max_threads=1, verbose=False) for inp in (a, b)]
+    outs = vmecpp.run_batch([a, b])
+    for out, single in zip(outs, singles, strict=True):
+        assert out.wout.niter == single.wout.niter
+        for scalar in ("wb", "betatotal", "rbtor", "rbtor0", "ctor", "b0"):
+            assert getattr(out.wout, scalar) == pytest.approx(
+                getattr(single.wout, scalar), rel=1e-10
+            ), scalar
+        for profile in ("phipf", "presf", "iotaf", "jcurv", "jcuru", "specw"):
+            reference = np.asarray(getattr(single.wout, profile))
+            np.testing.assert_allclose(
+                np.asarray(getattr(out.wout, profile)),
+                reference,
+                rtol=1e-9,
+                atol=1e-9 * max(float(np.max(np.abs(reference))), 1e-12),
+                err_msg=profile,
+            )
+        _assert_same_equilibrium(out.wout, single.wout, rel=1e-11)
+
+
+def test_mixed_configuration_counts_one_process(cma_input, distinct_pair):
+    outs = _vmecpp.run_batched_gpu(
+        distinct_pair,
+        verbose=_vmecpp.OutputMode.SILENT,
+        distinct=True,
+    )
+    _assert_reference(vmecpp.VmecWOut._from_cpp_wout(outs[1].wout), CMA_SCALED)
+
+    outs = _vmecpp.run_batched_gpu(
+        [cma_input._to_cpp_vmecindata()] * 4,
+        verbose=_vmecpp.OutputMode.SILENT,
+    )
+    assert len(outs) == 1
+    _assert_reference(vmecpp.VmecWOut._from_cpp_wout(outs[0].wout), CMA)
+
+    outs = _vmecpp.run_batched_gpu(
+        distinct_pair,
+        verbose=_vmecpp.OutputMode.SILENT,
+        distinct=True,
+    )
+    _assert_reference(vmecpp.VmecWOut._from_cpp_wout(outs[0].wout), CMA)
+    _assert_reference(vmecpp.VmecWOut._from_cpp_wout(outs[1].wout), CMA_SCALED)
+
+    out = vmecpp.run(cma_input, max_threads=1, verbose=False)
     _assert_reference(out.wout, CMA)
 
 
@@ -385,6 +619,41 @@ def test_fixed_then_free_boundary_one_process(cma_input, free_boundary_input):
     _assert_reference(out.wout, CTH_LIKE_FREE)
 
 
+def test_free_boundary_broadcast_matches_single(free_boundary_input):
+    vi = free_boundary_input
+    single = vmecpp.run(vi, max_threads=1, verbose=False)
+    outs = _vmecpp.run_batched_gpu(
+        [vi._to_cpp_vmecindata()] * 2,
+        verbose=_vmecpp.OutputMode.SILENT,
+    )
+    assert len(outs) == 1
+    assert outs[0].wout.volume == pytest.approx(single.wout.volume, rel=1e-10)
+    assert outs[0].wout.wb == pytest.approx(single.wout.wb, rel=1e-10)
+
+
+def test_free_boundary_distinct_preserves_vacuum_wout_fields(free_boundary_input):
+    a = free_boundary_input
+    b = a.model_copy(deep=True)
+    b.rbc = b.rbc * 1.005
+    b.zbs = b.zbs * 1.005
+    outs = vmecpp.run_batch([a, b])
+    assert len(outs) == 2
+    assert outs[0].wout.volume == pytest.approx(CTH_LIKE_FREE["volume"], rel=5e-4)
+    assert outs[1].wout.volume > outs[0].wout.volume
+    for out in outs:
+        assert out.wout.potvac is not None
+        assert np.max(np.abs(np.asarray(out.wout.potvac))) > 0.0
+        assert out.wout.xmpot is not None
+        assert 2 * len(out.wout.xmpot) == len(out.wout.potvac)
+        assert abs(out.threed1_betas.rbtor) > 0.0
+        assert float(np.asarray(out.wout.lcfs_force)[-1]) > 0.0
+    assert not np.allclose(
+        np.asarray(outs[0].wout.potvac),
+        np.asarray(outs[1].wout.potvac),
+        rtol=1e-6,
+    )
+
+
 def test_hot_restart_reproduces_converged_state(cma_input):
     vi = cma_input
     vi.ns_array = vi.ns_array[-1:]
@@ -402,6 +671,21 @@ def test_hot_restart_reproduces_converged_state(cma_input):
             atol=1e-12 * np.max(np.abs(expected)),
             err_msg=name,
         )
+
+
+@pytest.mark.slow
+def test_w7x_distinct_batch_converges(w7x_input):
+    vi = w7x_input
+    inputs = [
+        vi.model_copy(update={"rbc": vi.rbc * f, "zbs": vi.zbs * f})
+        for f in (1.0, 1.0 + 0.01 / 3, 1.0 + 0.02 / 3)
+    ]
+    outs = vmecpp.run_batch(inputs)
+    for inp, out in zip(inputs, outs, strict=True):
+        assert max(out.wout.fsqr, out.wout.fsqz, out.wout.fsql) <= out.wout.ftolv
+        single = vmecpp.run(inp, max_threads=1, verbose=False).wout
+        assert out.wout.niter == single.niter
+        _assert_same_equilibrium(out.wout, single, rel=1e-8)
 
 
 @pytest.mark.slow
@@ -425,6 +709,55 @@ def test_ntor0_repeated_run_bit_identical(solovev_input):
     first = vmecpp.run(solovev_input, max_threads=1, verbose=False)
     second = vmecpp.run(solovev_input, max_threads=1, verbose=False)
     _assert_bit_identical(second.wout, first.wout)
+
+
+def test_ntor0_distinct_batch(solovev_input):
+    vi = solovev_input
+    vi2 = vi.model_copy(deep=True)
+    vi2.pres_scale = vi2.pres_scale * 1.05
+    outs = _vmecpp.run_batched_gpu(
+        [vi._to_cpp_vmecindata(), vi2._to_cpp_vmecindata()],
+        verbose=_vmecpp.OutputMode.SILENT,
+        distinct=True,
+    )
+    assert len(outs) == 2
+    _assert_reference(vmecpp.VmecWOut._from_cpp_wout(outs[0].wout), SOLOVEV)
+    _assert_reference(vmecpp.VmecWOut._from_cpp_wout(outs[1].wout), SOLOVEV_PRESSURE)
+
+
+def test_ntor0_broadcast_returns_single_output(solovev_input):
+    outs = _vmecpp.run_batched_gpu(
+        [solovev_input._to_cpp_vmecindata()] * 3,
+        verbose=_vmecpp.OutputMode.SILENT,
+    )
+    assert len(outs) == 1
+    _assert_reference(vmecpp.VmecWOut._from_cpp_wout(outs[0].wout), SOLOVEV)
+
+
+def test_run_batch_releases_vram_on_return(cma_input):
+    cudart = _load_cudart()
+    if cudart is None:
+        pytest.skip("libcudart not addressable via ctypes")
+
+    # Warm up CUDA context once and clear single-run workspace to get baseline.
+    vmecpp.run(cma_input, max_threads=1, verbose=False)
+    _vmecpp._release_cuda_workspace()
+    free_baseline = _cuda_free_bytes(cudart)
+
+    wide = cma_input.model_copy(
+        update={
+            "ntheta": 96,
+            "nzeta": 64,
+            "ns_array": np.array([151]),
+            "ftol_array": np.array([1e-10]),
+            "niter_array": np.array([10]),
+            "return_outputs_even_if_not_converged": True,
+        }
+    )
+    outs = vmecpp.run_batch([wide] * 8, distinct=False)
+    assert len(outs) == 1
+    free_after_batch = _cuda_free_bytes(cudart)
+    assert free_baseline - free_after_batch < 16 * 1024 * 1024
 
 
 def test_concurrent_threads_bit_identical_and_reclaim_vram(cma_input, cth_like_input):

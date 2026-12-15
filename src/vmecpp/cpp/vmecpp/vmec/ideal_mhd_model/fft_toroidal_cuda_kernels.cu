@@ -7,13 +7,20 @@
 namespace vmecpp {
 
 __global__ void k_fill_spectra(
-    int ns_local, int mpol, int ntor, int nhalf, int nfp, int nsMinF1_offset,
-    const double* __restrict__ rmncc, const double* __restrict__ rmnss,
-    const double* __restrict__ zmnsc, const double* __restrict__ zmncs,
-    const double* __restrict__ lmnsc, const double* __restrict__ lmncs,
-    const double* __restrict__ nscale, cufftDoubleComplex* __restrict__ X) {
-  const int jF_local = static_cast<int>(blockIdx.z);
-  if (jF_local >= ns_local) {
+    int n_config, int ns_local, int mpol, int ntor, int nhalf, int nfp,
+    int nsMinF1_offset, const double* __restrict__ rmncc,
+    const double* __restrict__ rmnss, const double* __restrict__ zmnsc,
+    const double* __restrict__ zmncs, const double* __restrict__ lmnsc,
+    const double* __restrict__ lmncs, const double* __restrict__ nscale,
+    cufftDoubleComplex* __restrict__ X,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int z_idx = static_cast<int>(blockIdx.z);
+  const int config = z_idx / ns_local;
+  const int jF_local = z_idx - config * ns_local;
+  if (config >= n_config || jF_local >= ns_local) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
     return;
   }
   const int m = static_cast<int>(blockIdx.y);
@@ -23,8 +30,11 @@ __global__ void k_fill_spectra(
   }
   const int q = qn / nhalf;
   const int n = qn % nhalf;
-  const std::size_t dst_idx = static_cast<std::size_t>(
-      ((jF_local * mpol + m) * kBatch + q) * nhalf + n);
+  const std::size_t cfg_x =
+      static_cast<std::size_t>(config) * ns_local * mpol * kBatch * nhalf;
+  const std::size_t dst_idx =
+      cfg_x + static_cast<std::size_t>(
+                  ((jF_local * mpol + m) * kBatch + q) * nhalf + n);
 
   const int jF_global = jF_local + nsMinF1_offset;
   const int jMin = (m == 0 || m == 1) ? 0 : 1;
@@ -35,7 +45,10 @@ __global__ void k_fill_spectra(
   }
 
   const double ns_n = nscale[n];
+  const std::size_t cfg_spec =
+      static_cast<std::size_t>(config) * ns_local * mpol * (ntor + 1);
   const std::size_t spec_base =
+      cfg_spec +
       static_cast<std::size_t>((jF_local * mpol + m) * (ntor + 1) + n);
 
   double re = 0.0;
@@ -107,27 +120,40 @@ __global__ void k_fill_spectra(
 }
 
 __global__ __launch_bounds__(128, 5) void k_scatter_main_and_con(
-    int ns_local, int mpol, int nZeta, int nThetaReduced, int nThetaEff,
-    const double* __restrict__ Y, const double* __restrict__ cosmu,
-    const double* __restrict__ sinmu, const double* __restrict__ cosmum,
-    const double* __restrict__ sinmum, const double* __restrict__ xmpq,
-    const double* __restrict__ sqrtSF, double* __restrict__ r1_e,
-    double* __restrict__ r1_o, double* __restrict__ ru_e,
-    double* __restrict__ ru_o, double* __restrict__ rv_e,
-    double* __restrict__ rv_o, double* __restrict__ z1_e,
-    double* __restrict__ z1_o, double* __restrict__ zu_e,
-    double* __restrict__ zu_o, double* __restrict__ zv_e,
-    double* __restrict__ zv_o, double* __restrict__ lu_e,
-    double* __restrict__ lu_o, double* __restrict__ lv_e,
-    double* __restrict__ lv_o, double* __restrict__ rCon,
-    double* __restrict__ zCon) {
+    int n_config, int ns_local, int ns_con_local, int mpol, int nZeta,
+    int nThetaReduced, int nThetaEff, const double* __restrict__ Y,
+    const double* __restrict__ cosmu, const double* __restrict__ sinmu,
+    const double* __restrict__ cosmum, const double* __restrict__ sinmum,
+    const double* __restrict__ xmpq, const double* __restrict__ sqrtSF,
+    double* __restrict__ r1_e, double* __restrict__ r1_o,
+    double* __restrict__ ru_e, double* __restrict__ ru_o,
+    double* __restrict__ rv_e, double* __restrict__ rv_o,
+    double* __restrict__ z1_e, double* __restrict__ z1_o,
+    double* __restrict__ zu_e, double* __restrict__ zu_o,
+    double* __restrict__ zv_e, double* __restrict__ zv_o,
+    double* __restrict__ lu_e, double* __restrict__ lu_o,
+    double* __restrict__ lv_e, double* __restrict__ lv_o,
+    double* __restrict__ rCon, double* __restrict__ zCon,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
   const int warp_id = static_cast<int>(threadIdx.y);
-  const int jF_local = static_cast<int>(blockIdx.z * blockDim.y) + warp_id;
-  if (jF_local >= ns_local) {
+  const int z_global = static_cast<int>(blockIdx.z * blockDim.y) + warp_id;
+  const int config = z_global / ns_local;
+  const int jF_local = z_global - config * ns_local;
+  if (config >= n_config || jF_local >= ns_local) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
     return;
   }
   const int k = static_cast<int>(blockIdx.y);
   const int lane = static_cast<int>(threadIdx.x);
+
+  const std::size_t cfg_y =
+      static_cast<std::size_t>(config) * ns_local * mpol * kBatch * nZeta;
+  const std::size_t cfg_full =
+      static_cast<std::size_t>(config) * ns_local * nZeta * nThetaEff;
+  const std::size_t cfg_con =
+      static_cast<std::size_t>(config) * ns_con_local * nZeta * nThetaEff;
 
   extern __shared__ double s_Y_block[];
   double* s_Y = s_Y_block + static_cast<std::size_t>(warp_id) * mpol * kBatch;
@@ -138,7 +164,8 @@ __global__ __launch_bounds__(128, 5) void k_scatter_main_and_con(
     const int q_local = t - m_local * kBatch;
     const std::size_t y_base =
         static_cast<std::size_t>((jF_local * mpol + m_local) * kBatch);
-    s_Y[t] = Y[(y_base + static_cast<std::size_t>(q_local)) * nZeta + k];
+    s_Y[t] =
+        Y[cfg_y + (y_base + static_cast<std::size_t>(q_local)) * nZeta + k];
   }
   __syncwarp();
 
@@ -221,8 +248,9 @@ __global__ __launch_bounds__(128, 5) void k_scatter_main_and_con(
     zcon_acc += z1_contrib * con_factor;
   }
 
-  const std::size_t idx =
+  const std::size_t local_idx =
       static_cast<std::size_t>((jF_local * nZeta + k) * nThetaEff + l);
+  const std::size_t idx = cfg_full + local_idx;
   r1_e[idx] = r1e_acc;
   r1_o[idx] = r1o_acc;
   ru_e[idx] = rue_acc;
@@ -239,16 +267,23 @@ __global__ __launch_bounds__(128, 5) void k_scatter_main_and_con(
   lu_o[idx] = luo_acc;
   lv_e[idx] = lve_acc;
   lv_o[idx] = lvo_acc;
-  rCon[idx] = rcon_acc;
-  zCon[idx] = zcon_acc;
+  if (jF_local < ns_con_local) {
+    rCon[cfg_con + local_idx] = rcon_acc;
+    zCon[cfg_con + local_idx] = zcon_acc;
+  }
 }
 
 __global__ void k_extrapolate_towards_axis(
-    int ns_local, int mpol, int ntor, bool lthreed, double* __restrict__ rmncc,
-    double* __restrict__ rmnss, double* __restrict__ zmnsc,
-    double* __restrict__ zmncs, double* __restrict__ lmnsc,
-    double* __restrict__ lmncs) {
-  if (ns_local < 2) {
+    int n_config, int ns_local, int mpol, int ntor, bool lthreed,
+    double* __restrict__ rmncc, double* __restrict__ rmnss,
+    double* __restrict__ zmnsc, double* __restrict__ zmncs,
+    double* __restrict__ lmnsc, double* __restrict__ lmncs,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config || ns_local < 2) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
     return;
   }
   const int n = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -256,10 +291,14 @@ __global__ void k_extrapolate_towards_axis(
     return;
   }
 
-  const int axis0 = n;
-  const int axis1 = (ntor + 1) + n;
-  const int firstSurface0 = mpol * (ntor + 1) + n;
-  const int firstSurface1 = (mpol + 1) * (ntor + 1) + n;
+  const std::size_t cfg_spec =
+      static_cast<std::size_t>(config) * ns_local * mpol * (ntor + 1);
+  const std::size_t axis0 = cfg_spec + static_cast<std::size_t>(n);
+  const std::size_t axis1 = cfg_spec + static_cast<std::size_t>((ntor + 1) + n);
+  const std::size_t firstSurface0 =
+      cfg_spec + static_cast<std::size_t>(mpol * (ntor + 1) + n);
+  const std::size_t firstSurface1 =
+      cfg_spec + static_cast<std::size_t>((mpol + 1) * (ntor + 1) + n);
 
   rmncc[axis1] = rmncc[firstSurface1];
   zmnsc[axis1] = zmnsc[firstSurface1];
@@ -272,20 +311,265 @@ __global__ void k_extrapolate_towards_axis(
   }
 }
 
+__global__ void k_scale_prev_by_scalxc(
+    int n_config, int ns_old, int mpol, int ntor, int scalxc_old_len_per_cfg,
+    double* __restrict__ prev_rcc, double* __restrict__ prev_rss,
+    double* __restrict__ prev_zsc, double* __restrict__ prev_zcs,
+    double* __restrict__ prev_lsc, double* __restrict__ prev_lcs,
+    const double* __restrict__ scalxc_old) {
+  const int n = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (n > ntor) {
+    return;
+  }
+  const int m = static_cast<int>(blockIdx.y);
+  const int j_cfg = static_cast<int>(blockIdx.z);
+  const int cfg = j_cfg / ns_old;
+  const int j = j_cfg - cfg * ns_old;
+  if (cfg >= n_config || m >= mpol) {
+    return;
+  }
+  const std::size_t per_cfg =
+      static_cast<std::size_t>(ns_old) * mpol * (ntor + 1);
+  const std::size_t idx =
+      static_cast<std::size_t>(cfg) * per_cfg +
+      (static_cast<std::size_t>(j) * mpol + m) * (ntor + 1) + n;
+  const std::size_t idx_scal =
+      static_cast<std::size_t>(cfg) * scalxc_old_len_per_cfg +
+      static_cast<std::size_t>(j) * 2 + (m & 1);
+  const double s = scalxc_old[idx_scal];
+  prev_rcc[idx] = __dmul_rn(prev_rcc[idx], s);
+  prev_rss[idx] = __dmul_rn(prev_rss[idx], s);
+  prev_zsc[idx] = __dmul_rn(prev_zsc[idx], s);
+  prev_zcs[idx] = __dmul_rn(prev_zcs[idx], s);
+  prev_lsc[idx] = __dmul_rn(prev_lsc[idx], s);
+  prev_lcs[idx] = __dmul_rn(prev_lcs[idx], s);
+}
+
+__global__ void k_axis_extrapolate_odd_m_prev(
+    int n_config, int ns_old, int mpol, int ntor, double* __restrict__ prev_rcc,
+    double* __restrict__ prev_rss, double* __restrict__ prev_zsc,
+    double* __restrict__ prev_zcs, double* __restrict__ prev_lsc,
+    double* __restrict__ prev_lcs) {
+  const int n = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (n > ntor) {
+    return;
+  }
+  const int m = static_cast<int>(blockIdx.y) * 2 + 1;
+  const int cfg = static_cast<int>(blockIdx.z);
+  if (m >= mpol || cfg >= n_config || ns_old < 3) {
+    return;
+  }
+  const std::size_t per_cfg =
+      static_cast<std::size_t>(ns_old) * mpol * (ntor + 1);
+  const std::size_t base = static_cast<std::size_t>(cfg) * per_cfg +
+                           static_cast<std::size_t>(m) * (ntor + 1) + n;
+  const std::size_t row_stride = static_cast<std::size_t>(mpol) * (ntor + 1);
+  const std::size_t idx_js0 = base;
+  const std::size_t idx_js1 = base + row_stride;
+  const std::size_t idx_js2 = base + 2 * row_stride;
+
+  prev_rcc[idx_js0] = 2.0 * prev_rcc[idx_js1] - prev_rcc[idx_js2];
+  prev_rss[idx_js0] = 2.0 * prev_rss[idx_js1] - prev_rss[idx_js2];
+  prev_zsc[idx_js0] = 2.0 * prev_zsc[idx_js1] - prev_zsc[idx_js2];
+  prev_zcs[idx_js0] = 2.0 * prev_zcs[idx_js1] - prev_zcs[idx_js2];
+  prev_lsc[idx_js0] = 2.0 * prev_lsc[idx_js1] - prev_lsc[idx_js2];
+  prev_lcs[idx_js0] = 2.0 * prev_lcs[idx_js1] - prev_lcs[idx_js2];
+}
+
+__global__ void k_radial_interpolate_pts_x(
+    int n_config, int ns_old, int ns_new, int mpol, int ntor,
+    int scalxc_len_per_cfg, const double* __restrict__ old_rcc,
+    const double* __restrict__ old_rss, const double* __restrict__ old_zsc,
+    const double* __restrict__ old_zcs, const double* __restrict__ old_lsc,
+    const double* __restrict__ old_lcs, double* __restrict__ new_rcc,
+    double* __restrict__ new_rss, double* __restrict__ new_zsc,
+    double* __restrict__ new_zcs, double* __restrict__ new_lsc,
+    double* __restrict__ new_lcs, const double* __restrict__ scalxc) {
+  const int n = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (n > ntor) {
+    return;
+  }
+  const int m = static_cast<int>(blockIdx.y);
+  const int jNew_cfg = static_cast<int>(blockIdx.z);
+  const int cfg = jNew_cfg / ns_new;
+  const int jNew = jNew_cfg - cfg * ns_new;
+  if (cfg >= n_config || jNew >= ns_new || m >= mpol) {
+    return;
+  }
+
+  const std::size_t per_cfg_new =
+      static_cast<std::size_t>(ns_new) * mpol * (ntor + 1);
+  const std::size_t idx_new =
+      static_cast<std::size_t>(cfg) * per_cfg_new +
+      (static_cast<std::size_t>(jNew) * mpol + m) * (ntor + 1) + n;
+  const int m_parity = m & 1;
+
+  if (m_parity == 1 && jNew == 0) {
+    new_rcc[idx_new] = 0.0;
+    new_rss[idx_new] = 0.0;
+    new_zsc[idx_new] = 0.0;
+    new_zcs[idx_new] = 0.0;
+    new_lsc[idx_new] = 0.0;
+    new_lcs[idx_new] = 0.0;
+    return;
+  }
+
+  const double hs_old =
+      (ns_old > 1) ? 1.0 / static_cast<double>(ns_old - 1) : 1.0;
+  const int js1 = (jNew * (ns_old - 1)) / (ns_new - 1);
+  const int js2 = (js1 + 1 > ns_old - 1) ? (ns_old - 1) : (js1 + 1);
+  const double sj =
+      (ns_new > 1) ? static_cast<double>(jNew) / static_cast<double>(ns_new - 1)
+                   : 0.0;
+  const double s1 = static_cast<double>(js1) * hs_old;
+  double xint = (sj - s1) / hs_old;
+  if (xint > 1.0) {
+    xint = 1.0;
+  }
+  if (xint < 0.0) {
+    xint = 0.0;
+  }
+
+  const std::size_t per_cfg_old =
+      static_cast<std::size_t>(ns_old) * mpol * (ntor + 1);
+  const std::size_t idx_js1 =
+      static_cast<std::size_t>(cfg) * per_cfg_old +
+      (static_cast<std::size_t>(js1) * mpol + m) * (ntor + 1) + n;
+  const std::size_t idx_js2 =
+      static_cast<std::size_t>(cfg) * per_cfg_old +
+      (static_cast<std::size_t>(js2) * mpol + m) * (ntor + 1) + n;
+  const std::size_t idx_scal =
+      static_cast<std::size_t>(cfg) * scalxc_len_per_cfg +
+      static_cast<std::size_t>(jNew) * 2 + m_parity;
+  const double scal_new = scalxc[idx_scal];
+  const double w0 = 1.0 - xint;
+  const double w1 = xint;
+
+  new_rcc[idx_new] = __ddiv_rn(__dadd_rn(__dmul_rn(w0, old_rcc[idx_js1]),
+                                         __dmul_rn(w1, old_rcc[idx_js2])),
+                               scal_new);
+  new_rss[idx_new] = __ddiv_rn(__dadd_rn(__dmul_rn(w0, old_rss[idx_js1]),
+                                         __dmul_rn(w1, old_rss[idx_js2])),
+                               scal_new);
+  new_zsc[idx_new] = __ddiv_rn(__dadd_rn(__dmul_rn(w0, old_zsc[idx_js1]),
+                                         __dmul_rn(w1, old_zsc[idx_js2])),
+                               scal_new);
+  new_zcs[idx_new] = __ddiv_rn(__dadd_rn(__dmul_rn(w0, old_zcs[idx_js1]),
+                                         __dmul_rn(w1, old_zcs[idx_js2])),
+                               scal_new);
+  new_lsc[idx_new] = __ddiv_rn(__dadd_rn(__dmul_rn(w0, old_lsc[idx_js1]),
+                                         __dmul_rn(w1, old_lsc[idx_js2])),
+                               scal_new);
+  new_lcs[idx_new] = __ddiv_rn(__dadd_rn(__dmul_rn(w0, old_lcs[idx_js1]),
+                                         __dmul_rn(w1, old_lcs[idx_js2])),
+                               scal_new);
+}
+
+__global__ void k_update_timestep(
+    int n_config, int iter_phase, double time_step,
+    const double* __restrict__ d_fnorm1, double fsql_scale,
+    const double* __restrict__ d_residuals_partial,
+    double* __restrict__ d_inv_tau, double* __restrict__ d_prev_fsq,
+    double* __restrict__ d_fac_b1,
+    const std::uint8_t* __restrict__ d_active_per_cfg,
+    const double* __restrict__ d_time_step_per_cfg,
+    const std::uint8_t* __restrict__ d_phase_per_cfg) {
+  const int cfg = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  if (cfg >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[cfg] == 0) {
+    return;
+  }
+  const double dt =
+      (d_time_step_per_cfg != nullptr) ? d_time_step_per_cfg[cfg] : time_step;
+  const int phase = (d_phase_per_cfg != nullptr)
+                        ? static_cast<int>(d_phase_per_cfg[cfg])
+                        : iter_phase;
+  constexpr int kND = 10;
+  double fsq1 = 0.0;
+  if (tid == 0) {
+    const double* res =
+        d_residuals_partial + static_cast<std::size_t>(cfg) * kResidualsScalars;
+    const double fnorm1 = d_fnorm1[cfg];
+    fsq1 = res[0] * fnorm1 + res[1] * fnorm1 + res[2] * fsql_scale;
+  }
+  fsq1 = __shfl_sync(0xffffffff, fsq1, 0);
+
+  double* inv_tau_cfg = d_inv_tau + static_cast<std::size_t>(cfg) * kND;
+  double entry = (tid < kND) ? inv_tau_cfg[tid] : 0.0;
+  if (phase == 0) {
+    if (tid < kND) {
+      entry = 0.15 / dt;
+    }
+  } else {
+    const double next_entry = __shfl_down_sync(0xffffffff, entry, 1);
+    if (tid < kND - 1) {
+      entry = next_entry;
+    }
+    double new_entry = 0.0;
+    if (tid == 0) {
+      const double prev_fsq_val = d_prev_fsq[cfg];
+      double invtau_num = 0.0;
+      if (fsq1 != 0.0 && prev_fsq_val != 0.0) {
+        const double ratio = fsq1 / prev_fsq_val;
+        if (ratio > 0.0) {
+          const double logr = fabs(log(ratio));
+          invtau_num = (logr < 0.15) ? logr : 0.15;
+        }
+      }
+      new_entry = invtau_num / dt;
+    }
+    new_entry = __shfl_sync(0xffffffff, new_entry, 0);
+    if (tid == kND - 1) {
+      entry = new_entry;
+    }
+  }
+  if (tid < kND) {
+    inv_tau_cfg[tid] = entry;
+  }
+  __syncwarp();
+  if (tid == 0) {
+    double sum = 0.0;
+    for (int i = 0; i < kND; ++i) {
+      sum += inv_tau_cfg[i];
+    }
+    const double otav = sum / kND;
+    const double dtau = dt * otav / 2.0;
+    const double b1 = 1.0 - dtau;
+    const double fac = 1.0 / (1.0 + dtau);
+    d_fac_b1[static_cast<std::size_t>(cfg) * 2 + 0] = fac;
+    d_fac_b1[static_cast<std::size_t>(cfg) * 2 + 1] = b1;
+    d_prev_fsq[cfg] = fsq1;
+  }
+}
+
 __global__ void k_perform_time_step(
-    int ns_local, int ns_con_local, int mpol, int ntor, int nsMinF_to_nsMinF1,
-    bool lthreed, double velocity_scale, double conjugation_parameter,
-    double time_step, const double* __restrict__ f_rcc,
-    const double* __restrict__ f_rss, const double* __restrict__ f_zsc,
-    const double* __restrict__ f_zcs, const double* __restrict__ f_lsc,
-    const double* __restrict__ f_lcs, double* __restrict__ v_rcc,
-    double* __restrict__ v_rss, double* __restrict__ v_zsc,
-    double* __restrict__ v_zcs, double* __restrict__ v_lsc,
-    double* __restrict__ v_lcs, double* __restrict__ x_rcc,
-    double* __restrict__ x_rss, double* __restrict__ x_zsc,
-    double* __restrict__ x_zcs, double* __restrict__ x_lsc,
-    double* __restrict__ x_lcs) {
-  const int jF_v_local = static_cast<int>(blockIdx.z);
+    int n_config, int ns_local, int ns_con_local, int mpol, int ntor,
+    int nsMinF_to_nsMinF1, bool lthreed, double velocity_scale,
+    double conjugation_parameter, double time_step,
+    const double* __restrict__ f_rcc, const double* __restrict__ f_rss,
+    const double* __restrict__ f_zsc, const double* __restrict__ f_zcs,
+    const double* __restrict__ f_lsc, const double* __restrict__ f_lcs,
+    double* __restrict__ v_rcc, double* __restrict__ v_rss,
+    double* __restrict__ v_zsc, double* __restrict__ v_zcs,
+    double* __restrict__ v_lsc, double* __restrict__ v_lcs,
+    double* __restrict__ x_rcc, double* __restrict__ x_rss,
+    double* __restrict__ x_zsc, double* __restrict__ x_zcs,
+    double* __restrict__ x_lsc, double* __restrict__ x_lcs,
+    const double* __restrict__ d_fac_b1,
+    const std::uint8_t* __restrict__ d_active_per_cfg,
+    const double* __restrict__ d_time_step_per_cfg) {
+  const int z_idx = static_cast<int>(blockIdx.z);
+  const int config = z_idx / ns_con_local;
+  const int jF_v_local = z_idx - config * ns_con_local;
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int m = static_cast<int>(blockIdx.y);
   const int n = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF_v_local >= ns_con_local || m >= mpol || n > ntor) {
@@ -296,53 +580,61 @@ __global__ void k_perform_time_step(
   if (jF_full_local < 0 || jF_full_local >= ns_local) {
     return;
   }
+
+  double fac_use = velocity_scale;
+  double b1_use = conjugation_parameter;
+  if (d_fac_b1 != nullptr) {
+    fac_use = d_fac_b1[static_cast<std::size_t>(config) * 2 + 0];
+    b1_use = d_fac_b1[static_cast<std::size_t>(config) * 2 + 1];
+  }
+  const double dt = (d_time_step_per_cfg != nullptr)
+                        ? d_time_step_per_cfg[config]
+                        : time_step;
+
+  const std::size_t cfg_v =
+      static_cast<std::size_t>(config) * ns_con_local * mpol * (ntor + 1);
+  const std::size_t cfg_x =
+      static_cast<std::size_t>(config) * ns_local * mpol * (ntor + 1);
   const std::size_t idx_v =
+      cfg_v +
       static_cast<std::size_t>((jF_v_local * mpol + m) * (ntor + 1) + n);
   const std::size_t idx_x =
+      cfg_x +
       static_cast<std::size_t>((jF_full_local * mpol + m) * (ntor + 1) + n);
 
   {
-    const double v_new =
-        velocity_scale *
-        (conjugation_parameter * v_rcc[idx_v] + time_step * f_rcc[idx_v]);
+    const double v_new = fac_use * (b1_use * v_rcc[idx_v] + dt * f_rcc[idx_v]);
     v_rcc[idx_v] = v_new;
-    x_rcc[idx_x] += time_step * v_new;
+    x_rcc[idx_x] += dt * v_new;
   }
   {
-    const double v_new =
-        velocity_scale *
-        (conjugation_parameter * v_zsc[idx_v] + time_step * f_zsc[idx_v]);
+    const double v_new = fac_use * (b1_use * v_zsc[idx_v] + dt * f_zsc[idx_v]);
     v_zsc[idx_v] = v_new;
-    x_zsc[idx_x] += time_step * v_new;
+    x_zsc[idx_x] += dt * v_new;
   }
   {
-    const double v_new =
-        velocity_scale *
-        (conjugation_parameter * v_lsc[idx_v] + time_step * f_lsc[idx_v]);
+    const double v_new = fac_use * (b1_use * v_lsc[idx_v] + dt * f_lsc[idx_v]);
     v_lsc[idx_v] = v_new;
-    x_lsc[idx_x] += time_step * v_new;
+    x_lsc[idx_x] += dt * v_new;
   }
   if (lthreed) {
     {
       const double v_new =
-          velocity_scale *
-          (conjugation_parameter * v_rss[idx_v] + time_step * f_rss[idx_v]);
+          fac_use * (b1_use * v_rss[idx_v] + dt * f_rss[idx_v]);
       v_rss[idx_v] = v_new;
-      x_rss[idx_x] += time_step * v_new;
+      x_rss[idx_x] += dt * v_new;
     }
     {
       const double v_new =
-          velocity_scale *
-          (conjugation_parameter * v_zcs[idx_v] + time_step * f_zcs[idx_v]);
+          fac_use * (b1_use * v_zcs[idx_v] + dt * f_zcs[idx_v]);
       v_zcs[idx_v] = v_new;
-      x_zcs[idx_x] += time_step * v_new;
+      x_zcs[idx_x] += dt * v_new;
     }
     {
       const double v_new =
-          velocity_scale *
-          (conjugation_parameter * v_lcs[idx_v] + time_step * f_lcs[idx_v]);
+          fac_use * (b1_use * v_lcs[idx_v] + dt * f_lcs[idx_v]);
       v_lcs[idx_v] = v_new;
-      x_lcs[idx_x] += time_step * v_new;
+      x_lcs[idx_x] += dt * v_new;
     }
   }
 }
@@ -361,19 +653,28 @@ __global__ void k_extract_geom_scalars(const double* __restrict__ d_r1_e,
 }
 
 __global__ void k_jacobian_and_metric(
-    int ns_local, int ns_h, int jF_in_offset, int nZnT, bool lthreed,
-    const double* __restrict__ r1_e, const double* __restrict__ r1_o,
-    const double* __restrict__ ru_e, const double* __restrict__ ru_o,
-    const double* __restrict__ z1_e, const double* __restrict__ z1_o,
-    const double* __restrict__ zu_e, const double* __restrict__ zu_o,
-    const double* __restrict__ rv_e, const double* __restrict__ rv_o,
-    const double* __restrict__ zv_e, const double* __restrict__ zv_o,
-    const double* __restrict__ sqrtSF, const double* __restrict__ sqrtSH,
-    double deltaS, double dSHalfDsInterp, double* __restrict__ r12,
-    double* __restrict__ ru12, double* __restrict__ zu12,
-    double* __restrict__ rs, double* __restrict__ zs, double* __restrict__ tau,
-    double* __restrict__ gsqrt, double* __restrict__ guu,
-    double* __restrict__ guv, double* __restrict__ gvv) {
+    int n_config, int ns_local, int ns_h, int jF_in_offset, int nZnT,
+    bool lthreed, const double* __restrict__ r1_e,
+    const double* __restrict__ r1_o, const double* __restrict__ ru_e,
+    const double* __restrict__ ru_o, const double* __restrict__ z1_e,
+    const double* __restrict__ z1_o, const double* __restrict__ zu_e,
+    const double* __restrict__ zu_o, const double* __restrict__ rv_e,
+    const double* __restrict__ rv_o, const double* __restrict__ zv_e,
+    const double* __restrict__ zv_o, const double* __restrict__ sqrtSF,
+    const double* __restrict__ sqrtSH, double deltaS, double dSHalfDsInterp,
+    double* __restrict__ r12, double* __restrict__ ru12,
+    double* __restrict__ zu12, double* __restrict__ rs, double* __restrict__ zs,
+    double* __restrict__ tau, double* __restrict__ gsqrt,
+    double* __restrict__ guu, double* __restrict__ guv,
+    double* __restrict__ gvv,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jH_local = static_cast<int>(blockIdx.y);
   const int kl = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jH_local >= ns_h || kl >= nZnT) {
@@ -386,12 +687,17 @@ __global__ void k_jacobian_and_metric(
     return;
   }
 
-  const std::size_t i_in =
-      static_cast<std::size_t>(jF_in) * nZnT + static_cast<std::size_t>(kl);
-  const std::size_t i_out =
-      static_cast<std::size_t>(jF_out) * nZnT + static_cast<std::size_t>(kl);
-  const std::size_t iHalf =
-      static_cast<std::size_t>(jH_local) * nZnT + static_cast<std::size_t>(kl);
+  const std::size_t cfg_full =
+      static_cast<std::size_t>(config) * ns_local * nZnT;
+  const std::size_t cfg_half = static_cast<std::size_t>(config) * ns_h * nZnT;
+
+  const std::size_t i_in = cfg_full + static_cast<std::size_t>(jF_in) * nZnT +
+                           static_cast<std::size_t>(kl);
+  const std::size_t i_out = cfg_full + static_cast<std::size_t>(jF_out) * nZnT +
+                            static_cast<std::size_t>(kl);
+  const std::size_t iHalf = cfg_half +
+                            static_cast<std::size_t>(jH_local) * nZnT +
+                            static_cast<std::size_t>(kl);
 
   const double r1e_i = r1_e[i_in];
   const double r1o_i = r1_o[i_in];
@@ -480,18 +786,26 @@ __global__ void k_jacobian_and_metric(
   guv[iHalf] = guv_v;
 }
 
-__global__ void k_update_dvdsh(int ns_h, int nZnT, int nThetaEff,
-                               double signOfJacobian,
-                               const double* __restrict__ gsqrt,
-                               const double* __restrict__ wInt,
-                               double* __restrict__ dVdsH) {
+__global__ void k_update_dvdsh(
+    int n_config, int ns_h, int nZnT, int nThetaEff, double signOfJacobian,
+    const double* __restrict__ gsqrt, const double* __restrict__ wInt,
+    double* __restrict__ dVdsH,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jH_local = static_cast<int>(blockIdx.x);
   if (jH_local >= ns_h) {
     return;
   }
   const int lane = static_cast<int>(threadIdx.x);
   const std::size_t base =
-      static_cast<std::size_t>(jH_local) * static_cast<std::size_t>(nZnT);
+      (static_cast<std::size_t>(config) * ns_h + jH_local) *
+      static_cast<std::size_t>(nZnT);
   double acc = 0.0;
   for (int kl = lane; kl < nZnT; kl += 32) {
     acc += gsqrt[base + static_cast<std::size_t>(kl)] * wInt[kl % nThetaEff];
@@ -500,22 +814,32 @@ __global__ void k_update_dvdsh(int ns_h, int nZnT, int nThetaEff,
     acc += __shfl_xor_sync(0xffffffff, acc, delta);
   }
   if (lane == 0) {
-    dVdsH[jH_local] = signOfJacobian * acc;
+    dVdsH[static_cast<std::size_t>(config) * ns_h + jH_local] =
+        signOfJacobian * acc;
   }
 }
 
-__global__ void k_buco_bvco(int ns_h, int nZnT, int nThetaEff,
+__global__ void k_buco_bvco(int n_config, int ns_h, int nZnT, int nThetaEff,
                             const double* __restrict__ bsubu,
                             const double* __restrict__ bsubv,
                             const double* __restrict__ wInt,
                             double* __restrict__ bucoH,
-                            double* __restrict__ bvcoH) {
+                            double* __restrict__ bvcoH,
+                            const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jH_local = static_cast<int>(blockIdx.x);
   if (jH_local >= ns_h || threadIdx.x != 0) {
     return;
   }
   const std::size_t base =
-      static_cast<std::size_t>(jH_local) * static_cast<std::size_t>(nZnT);
+      (static_cast<std::size_t>(config) * ns_h + jH_local) *
+      static_cast<std::size_t>(nZnT);
   double accu = 0.0;
   double accv = 0.0;
   for (int kl = 0; kl < nZnT; ++kl) {
@@ -523,19 +847,28 @@ __global__ void k_buco_bvco(int ns_h, int nZnT, int nThetaEff,
     accu += bsubu[base + static_cast<std::size_t>(kl)] * w;
     accv += bsubv[base + static_cast<std::size_t>(kl)] * w;
   }
-  bucoH[jH_local] = accu;
-  bvcoH[jH_local] = accv;
+  const std::size_t out = static_cast<std::size_t>(config) * ns_h + jH_local;
+  bucoH[out] = accu;
+  bvcoH[out] = accv;
 }
 
 __global__ void k_radial_interior(
-    int ns_h, int ns_local, int nsi, int nsMinFi_to_nsMinH_offset,
+    int n_config, int ns_h, int ns_local, int nsi, int nsMinFi_to_nsMinH_offset,
     int nsMinFi_to_nsMinF1_offset, double signByDeltaS, double invDeltaS,
     const double* __restrict__ bucoH, const double* __restrict__ bvcoH,
     const double* __restrict__ presH, const double* __restrict__ dVdsH,
     const double* __restrict__ chipF, const double* __restrict__ phipF,
     double* __restrict__ jcurvF, double* __restrict__ jcuruF,
     double* __restrict__ presgradF, double* __restrict__ dVdsF,
-    double* __restrict__ equiF) {
+    double* __restrict__ equiF,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.y);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jFi_local = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jFi_local >= nsi) {
     return;
@@ -545,27 +878,43 @@ __global__ void k_radial_interior(
   if (jH_idx < 1 || jH_idx >= ns_h || jF_idx < 0 || jF_idx >= ns_local) {
     return;
   }
-  const double jcv = signByDeltaS * (bucoH[jH_idx] - bucoH[jH_idx - 1]);
-  const double jcu = -signByDeltaS * (bvcoH[jH_idx] - bvcoH[jH_idx - 1]);
-  const double pg = (presH[jH_idx] - presH[jH_idx - 1]) * invDeltaS;
-  const double dV = 0.5 * (dVdsH[jH_idx] + dVdsH[jH_idx - 1]);
-  jcurvF[jFi_local] = jcv;
-  jcuruF[jFi_local] = jcu;
-  presgradF[jFi_local] = pg;
-  dVdsF[jFi_local] = dV;
-  equiF[jFi_local] = (chipF[jF_idx] * jcv - phipF[jF_idx] * jcu) / dV + pg;
+  const std::size_t cfg_h = static_cast<std::size_t>(config) * ns_h;
+  const std::size_t cfg_f = static_cast<std::size_t>(config) * ns_local;
+  const std::size_t cfg_i = static_cast<std::size_t>(config) * nsi;
+  const double jcv =
+      signByDeltaS * (bucoH[cfg_h + jH_idx] - bucoH[cfg_h + jH_idx - 1]);
+  const double jcu =
+      -signByDeltaS * (bvcoH[cfg_h + jH_idx] - bvcoH[cfg_h + jH_idx - 1]);
+  const double pg =
+      (presH[cfg_h + jH_idx] - presH[cfg_h + jH_idx - 1]) * invDeltaS;
+  const double dV = 0.5 * (dVdsH[cfg_h + jH_idx] + dVdsH[cfg_h + jH_idx - 1]);
+  jcurvF[cfg_i + jFi_local] = jcv;
+  jcuruF[cfg_i + jFi_local] = jcu;
+  presgradF[cfg_i + jFi_local] = pg;
+  dVdsF[cfg_i + jFi_local] = dV;
+  equiF[cfg_i + jFi_local] =
+      (chipF[cfg_f + jF_idx] * jcv - phipF[cfg_f + jF_idx] * jcu) / dV + pg;
 }
 
 __global__ void k_pm_half_reductions(
-    int ns_local, int ns_h, int nZnT, int nThetaEff, double pFactor,
-    double deltaS, int nsMinH, int nsMinF1, const double* __restrict__ r12,
-    const double* __restrict__ totalPressure, const double* __restrict__ tau,
-    const double* __restrict__ wInt, const double* __restrict__ xu12,
-    const double* __restrict__ xu_e, const double* __restrict__ xu_o,
-    const double* __restrict__ x1_o, const double* __restrict__ xs,
-    const double* __restrict__ sqrtSH, const double* __restrict__ bsupv,
-    const double* __restrict__ gsqrt, double* __restrict__ ax_scratch,
-    double* __restrict__ bx_scratch, double* __restrict__ cx_scratch) {
+    int n_config, int ns_local, int ns_h, int nZnT, int nThetaEff,
+    double pFactor, double deltaS, int nsMinH, int nsMinF1,
+    const double* __restrict__ r12, const double* __restrict__ totalPressure,
+    const double* __restrict__ tau, const double* __restrict__ wInt,
+    const double* __restrict__ xu12, const double* __restrict__ xu_e,
+    const double* __restrict__ xu_o, const double* __restrict__ x1_o,
+    const double* __restrict__ xs, const double* __restrict__ sqrtSH,
+    const double* __restrict__ bsupv, const double* __restrict__ gsqrt,
+    double* __restrict__ ax_scratch, double* __restrict__ bx_scratch,
+    double* __restrict__ cx_scratch,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jH = static_cast<int>(blockIdx.x);
   if (jH >= ns_h) {
     return;
@@ -577,6 +926,10 @@ __global__ void k_pm_half_reductions(
   if (jF_out_local >= ns_local) {
     return;
   }
+  const std::size_t cfg_half = static_cast<std::size_t>(config) * ns_h * nZnT;
+  const std::size_t cfg_full =
+      static_cast<std::size_t>(config) * ns_local * nZnT;
+
   __shared__ double s_ax0[32];
   __shared__ double s_ax1[32];
   __shared__ double s_ax2[32];
@@ -597,11 +950,13 @@ __global__ void k_pm_half_reductions(
   const double invSH = 1.0 / sH;
   for (int kl = static_cast<int>(threadIdx.x); kl < nZnT;
        kl += static_cast<int>(blockDim.x)) {
-    const std::size_t iHalf =
-        static_cast<std::size_t>(jH) * nZnT + static_cast<std::size_t>(kl);
-    const std::size_t iFull_0 = static_cast<std::size_t>(jF_in_local) * nZnT +
+    const std::size_t iHalf = cfg_half + static_cast<std::size_t>(jH) * nZnT +
+                              static_cast<std::size_t>(kl);
+    const std::size_t iFull_0 = cfg_full +
+                                static_cast<std::size_t>(jF_in_local) * nZnT +
                                 static_cast<std::size_t>(kl);
-    const std::size_t iFull_1 = static_cast<std::size_t>(jF_out_local) * nZnT +
+    const std::size_t iFull_1 = cfg_full +
+                                static_cast<std::size_t>(jF_out_local) * nZnT +
                                 static_cast<std::size_t>(kl);
     const double w = wInt[kl % nThetaEff];
     const double pTau =
@@ -646,41 +1001,59 @@ __global__ void k_pm_half_reductions(
     __syncthreads();
   }
   if (tid == 0) {
-    ax_scratch[jH * 4 + 0] = s_ax0[0];
-    ax_scratch[jH * 4 + 1] = s_ax1[0];
-    ax_scratch[jH * 4 + 2] = s_ax2[0];
-    ax_scratch[jH * 4 + 3] = s_ax3[0];
-    bx_scratch[jH * 3 + 0] = s_bx0[0];
-    bx_scratch[jH * 3 + 1] = s_bx1[0];
-    bx_scratch[jH * 3 + 2] = s_bx2[0];
-    cx_scratch[jH] = s_cx[0];
+    const std::size_t base_h = static_cast<std::size_t>(config) * ns_h + jH;
+    ax_scratch[base_h * 4 + 0] = s_ax0[0];
+    ax_scratch[base_h * 4 + 1] = s_ax1[0];
+    ax_scratch[base_h * 4 + 2] = s_ax2[0];
+    ax_scratch[base_h * 4 + 3] = s_ax3[0];
+    bx_scratch[base_h * 3 + 0] = s_bx0[0];
+    bx_scratch[base_h * 3 + 1] = s_bx1[0];
+    bx_scratch[base_h * 3 + 2] = s_bx2[0];
+    cx_scratch[base_h] = s_cx[0];
   }
 }
 
-__global__ void k_pm_assemble_half(int ns_h, int kEven, int kOdd,
-                                   const double* __restrict__ ax,
-                                   const double* __restrict__ bx,
-                                   const double* __restrict__ sm,
-                                   const double* __restrict__ sp,
-                                   double* __restrict__ m_axm,
-                                   double* __restrict__ m_bxm) {
+__global__ void k_pm_assemble_half(
+    int n_config, int ns_h, int kEven, int kOdd, const double* __restrict__ ax,
+    const double* __restrict__ bx, const double* __restrict__ sm,
+    const double* __restrict__ sp, double* __restrict__ m_axm,
+    double* __restrict__ m_bxm,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.y);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jH = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jH >= ns_h) {
     return;
   }
-  const double sm_sp = sm[jH] * sp[jH];
-  m_axm[jH * 2 + kEven] = -ax[jH * 4 + 0];
-  m_axm[jH * 2 + kOdd] = ax[jH * 4 + 1] * sm_sp;
-  m_bxm[jH * 2 + kEven] = bx[jH * 3 + 0];
-  m_bxm[jH * 2 + kOdd] = bx[jH * 3 + 0] * sm_sp;
+  const std::size_t cfg_h = static_cast<std::size_t>(config) * ns_h;
+  const std::size_t h_idx = cfg_h + jH;
+  const double sm_sp = sm[h_idx] * sp[h_idx];
+  m_axm[h_idx * 2 + kEven] = -ax[h_idx * 4 + 0];
+  m_axm[h_idx * 2 + kOdd] = ax[h_idx * 4 + 1] * sm_sp;
+  m_bxm[h_idx * 2 + kEven] = bx[h_idx * 3 + 0];
+  m_bxm[h_idx * 2 + kOdd] = bx[h_idx * 3 + 0] * sm_sp;
 }
 
 __global__ void k_pm_assemble_full(
-    int ns_h, int ns_force_local, int ns_total, int kEven, int kOdd, int nsMinF,
-    int nsMinH, const double* __restrict__ ax, const double* __restrict__ bx,
-    const double* __restrict__ cx, const double* __restrict__ sm,
-    const double* __restrict__ sp, double* __restrict__ m_axd,
-    double* __restrict__ m_bxd, double* __restrict__ m_cxd) {
+    int n_config, int ns_h, int ns_force_local, int ns_total, int kEven,
+    int kOdd, int nsMinF, int nsMinH, const double* __restrict__ ax,
+    const double* __restrict__ bx, const double* __restrict__ cx,
+    const double* __restrict__ sm, const double* __restrict__ sp,
+    double* __restrict__ m_axd, double* __restrict__ m_bxd,
+    double* __restrict__ m_cxd,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.y);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jF_local = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF_local >= ns_force_local) {
     return;
@@ -690,32 +1063,45 @@ __global__ void k_pm_assemble_full(
   const int jH_o = jF - nsMinH;
   const bool i_valid = (jF > 0 && jH_i >= 0 && jH_i < ns_h);
   const bool o_valid = (jF < ns_total - 1 && jH_o >= 0 && jH_o < ns_h);
-  const double sm_i = i_valid ? sm[jH_i] : 0.0;
-  const double sp_o = o_valid ? sp[jH_o] : 0.0;
+  const std::size_t cfg_h = static_cast<std::size_t>(config) * ns_h;
+  const std::size_t cfg_f = static_cast<std::size_t>(config) * ns_force_local;
+  const std::size_t hi = cfg_h + static_cast<std::size_t>(jH_i);
+  const std::size_t ho = cfg_h + static_cast<std::size_t>(jH_o);
+  const std::size_t fi = cfg_f + static_cast<std::size_t>(jF_local);
+  const double sm_i = i_valid ? sm[hi] : 0.0;
+  const double sp_o = o_valid ? sp[ho] : 0.0;
 
-  m_axd[jF_local * 2 + kEven] =
-      (i_valid ? ax[jH_i * 4 + 0] : 0.0) + (o_valid ? ax[jH_o * 4 + 0] : 0.0);
-  m_axd[jF_local * 2 + kOdd] =
-      (i_valid ? ax[jH_i * 4 + 2] * sm_i * sm_i : 0.0) +
-      (o_valid ? ax[jH_o * 4 + 3] * sp_o * sp_o : 0.0);
-  m_bxd[jF_local * 2 + kEven] =
-      (i_valid ? bx[jH_i * 3 + 1] : 0.0) + (o_valid ? bx[jH_o * 3 + 2] : 0.0);
-  m_bxd[jF_local * 2 + kOdd] =
-      (i_valid ? bx[jH_i * 3 + 1] * sm_i * sm_i : 0.0) +
-      (o_valid ? bx[jH_o * 3 + 2] * sp_o * sp_o : 0.0);
-  m_cxd[jF_local] = (i_valid ? cx[jH_i] : 0.0) + (o_valid ? cx[jH_o] : 0.0);
+  m_axd[fi * 2 + kEven] =
+      (i_valid ? ax[hi * 4 + 0] : 0.0) + (o_valid ? ax[ho * 4 + 0] : 0.0);
+  m_axd[fi * 2 + kOdd] = (i_valid ? ax[hi * 4 + 2] * sm_i * sm_i : 0.0) +
+                         (o_valid ? ax[ho * 4 + 3] * sp_o * sp_o : 0.0);
+  m_bxd[fi * 2 + kEven] =
+      (i_valid ? bx[hi * 3 + 1] : 0.0) + (o_valid ? bx[ho * 3 + 2] : 0.0);
+  m_bxd[fi * 2 + kOdd] = (i_valid ? bx[hi * 3 + 1] * sm_i * sm_i : 0.0) +
+                         (o_valid ? bx[ho * 3 + 2] * sp_o * sp_o : 0.0);
+  m_cxd[fi] = (i_valid ? cx[hi] : 0.0) + (o_valid ? cx[ho] : 0.0);
 }
 
 __global__ void k_ulp_half_reductions(
-    int ns_h, int lambda_stride, int nZnT, int nThetaEff, bool lthreed,
-    const double* __restrict__ guu, const double* __restrict__ guv,
-    const double* __restrict__ gvv, const double* __restrict__ gsqrt,
-    const double* __restrict__ wInt, double* __restrict__ bLambda,
-    double* __restrict__ dLambda, double* __restrict__ cLambda) {
+    int n_config, int ns_h, int lambda_stride, int nZnT, int nThetaEff,
+    bool lthreed, const double* __restrict__ guu,
+    const double* __restrict__ guv, const double* __restrict__ gvv,
+    const double* __restrict__ gsqrt, const double* __restrict__ wInt,
+    double* __restrict__ bLambda, double* __restrict__ dLambda,
+    double* __restrict__ cLambda,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jH = static_cast<int>(blockIdx.x);
   if (jH >= ns_h || jH + 1 >= lambda_stride) {
     return;
   }
+  const std::size_t cfg_half = static_cast<std::size_t>(config) * ns_h * nZnT;
   __shared__ double s_b[32];
   __shared__ double s_d[32];
   __shared__ double s_c[32];
@@ -724,8 +1110,8 @@ __global__ void k_ulp_half_reductions(
   double accc = 0.0;
   for (int kl = static_cast<int>(threadIdx.x); kl < nZnT;
        kl += static_cast<int>(blockDim.x)) {
-    const std::size_t i =
-        static_cast<std::size_t>(jH) * nZnT + static_cast<std::size_t>(kl);
+    const std::size_t i = cfg_half + static_cast<std::size_t>(jH) * nZnT +
+                          static_cast<std::size_t>(kl);
     const double w = wInt[kl % nThetaEff];
     const double inv_g = 1.0 / gsqrt[i];
     accb += guu[i] * inv_g * w;
@@ -749,61 +1135,93 @@ __global__ void k_ulp_half_reductions(
     __syncthreads();
   }
   if (tid == 0) {
-    bLambda[jH + 1] = s_b[0];
-    cLambda[jH + 1] = s_c[0];
-    dLambda[jH + 1] = lthreed ? s_d[0] : 0.0;
+    const std::size_t out =
+        static_cast<std::size_t>(config) * lambda_stride + jH + 1;
+    bLambda[out] = s_b[0];
+    cLambda[out] = s_c[0];
+    dLambda[out] = lthreed ? s_d[0] : 0.0;
   }
 }
 
-__global__ void k_ulp_axis_extrap(int axis_present,
-                                  double* __restrict__ bLambda,
-                                  double* __restrict__ dLambda,
-                                  double* __restrict__ cLambda) {
-  if (threadIdx.x != 0 || !axis_present) {
+__global__ void k_ulp_axis_extrap(
+    int n_config, int lambda_stride, int axis_present,
+    double* __restrict__ bLambda, double* __restrict__ dLambda,
+    double* __restrict__ cLambda,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.x);
+  if (config >= n_config || threadIdx.x != 0 || !axis_present) {
     return;
   }
-  bLambda[0] = bLambda[1];
-  dLambda[0] = dLambda[1];
-  cLambda[0] = cLambda[1];
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
+  const std::size_t base = static_cast<std::size_t>(config) * lambda_stride;
+  bLambda[base + 0] = bLambda[base + 1];
+  dLambda[base + 0] = dLambda[base + 1];
+  cLambda[base + 0] = cLambda[base + 1];
 }
 
-__global__ void k_ulp_full_grid_average(int ns_con_local, int jMin,
-                                        int nsMinH_offset,
-                                        const double* __restrict__ bLambda_in,
-                                        const double* __restrict__ dLambda_in,
-                                        const double* __restrict__ cLambda_in,
-                                        double* __restrict__ bLambda_out,
-                                        double* __restrict__ dLambda_out,
-                                        double* __restrict__ cLambda_out) {
+__global__ void k_ulp_full_grid_average(
+    int n_config, int lambda_stride, int ns_con_local, int jMin,
+    int nsMinH_offset, const double* __restrict__ bLambda_in,
+    const double* __restrict__ dLambda_in,
+    const double* __restrict__ cLambda_in, double* __restrict__ bLambda_out,
+    double* __restrict__ dLambda_out, double* __restrict__ cLambda_out,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.y);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jF_local = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF_local < jMin || jF_local >= ns_con_local) {
     return;
   }
+  const std::size_t base = static_cast<std::size_t>(config) * lambda_stride;
   const int jH_in_off = jF_local + nsMinH_offset;
-  bLambda_out[jF_local] =
-      0.5 * (bLambda_in[jH_in_off + 1] + bLambda_in[jH_in_off]);
-  dLambda_out[jF_local] =
-      0.5 * (dLambda_in[jH_in_off + 1] + dLambda_in[jH_in_off]);
-  cLambda_out[jF_local] =
-      0.5 * (cLambda_in[jH_in_off + 1] + cLambda_in[jH_in_off]);
+  bLambda_out[base + jF_local] =
+      0.5 * (bLambda_in[base + jH_in_off + 1] + bLambda_in[base + jH_in_off]);
+  dLambda_out[base + jF_local] =
+      0.5 * (dLambda_in[base + jH_in_off + 1] + dLambda_in[base + jH_in_off]);
+  cLambda_out[base + jF_local] =
+      0.5 * (cLambda_in[base + jH_in_off + 1] + cLambda_in[base + jH_in_off]);
 }
 
 __global__ void k_ulp_assemble(
-    int ns_con_local, int jMin, int mpol, int ntor, int nfp, double pFactor,
+    int n_config, int ns_con_local, int lambda_stride, int jMin, int mpol,
+    int ntor, int nfp, double lambda_preconditioner_scale, double lamscale,
+    const double* __restrict__ d_lamscale_per_cfg,
     const double* __restrict__ bLambda, const double* __restrict__ dLambda,
     const double* __restrict__ cLambda, const double* __restrict__ sqrtSF,
-    int sqrtSF_off, double* __restrict__ lambdaPreconditioner) {
-  const int jF_local = static_cast<int>(blockIdx.z);
+    int sqrtSF_off, double* __restrict__ lambdaPreconditioner,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int z_idx = static_cast<int>(blockIdx.z);
+  const int config = z_idx / ns_con_local;
+  const int jF_local = z_idx - config * ns_con_local;
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int n = static_cast<int>(blockIdx.y);
   const int m = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF_local >= ns_con_local || n > ntor || m >= mpol) {
     return;
   }
-  const int idx_mn = (jF_local * mpol + m) * (ntor + 1) + n;
+  const std::size_t cfg_lp =
+      static_cast<std::size_t>(config) * ns_con_local * mpol * (ntor + 1);
+  const std::size_t idx_mn =
+      cfg_lp + static_cast<std::size_t>((jF_local * mpol + m) * (ntor + 1) + n);
   if (jF_local < jMin || (m == 0 && n == 0)) {
     lambdaPreconditioner[idx_mn] = 0.0;
     return;
   }
+  const double lam_c =
+      (d_lamscale_per_cfg != nullptr) ? d_lamscale_per_cfg[config] : lamscale;
+  const double pFactor = lambda_preconditioner_scale / (lam_c * lam_c);
   const double tnn =
       static_cast<double>(n * nfp) * static_cast<double>(n * nfp);
   const int tmm = m * m;
@@ -812,9 +1230,10 @@ __global__ void k_ulp_assemble(
     pwr = 8.0;
   }
   const double tmn = 2.0 * m * n * nfp;
-  const double b = bLambda[jF_local];
-  const double d = dLambda[jF_local];
-  const double c = cLambda[jF_local];
+  const std::size_t base = static_cast<std::size_t>(config) * lambda_stride;
+  const double b = bLambda[base + jF_local];
+  const double d = dLambda[base + jF_local];
+  const double c = cLambda[base + jF_local];
   double faclam = tnn * b + tmn * copysign(d, b) + static_cast<double>(tmm) * c;
   if (faclam == 0.0) {
     faclam = -1.0e-10;
@@ -824,8 +1243,8 @@ __global__ void k_ulp_assemble(
 }
 
 __global__ __launch_bounds__(64, 12) void k_compute_mhd_forces(
-    int ns_local, int ns_force_local, int nZnT, bool lthreed, int nsMinF,
-    int nsMinF1, int nsMinH, int nsMaxH, int jMaxRZ, double deltaS,
+    int n_config, int ns_local, int ns_force_local, int nZnT, bool lthreed,
+    int nsMinF, int nsMinF1, int nsMinH, int nsMaxH, int jMaxRZ, double deltaS,
     const double* __restrict__ r1_e, const double* __restrict__ r1_o,
     const double* __restrict__ ru_e, const double* __restrict__ ru_o,
     const double* __restrict__ rv_e, const double* __restrict__ rv_o,
@@ -843,15 +1262,30 @@ __global__ __launch_bounds__(64, 12) void k_compute_mhd_forces(
     double* __restrict__ brmn_o, double* __restrict__ bzmn_e,
     double* __restrict__ bzmn_o, double* __restrict__ crmn_e,
     double* __restrict__ crmn_o, double* __restrict__ czmn_e,
-    double* __restrict__ czmn_o) {
+    double* __restrict__ czmn_o,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jF_local = static_cast<int>(blockIdx.y);
   const int kl = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF_local >= ns_force_local || kl >= nZnT) {
     return;
   }
   const int ns_h_total = nsMaxH - nsMinH;
-  const std::size_t f_idx =
-      static_cast<std::size_t>(jF_local) * nZnT + static_cast<std::size_t>(kl);
+  const std::size_t cfg_full =
+      static_cast<std::size_t>(config) * ns_local * nZnT;
+  const std::size_t cfg_half =
+      static_cast<std::size_t>(config) * ns_h_total * nZnT;
+  const std::size_t cfg_force =
+      static_cast<std::size_t>(config) * ns_force_local * nZnT;
+  const std::size_t f_idx = cfg_force +
+                            static_cast<std::size_t>(jF_local) * nZnT +
+                            static_cast<std::size_t>(kl);
   const int jF_global = jF_local + nsMinF;
 
   if (jF_global >= jMaxRZ) {
@@ -887,7 +1321,8 @@ __global__ __launch_bounds__(64, 12) void k_compute_mhd_forces(
   double gbubv_i = 0.0;
   double gbvbv_i = 0.0;
   if (jF_global > 0 && jH_in_local >= 0 && jH_in_local < ns_h_total) {
-    const std::size_t i_in = static_cast<std::size_t>(jH_in_local) * nZnT +
+    const std::size_t i_in = cfg_half +
+                             static_cast<std::size_t>(jH_in_local) * nZnT +
                              static_cast<std::size_t>(kl);
     const double tp = totalPressure[i_in];
     P_i = r12[i_in] * tp;
@@ -915,7 +1350,8 @@ __global__ __launch_bounds__(64, 12) void k_compute_mhd_forces(
   double gbubv_o = 0.0;
   double gbvbv_o = 0.0;
   if (jH_out_local >= 0 && jH_out_local < ns_h_total) {
-    const std::size_t i_out = static_cast<std::size_t>(jH_out_local) * nZnT +
+    const std::size_t i_out = cfg_half +
+                              static_cast<std::size_t>(jH_out_local) * nZnT +
                               static_cast<std::size_t>(kl);
     const double tp = totalPressure[i_out];
     P_o = r12[i_out] * tp;
@@ -937,7 +1373,8 @@ __global__ __launch_bounds__(64, 12) void k_compute_mhd_forces(
   if (jF_full_local < 0 || jF_full_local >= ns_local) {
     return;
   }
-  const std::size_t g_idx = static_cast<std::size_t>(jF_full_local) * nZnT +
+  const std::size_t g_idx = cfg_full +
+                            static_cast<std::size_t>(jF_full_local) * nZnT +
                             static_cast<std::size_t>(kl);
   const double r1e = r1_e[g_idx];
   const double r1o = r1_o[g_idx];
@@ -1017,11 +1454,19 @@ __global__ __launch_bounds__(64, 12) void k_compute_mhd_forces(
 }
 
 __global__ void k_force_norm_partials(
-    int ns_h, int nZnT, int nThetaEff, int nsMinH, int nsMaxH_minus_1,
-    int ns_minus_2, const double* __restrict__ guu,
+    int n_config, int ns_h, int nZnT, int nThetaEff, int nsMinH,
+    int nsMaxH_minus_1, int ns_minus_2, const double* __restrict__ guu,
     const double* __restrict__ r12, const double* __restrict__ bsubu,
     const double* __restrict__ bsubv, const double* __restrict__ wInt,
-    double* __restrict__ partial_RZ, double* __restrict__ partial_L) {
+    double* __restrict__ partial_RZ, double* __restrict__ partial_L,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jH = static_cast<int>(blockIdx.x);
   if (jH >= ns_h || threadIdx.x != 0) {
     return;
@@ -1031,8 +1476,8 @@ __global__ void k_force_norm_partials(
   double acc_rz = 0.0;
   double acc_l = 0.0;
   if (unique) {
-    const std::size_t base =
-        static_cast<std::size_t>(jH) * static_cast<std::size_t>(nZnT);
+    const std::size_t base = (static_cast<std::size_t>(config) * ns_h + jH) *
+                             static_cast<std::size_t>(nZnT);
     for (int kl = 0; kl < nZnT; ++kl) {
       const std::size_t i = base + static_cast<std::size_t>(kl);
       const double w = wInt[kl % nThetaEff];
@@ -1043,27 +1488,43 @@ __global__ void k_force_norm_partials(
       acc_l += (bu * bu + bv * bv) * w;
     }
   }
-  partial_RZ[jH] = acc_rz;
-  partial_L[jH] = acc_l;
+  const std::size_t out = static_cast<std::size_t>(config) * ns_h + jH;
+  partial_RZ[out] = acc_rz;
+  partial_L[out] = acc_l;
 }
 
 __global__ void k_hybrid_lambda_force(
-    int ns_local, int ns_h, int ns_con_local, int nZnT, bool lthreed,
-    int nsMinF, int nsMinF1_off, int nsMinH_off, int nsMaxH_minus_nsMinH,
-    double lamscale, const double* __restrict__ bsubu,
-    const double* __restrict__ bsubv, const double* __restrict__ gvv,
-    const double* __restrict__ gsqrt, const double* __restrict__ guv,
-    const double* __restrict__ bsupu, const double* __restrict__ lu_e,
-    const double* __restrict__ lu_o, const double* __restrict__ sqrtSF,
-    const double* __restrict__ sqrtSH,
+    int n_config, int ns_local, int ns_h, int ns_con_local, int nZnT,
+    bool lthreed, int nsMinF, int nsMinF1_off, int nsMinH_off,
+    int nsMaxH_minus_nsMinH, double lamscale,
+    const double* __restrict__ d_lamscale_per_cfg,
+    const double* __restrict__ bsubu, const double* __restrict__ bsubv,
+    const double* __restrict__ gvv, const double* __restrict__ gsqrt,
+    const double* __restrict__ guv, const double* __restrict__ bsupu,
+    const double* __restrict__ lu_e, const double* __restrict__ lu_o,
+    const double* __restrict__ sqrtSF, const double* __restrict__ sqrtSH,
     const double* __restrict__ radialBlending, double* __restrict__ blmn_e,
     double* __restrict__ blmn_o, double* __restrict__ clmn_e,
-    double* __restrict__ clmn_o) {
+    double* __restrict__ clmn_o,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jF_local = static_cast<int>(blockIdx.y);
   const int kl = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF_local >= ns_con_local || kl >= nZnT) {
     return;
   }
+
+  const std::size_t cfg_half = static_cast<std::size_t>(config) * ns_h * nZnT;
+  const std::size_t cfg_full =
+      static_cast<std::size_t>(config) * ns_local * nZnT;
+  const std::size_t cfg_con =
+      static_cast<std::size_t>(config) * ns_con_local * nZnT;
 
   const int jF_global = jF_local + nsMinF;
   const int jH_in_local = (jF_global - 1) - nsMinH_off;
@@ -1077,7 +1538,8 @@ __global__ void k_hybrid_lambda_force(
   double guv_bsupu_i = 0.0;
   double sqrtSHi = 0.0;
   if (jF_global > 0 && jH_in_local >= 0 && jH_in_local < half_bound) {
-    const std::size_t i_in = static_cast<std::size_t>(jH_in_local) * nZnT +
+    const std::size_t i_in = cfg_half +
+                             static_cast<std::size_t>(jH_in_local) * nZnT +
                              static_cast<std::size_t>(kl);
     bsubu_i = bsubu[i_in];
     bsubv_i = bsubv[i_in];
@@ -1094,7 +1556,8 @@ __global__ void k_hybrid_lambda_force(
   double guv_bsupu_o = 0.0;
   double sqrtSHo = 0.0;
   if (jH_out_local >= 0 && jH_out_local < half_bound) {
-    const std::size_t i_out = static_cast<std::size_t>(jH_out_local) * nZnT +
+    const std::size_t i_out = cfg_half +
+                              static_cast<std::size_t>(jH_out_local) * nZnT +
                               static_cast<std::size_t>(kl);
     bsubu_o = bsubu[i_out];
     bsubv_o = bsubv[i_out];
@@ -1109,7 +1572,8 @@ __global__ void k_hybrid_lambda_force(
   if (jF_local_full < 0 || jF_local_full >= ns_local) {
     return;
   }
-  const std::size_t i_full = static_cast<std::size_t>(jF_local_full) * nZnT +
+  const std::size_t i_full = cfg_full +
+                             static_cast<std::size_t>(jF_local_full) * nZnT +
                              static_cast<std::size_t>(kl);
   const double lue = lu_e[i_full];
   const double luo = lu_o[i_full];
@@ -1122,21 +1586,25 @@ __global__ void k_hybrid_lambda_force(
     bsubv_alternative += 0.5 * (guv_bsupu_i + guv_bsupu_o);
   }
   const double bsubv_average = 0.5 * (bsubv_o + bsubv_i);
-  const double rb = radialBlending[jF_local_full];
+  const double rb = radialBlending[static_cast<std::size_t>(config) * ns_local +
+                                   jF_local_full];
+  const double lam_c =
+      (d_lamscale_per_cfg != nullptr) ? d_lamscale_per_cfg[config] : lamscale;
   double blmn = bsubv_average * (1.0 - rb) + bsubv_alternative * rb;
   if (jF_global > 0) {
-    blmn *= -lamscale;
+    blmn *= -lam_c;
   }
   const double sqrtSF_jF = sqrtSF[jF_local_full];
-  const std::size_t out_idx =
-      static_cast<std::size_t>(jF_local) * nZnT + static_cast<std::size_t>(kl);
+  const std::size_t out_idx = cfg_con +
+                              static_cast<std::size_t>(jF_local) * nZnT +
+                              static_cast<std::size_t>(kl);
   blmn_e[out_idx] = blmn;
   blmn_o[out_idx] = blmn * sqrtSF_jF;
 
   if (lthreed) {
     double clmn = 0.5 * (bsubu_o + bsubu_i);
     if (jF_global > 0) {
-      clmn *= -lamscale;
+      clmn *= -lam_c;
     }
     clmn_e[out_idx] = clmn;
     clmn_o[out_idx] = clmn * sqrtSF_jF;
@@ -1144,27 +1612,45 @@ __global__ void k_hybrid_lambda_force(
 }
 
 __global__ void k_pres_compute_and_thermal(
-    int ns_h, double gamma, int nsMinH, int nsMaxH_minus_1, int ns_minus_2,
-    const double* __restrict__ massH, const double* __restrict__ dVdsH,
-    double* __restrict__ presH, double* __restrict__ thermal_partial) {
+    int n_config, int ns_h, double gamma, int nsMinH, int nsMaxH_minus_1,
+    int ns_minus_2, const double* __restrict__ massH,
+    const double* __restrict__ dVdsH, double* __restrict__ presH,
+    double* __restrict__ thermal_partial,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.y);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jH = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jH >= ns_h) {
     return;
   }
-  const double dV = dVdsH[jH];
-  const double pres = massH[jH] / pow(dV, gamma);
-  presH[jH] = pres;
+  const std::size_t idx = static_cast<std::size_t>(config) * ns_h + jH;
+  const double dV = dVdsH[idx];
+  const double pres = massH[idx] / pow(dV, gamma);
+  presH[idx] = pres;
   const int jH_global = jH + nsMinH;
   const bool unique = (jH_global < nsMaxH_minus_1) || (jH_global == ns_minus_2);
-  thermal_partial[jH] = unique ? (pres * dV) : 0.0;
+  thermal_partial[idx] = unique ? (pres * dV) : 0.0;
 }
 
 __global__ void k_pres_magnetic_partial_inline(
-    int ns_h, int nZnT, int nThetaEff, int nsMinH, int nsMaxH_minus_1,
-    int ns_minus_2, const double* __restrict__ gsqrt,
+    int n_config, int ns_h, int nZnT, int nThetaEff, int nsMinH,
+    int nsMaxH_minus_1, int ns_minus_2, const double* __restrict__ gsqrt,
     const double* __restrict__ bsupu, const double* __restrict__ bsubu,
     const double* __restrict__ bsupv, const double* __restrict__ bsubv,
-    const double* __restrict__ wInt, double* __restrict__ magnetic_partial) {
+    const double* __restrict__ wInt, double* __restrict__ magnetic_partial,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jH = static_cast<int>(blockIdx.x);
   if (jH >= ns_h || threadIdx.x != 0) {
     return;
@@ -1173,8 +1659,8 @@ __global__ void k_pres_magnetic_partial_inline(
   const bool unique = (jH_global < nsMaxH_minus_1) || (jH_global == ns_minus_2);
   double acc = 0.0;
   if (unique) {
-    const std::size_t base =
-        static_cast<std::size_t>(jH) * static_cast<std::size_t>(nZnT);
+    const std::size_t base = (static_cast<std::size_t>(config) * ns_h + jH) *
+                             static_cast<std::size_t>(nZnT);
     for (int kl = 0; kl < nZnT; ++kl) {
       const std::size_t i = base + static_cast<std::size_t>(kl);
       const double mag_pressure =
@@ -1182,82 +1668,124 @@ __global__ void k_pres_magnetic_partial_inline(
       acc += gsqrt[i] * mag_pressure * wInt[kl % nThetaEff];
     }
   }
-  magnetic_partial[jH] = acc;
+  magnetic_partial[static_cast<std::size_t>(config) * ns_h + jH] = acc;
 }
 
 __global__ void k_pres_totalpres_init_with_presH(
-    int ns_h, int nZnT, const double* __restrict__ bsupu,
+    int n_config, int ns_h, int nZnT, const double* __restrict__ bsupu,
     const double* __restrict__ bsubu, const double* __restrict__ bsupv,
     const double* __restrict__ bsubv, const double* __restrict__ presH,
-    double* __restrict__ totalPressure) {
+    double* __restrict__ totalPressure,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jH = static_cast<int>(blockIdx.y);
   const int kl = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jH >= ns_h || kl >= nZnT) {
     return;
   }
-  const std::size_t i =
-      static_cast<std::size_t>(jH) * nZnT + static_cast<std::size_t>(kl);
+  const std::size_t cfg_prof = static_cast<std::size_t>(config) * ns_h;
+  const std::size_t i = (cfg_prof + jH) * nZnT + static_cast<std::size_t>(kl);
   totalPressure[i] =
-      0.5 * (bsupu[i] * bsubu[i] + bsupv[i] * bsubv[i]) + presH[jH];
+      0.5 * (bsupu[i] * bsubu[i] + bsupv[i] * bsubv[i]) + presH[cfg_prof + jH];
 }
 
-__global__ void k_volume_reduce(int ns_h, double multiplier, int nsMaxH_minus_1,
-                                int ns_minus_2, int nsMinH,
-                                const double* __restrict__ dVdsH,
-                                double* __restrict__ out_scalar) {
-  if (threadIdx.x != 0) {
+__global__ void k_volume_reduce(
+    int n_config, int ns_h, double multiplier, int nsMaxH_minus_1,
+    int ns_minus_2, int nsMinH, const double* __restrict__ dVdsH,
+    double* __restrict__ out_scalar,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.x);
+  if (config >= n_config || threadIdx.x != 0) {
     return;
   }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
+  const std::size_t cfg_prof = static_cast<std::size_t>(config) * ns_h;
   double acc = 0.0;
   for (int jH = 0; jH < ns_h; ++jH) {
     const int jH_global = jH + nsMinH;
     if (jH_global < nsMaxH_minus_1 || jH_global == ns_minus_2) {
-      acc += dVdsH[jH];
+      acc += dVdsH[cfg_prof + jH];
     }
   }
-  out_scalar[0] = acc * multiplier;
+  out_scalar[config] = acc * multiplier;
 }
 
 __global__ void k_bcontra_mutate_lambda(
-    int jF_first, int jF_last_excl, int nZnT, int phipF_jOff, bool lthreed,
-    double lamscale, double* __restrict__ lu_e, double* __restrict__ lu_o,
-    double* __restrict__ lv_e, double* __restrict__ lv_o,
-    const double* __restrict__ phipF) {
+    int n_config, int ns_local, int jF_first, int jF_last_excl, int nZnT,
+    int phipF_jOff, bool lthreed, double lamscale,
+    const double* __restrict__ d_lamscale_per_cfg, double* __restrict__ lu_e,
+    double* __restrict__ lu_o, double* __restrict__ lv_e,
+    double* __restrict__ lv_o, const double* __restrict__ phipF,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jF_local = static_cast<int>(blockIdx.y) + jF_first;
   const int kl = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF_local >= jF_last_excl || kl >= nZnT) {
     return;
   }
-  const std::size_t idx =
-      static_cast<std::size_t>(jF_local) * nZnT + static_cast<std::size_t>(kl);
-  lu_e[idx] = lu_e[idx] * lamscale + phipF[jF_local - phipF_jOff];
-  lu_o[idx] *= lamscale;
+  const double lam_c =
+      (d_lamscale_per_cfg != nullptr) ? d_lamscale_per_cfg[config] : lamscale;
+  const std::size_t cfg_full =
+      static_cast<std::size_t>(config) * ns_local * nZnT;
+  const std::size_t cfg_prof = static_cast<std::size_t>(config) * ns_local;
+  const std::size_t idx = cfg_full + static_cast<std::size_t>(jF_local) * nZnT +
+                          static_cast<std::size_t>(kl);
+  lu_e[idx] = lu_e[idx] * lam_c +
+              phipF[cfg_prof + static_cast<std::size_t>(jF_local - phipF_jOff)];
+  lu_o[idx] *= lam_c;
   if (lthreed) {
-    lv_e[idx] *= lamscale;
-    lv_o[idx] *= lamscale;
+    lv_e[idx] *= lam_c;
+    lv_o[idx] *= lam_c;
   }
 }
 
 __global__ void k_bcontra_bsupuv(
-    int ns_h, int jF_in_offset, int nZnT, bool lthreed,
-    const double* __restrict__ lu_e, const double* __restrict__ lu_o,
-    const double* __restrict__ lv_e, const double* __restrict__ lv_o,
-    const double* __restrict__ sqrtSH, const double* __restrict__ gsqrt,
-    double* __restrict__ bsupu, double* __restrict__ bsupv) {
+    int n_config, int ns_local, int ns_h, int jF_in_offset, int nZnT,
+    bool lthreed, const double* __restrict__ lu_e,
+    const double* __restrict__ lu_o, const double* __restrict__ lv_e,
+    const double* __restrict__ lv_o, const double* __restrict__ sqrtSH,
+    const double* __restrict__ gsqrt, double* __restrict__ bsupu,
+    double* __restrict__ bsupv,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jH_local = static_cast<int>(blockIdx.y);
   const int kl = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jH_local >= ns_h || kl >= nZnT) {
     return;
   }
 
+  const std::size_t cfg_full =
+      static_cast<std::size_t>(config) * ns_local * nZnT;
+  const std::size_t cfg_half = static_cast<std::size_t>(config) * ns_h * nZnT;
   const int jF_in = jH_local + jF_in_offset;
   const int jF_out = jF_in + 1;
-  const std::size_t iHalf =
-      static_cast<std::size_t>(jH_local) * nZnT + static_cast<std::size_t>(kl);
-  const std::size_t i_in =
-      static_cast<std::size_t>(jF_in) * nZnT + static_cast<std::size_t>(kl);
-  const std::size_t i_out =
-      static_cast<std::size_t>(jF_out) * nZnT + static_cast<std::size_t>(kl);
+  const std::size_t iHalf = cfg_half +
+                            static_cast<std::size_t>(jH_local) * nZnT +
+                            static_cast<std::size_t>(kl);
+  const std::size_t i_in = cfg_full + static_cast<std::size_t>(jF_in) * nZnT +
+                           static_cast<std::size_t>(kl);
+  const std::size_t i_out = cfg_full + static_cast<std::size_t>(jF_out) * nZnT +
+                            static_cast<std::size_t>(kl);
 
   const double sH = sqrtSH[jH_local];
   const double inv_g = 1.0 / gsqrt[iHalf];
@@ -1276,23 +1804,33 @@ __global__ void k_bcontra_bsupuv(
 }
 
 __global__ void k_bcontra_jvplasma_reduce(
-    int ns_h, int nZnT, int nThetaEff, bool lthreed,
+    int n_config, int ns_h, int nZnT, int nThetaEff, bool lthreed,
     const double* __restrict__ guu, const double* __restrict__ guv,
     const double* __restrict__ bsupu, const double* __restrict__ bsupv,
     const double* __restrict__ gsqrt, const double* __restrict__ wInt,
-    double* __restrict__ jvPlasma, double* __restrict__ avg_guu_gsqrt) {
+    double* __restrict__ jvPlasma, double* __restrict__ avg_guu_gsqrt,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jH_local = static_cast<int>(blockIdx.x);
   if (jH_local >= ns_h) {
     return;
   }
+  const std::size_t base =
+      (static_cast<std::size_t>(config) * ns_h + jH_local) *
+      static_cast<std::size_t>(nZnT);
   __shared__ double s_jv[32];
   __shared__ double s_avg[32];
   double acc_jv = 0.0;
   double acc_avg = 0.0;
   for (int kl = static_cast<int>(threadIdx.x); kl < nZnT;
        kl += static_cast<int>(blockDim.x)) {
-    const std::size_t i = static_cast<std::size_t>(jH_local) * nZnT +
-                          static_cast<std::size_t>(kl);
+    const std::size_t i = base + static_cast<std::size_t>(kl);
     const double w = wInt[kl % nThetaEff];
     const double gu = guu[i];
     double term = gu * bsupu[i];
@@ -1315,122 +1853,171 @@ __global__ void k_bcontra_jvplasma_reduce(
     __syncthreads();
   }
   if (tid == 0) {
-    jvPlasma[jH_local] = s_jv[0];
-    avg_guu_gsqrt[jH_local] = s_avg[0];
+    const std::size_t out = static_cast<std::size_t>(config) * ns_h + jH_local;
+    jvPlasma[out] = s_jv[0];
+    avg_guu_gsqrt[out] = s_avg[0];
   }
 }
 
-__global__ void k_bcontra_chipH_iotaH(int ns_h, int ncurr,
-                                      const double* __restrict__ phipH,
-                                      const double* __restrict__ currH,
-                                      const double* __restrict__ iotaH_in,
-                                      const double* __restrict__ jvPlasma,
-                                      const double* __restrict__ avg_guu_gsqrt,
-                                      double* __restrict__ chipH,
-                                      double* __restrict__ iotaH) {
+__global__ void k_bcontra_chipH_iotaH(
+    int n_config, int ns_h, int ncurr, const double* __restrict__ phipH,
+    const double* __restrict__ currH, const double* __restrict__ iotaH_in,
+    const double* __restrict__ jvPlasma,
+    const double* __restrict__ avg_guu_gsqrt, double* __restrict__ chipH,
+    double* __restrict__ iotaH,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.y);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jH_local = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jH_local >= ns_h) {
     return;
   }
-  const double pH = phipH[jH_local];
+  const std::size_t idx = static_cast<std::size_t>(config) * ns_h + jH_local;
+  const double pH = phipH[idx];
   if (ncurr == 1) {
-    const double denom = avg_guu_gsqrt[jH_local];
-    double newChip = chipH[jH_local];
+    const double denom = avg_guu_gsqrt[idx];
+    double newChip = chipH[idx];
     if (denom != 0.0) {
-      newChip = (currH[jH_local] - jvPlasma[jH_local]) / denom;
+      newChip = (currH[idx] - jvPlasma[idx]) / denom;
     }
-    chipH[jH_local] = newChip;
+    chipH[idx] = newChip;
     if (pH != 0.0) {
-      iotaH[jH_local] = newChip / pH;
+      iotaH[idx] = newChip / pH;
     }
   } else {
-    const double iv = iotaH_in[jH_local];
-    chipH[jH_local] = iv * pH;
-    iotaH[jH_local] = iv;
+    const double iv = iotaH_in[idx];
+    chipH[idx] = iv * pH;
+    iotaH[idx] = iv;
   }
 }
 
 __global__ void k_bcontra_chipF_iotaF(
-    int ns_local, int nsMinFi_off, int nsMaxFi_off, int axis_present,
-    int lcfs_present, int last_jF_local, int last_jH_local,
+    int n_config, int ns_h, int ns_local, int nsMinFi_off, int nsMaxFi_off,
+    int axis_present, int lcfs_present, int last_jF_local, int last_jH_local,
     const double* __restrict__ chipH, const double* __restrict__ iotaH,
-    double* __restrict__ chipF, double* __restrict__ iotaF) {
+    double* __restrict__ chipF, double* __restrict__ iotaF,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.y);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jF_local = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF_local >= ns_local) {
     return;
   }
+  const std::size_t cfg_h = static_cast<std::size_t>(config) * ns_h;
+  const std::size_t cfg_f = static_cast<std::size_t>(config) * ns_local;
   if (jF_local >= nsMinFi_off && jF_local < nsMaxFi_off) {
-    chipF[jF_local] = 0.5 * (chipH[jF_local] + chipH[jF_local - 1]);
-    iotaF[jF_local] = 0.5 * (iotaH[jF_local] + iotaH[jF_local - 1]);
+    chipF[cfg_f + jF_local] =
+        0.5 * (chipH[cfg_h + jF_local] + chipH[cfg_h + jF_local - 1]);
+    iotaF[cfg_f + jF_local] =
+        0.5 * (iotaH[cfg_h + jF_local] + iotaH[cfg_h + jF_local - 1]);
   }
   if (axis_present && jF_local == 0) {
-    chipF[0] = 1.5 * chipH[0] - 0.5 * chipH[1];
-    iotaF[0] = 1.5 * iotaH[0] - 0.5 * iotaH[1];
+    chipF[cfg_f + 0] = 1.5 * chipH[cfg_h + 0] - 0.5 * chipH[cfg_h + 1];
+    iotaF[cfg_f + 0] = 1.5 * iotaH[cfg_h + 0] - 0.5 * iotaH[cfg_h + 1];
   }
   if (lcfs_present && jF_local == last_jF_local) {
-    chipF[jF_local] =
-        1.5 * chipH[last_jH_local] - 0.5 * chipH[last_jH_local - 1];
-    iotaF[jF_local] =
-        1.5 * iotaH[last_jH_local] - 0.5 * iotaH[last_jH_local - 1];
+    chipF[cfg_f + jF_local] = 1.5 * chipH[cfg_h + last_jH_local] -
+                              0.5 * chipH[cfg_h + last_jH_local - 1];
+    iotaF[cfg_f + jF_local] = 1.5 * iotaH[cfg_h + last_jH_local] -
+                              0.5 * iotaH[cfg_h + last_jH_local - 1];
   }
 }
 
-__global__ void k_bcontra_bsupu_add_chip(int ns_h, int nZnT,
-                                         const double* __restrict__ chipH,
-                                         const double* __restrict__ gsqrt,
-                                         double* __restrict__ bsupu) {
+__global__ void k_bcontra_bsupu_add_chip(
+    int n_config, int ns_h, int nZnT, const double* __restrict__ chipH,
+    const double* __restrict__ gsqrt, double* __restrict__ bsupu,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jH_local = static_cast<int>(blockIdx.y);
   const int kl = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jH_local >= ns_h || kl >= nZnT) {
     return;
   }
+  const std::size_t cfg_prof = static_cast<std::size_t>(config) * ns_h;
   const std::size_t iHalf =
-      static_cast<std::size_t>(jH_local) * nZnT + static_cast<std::size_t>(kl);
-  bsupu[iHalf] += chipH[jH_local] / gsqrt[iHalf];
+      (cfg_prof + jH_local) * nZnT + static_cast<std::size_t>(kl);
+  bsupu[iHalf] += chipH[cfg_prof + jH_local] / gsqrt[iHalf];
 }
 
 __global__ void k_rzcon_into_volume(
-    int ns_con_local, int nZnT, int jMin_con, int lcfs_con_local,
+    int n_config, int ns_con_local, int nZnT, int jMin_con, int lcfs_con_local,
     int nsMinF_minus_nsMinF1, const double* __restrict__ rCon,
     const double* __restrict__ zCon, const double* __restrict__ sqrtSF,
-    double* __restrict__ rCon0, double* __restrict__ zCon0) {
+    double* __restrict__ rCon0, double* __restrict__ zCon0,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jF_con_local = static_cast<int>(blockIdx.y);
   const int kl = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (kl >= nZnT || jF_con_local < jMin_con || jF_con_local >= ns_con_local) {
     return;
   }
+  const std::size_t cfg_con =
+      static_cast<std::size_t>(config) * ns_con_local * nZnT;
   const double s = sqrtSF[jF_con_local + nsMinF_minus_nsMinF1];
   const double sFull = s * s;
-  const std::size_t idx = static_cast<std::size_t>(jF_con_local) * nZnT +
+  const std::size_t idx = cfg_con +
+                          static_cast<std::size_t>(jF_con_local) * nZnT +
                           static_cast<std::size_t>(kl);
-  const std::size_t lcfs_idx = static_cast<std::size_t>(lcfs_con_local) * nZnT +
+  const std::size_t lcfs_idx = cfg_con +
+                               static_cast<std::size_t>(lcfs_con_local) * nZnT +
                                static_cast<std::size_t>(kl);
   rCon0[idx] = rCon[lcfs_idx] * sFull;
   zCon0[idx] = zCon[lcfs_idx] * sFull;
 }
 
 __global__ void k_inverse_fill(
-    int ns_local, int mpol, int nZeta, int nThetaReduced, int nThetaEff,
-    bool lthreed, int nsMinF_to_nsMinF1, int ns_force_local, int ns_con_local,
-    const double* __restrict__ xmpq, const double* __restrict__ cosmui,
-    const double* __restrict__ sinmui, const double* __restrict__ cosmumi,
-    const double* __restrict__ sinmumi, const double* __restrict__ armn_e,
-    const double* __restrict__ armn_o, const double* __restrict__ azmn_e,
-    const double* __restrict__ azmn_o, const double* __restrict__ brmn_e,
-    const double* __restrict__ brmn_o, const double* __restrict__ bzmn_e,
-    const double* __restrict__ bzmn_o, const double* __restrict__ blmn_e,
-    const double* __restrict__ blmn_o, const double* __restrict__ crmn_e,
-    const double* __restrict__ crmn_o, const double* __restrict__ czmn_e,
-    const double* __restrict__ czmn_o, const double* __restrict__ clmn_e,
-    const double* __restrict__ clmn_o, const double* __restrict__ frcon_e,
-    const double* __restrict__ frcon_o, const double* __restrict__ fzcon_e,
-    const double* __restrict__ fzcon_o, double* __restrict__ Y) {
-  const int jF_local = static_cast<int>(blockIdx.z);
+    int n_config, int ns_local, int mpol, int nZeta, int nThetaReduced,
+    int nThetaEff, bool lthreed, int nsMinF_to_nsMinF1, int ns_force_local,
+    int ns_con_local, const double* __restrict__ xmpq,
+    const double* __restrict__ cosmui, const double* __restrict__ sinmui,
+    const double* __restrict__ cosmumi, const double* __restrict__ sinmumi,
+    const double* __restrict__ armn_e, const double* __restrict__ armn_o,
+    const double* __restrict__ azmn_e, const double* __restrict__ azmn_o,
+    const double* __restrict__ brmn_e, const double* __restrict__ brmn_o,
+    const double* __restrict__ bzmn_e, const double* __restrict__ bzmn_o,
+    const double* __restrict__ blmn_e, const double* __restrict__ blmn_o,
+    const double* __restrict__ crmn_e, const double* __restrict__ crmn_o,
+    const double* __restrict__ czmn_e, const double* __restrict__ czmn_o,
+    const double* __restrict__ clmn_e, const double* __restrict__ clmn_o,
+    const double* __restrict__ frcon_e, const double* __restrict__ frcon_o,
+    const double* __restrict__ fzcon_e, const double* __restrict__ fzcon_o,
+    double* __restrict__ Y, const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int z_idx = static_cast<int>(blockIdx.z);
+  const int config = z_idx / ns_local;
+  const int jF_local = z_idx - config * ns_local;
+  if (config >= n_config || jF_local >= ns_local) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int mq = static_cast<int>(blockIdx.y);
   const int m = mq / kBatch;
   const int q = mq % kBatch;
   const int k = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  if (k >= nZeta || m >= mpol || jF_local >= ns_local) {
+  if (k >= nZeta || m >= mpol) {
     return;
   }
 
@@ -1441,6 +2028,13 @@ __global__ void k_inverse_fill(
   const bool m_even = ((m & 1) == 0);
   const double xmpq_m = xmpq[m];
 
+  const std::size_t cfg_force =
+      static_cast<std::size_t>(config) * ns_force_local * nZeta * nThetaEff;
+  const std::size_t cfg_con =
+      static_cast<std::size_t>(config) * ns_con_local * nZeta * nThetaEff;
+  const std::size_t cfg_y =
+      static_cast<std::size_t>(config) * ns_local * mpol * kBatch * nZeta;
+
   double acc = 0.0;
   for (int l = 0; l < nThetaReduced; ++l) {
     const int basis_ml = m * nThetaReduced + l;
@@ -1449,114 +2043,130 @@ __global__ void k_inverse_fill(
     const double cmumi = cosmumi[basis_ml];
     const double smumi = sinmumi[basis_ml];
 
-    const std::size_t kl_idx =
+    const std::size_t local_kl =
         (force_valid || con_valid)
             ? static_cast<std::size_t>(
                   (jF_force_local * nZeta + k) * nThetaEff + l)
             : 0;
+    const std::size_t f_kl = cfg_force + local_kl;
+    const std::size_t c_kl = cfg_con + local_kl;
 
     switch (q) {
       case kRmkcc:
         if (force_valid) {
-          const double armn = m_even ? armn_e[kl_idx] : armn_o[kl_idx];
-          const double brmn = m_even ? brmn_e[kl_idx] : brmn_o[kl_idx];
-          const double frcon = m_even ? frcon_e[kl_idx] : frcon_o[kl_idx];
+          const double armn = m_even ? armn_e[f_kl] : armn_o[f_kl];
+          const double brmn = m_even ? brmn_e[f_kl] : brmn_o[f_kl];
+          const double frcon = m_even ? frcon_e[f_kl] : frcon_o[f_kl];
           acc += (armn + xmpq_m * frcon) * cmui + brmn * smumi;
         }
         break;
       case kRmkss:
         if (lthreed && force_valid) {
-          const double armn = m_even ? armn_e[kl_idx] : armn_o[kl_idx];
-          const double brmn = m_even ? brmn_e[kl_idx] : brmn_o[kl_idx];
-          const double frcon = m_even ? frcon_e[kl_idx] : frcon_o[kl_idx];
+          const double armn = m_even ? armn_e[f_kl] : armn_o[f_kl];
+          const double brmn = m_even ? brmn_e[f_kl] : brmn_o[f_kl];
+          const double frcon = m_even ? frcon_e[f_kl] : frcon_o[f_kl];
           acc += (armn + xmpq_m * frcon) * smui + brmn * cmumi;
         }
         break;
       case kRmkccN:
         if (lthreed && force_valid) {
-          const double crmn = m_even ? crmn_e[kl_idx] : crmn_o[kl_idx];
+          const double crmn = m_even ? crmn_e[f_kl] : crmn_o[f_kl];
           acc -= crmn * cmui;
         }
         break;
       case kRmkssN:
         if (lthreed && force_valid) {
-          const double crmn = m_even ? crmn_e[kl_idx] : crmn_o[kl_idx];
+          const double crmn = m_even ? crmn_e[f_kl] : crmn_o[f_kl];
           acc -= crmn * smui;
         }
         break;
       case kZmksc:
         if (force_valid) {
-          const double azmn = m_even ? azmn_e[kl_idx] : azmn_o[kl_idx];
-          const double bzmn = m_even ? bzmn_e[kl_idx] : bzmn_o[kl_idx];
-          const double fzcon = m_even ? fzcon_e[kl_idx] : fzcon_o[kl_idx];
+          const double azmn = m_even ? azmn_e[f_kl] : azmn_o[f_kl];
+          const double bzmn = m_even ? bzmn_e[f_kl] : bzmn_o[f_kl];
+          const double fzcon = m_even ? fzcon_e[f_kl] : fzcon_o[f_kl];
           acc += (azmn + xmpq_m * fzcon) * smui + bzmn * cmumi;
         }
         break;
       case kZmkcs:
         if (lthreed && force_valid) {
-          const double azmn = m_even ? azmn_e[kl_idx] : azmn_o[kl_idx];
-          const double bzmn = m_even ? bzmn_e[kl_idx] : bzmn_o[kl_idx];
-          const double fzcon = m_even ? fzcon_e[kl_idx] : fzcon_o[kl_idx];
+          const double azmn = m_even ? azmn_e[f_kl] : azmn_o[f_kl];
+          const double bzmn = m_even ? bzmn_e[f_kl] : bzmn_o[f_kl];
+          const double fzcon = m_even ? fzcon_e[f_kl] : fzcon_o[f_kl];
           acc += (azmn + xmpq_m * fzcon) * cmui + bzmn * smumi;
         }
         break;
       case kZmkscN:
         if (lthreed && force_valid) {
-          const double czmn = m_even ? czmn_e[kl_idx] : czmn_o[kl_idx];
+          const double czmn = m_even ? czmn_e[f_kl] : czmn_o[f_kl];
           acc -= czmn * smui;
         }
         break;
       case kZmkcsN:
         if (lthreed && force_valid) {
-          const double czmn = m_even ? czmn_e[kl_idx] : czmn_o[kl_idx];
+          const double czmn = m_even ? czmn_e[f_kl] : czmn_o[f_kl];
           acc -= czmn * cmui;
         }
         break;
       case kLmksc:
         if (con_valid) {
-          const double blmn = m_even ? blmn_e[kl_idx] : blmn_o[kl_idx];
+          const double blmn = m_even ? blmn_e[c_kl] : blmn_o[c_kl];
           acc += blmn * cmumi;
         }
         break;
       case kLmkcs:
         if (lthreed && con_valid) {
-          const double blmn = m_even ? blmn_e[kl_idx] : blmn_o[kl_idx];
+          const double blmn = m_even ? blmn_e[c_kl] : blmn_o[c_kl];
           acc += blmn * smumi;
         }
         break;
       case kLmkscN:
         if (lthreed && con_valid) {
-          const double clmn = m_even ? clmn_e[kl_idx] : clmn_o[kl_idx];
+          const double clmn = m_even ? clmn_e[c_kl] : clmn_o[c_kl];
           acc -= clmn * smui;
         }
         break;
       case kLmkcsN:
         if (lthreed && con_valid) {
-          const double clmn = m_even ? clmn_e[kl_idx] : clmn_o[kl_idx];
+          const double clmn = m_even ? clmn_e[c_kl] : clmn_o[c_kl];
           acc -= clmn * cmui;
         }
         break;
     }
   }
-  Y[static_cast<std::size_t>(((jF_local * mpol + m) * kBatch + q) * nZeta +
-                             k)] = acc;
+  Y[cfg_y + static_cast<std::size_t>(
+                ((jF_local * mpol + m) * kBatch + q) * nZeta + k)] = acc;
 }
 
 __global__ void k_inverse_scatter(
-    int ns_local, int mpol, int ntor, int nhalf, int nfp, bool lthreed,
-    int nsMinF1_offset, int jMaxRZ_local, int jMinL_local,
-    const cufftDoubleComplex* __restrict__ X, const double* __restrict__ nscale,
-    double* __restrict__ frcc, double* __restrict__ frss,
-    double* __restrict__ fzsc, double* __restrict__ fzcs,
-    double* __restrict__ flsc, double* __restrict__ flcs) {
-  const int jF_local = static_cast<int>(blockIdx.z);
+    int n_config, int ns_local, int mpol, int ntor, int nhalf, int nfp,
+    int nZeta, bool lthreed, int nsMinF1_offset, int jMaxRZ_local,
+    int jMinL_local, const cufftDoubleComplex* __restrict__ X,
+    const double* __restrict__ nscale, double* __restrict__ frcc,
+    double* __restrict__ frss, double* __restrict__ fzsc,
+    double* __restrict__ fzcs, double* __restrict__ flsc,
+    double* __restrict__ flcs,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  (void)nZeta;
+  const int z_idx = static_cast<int>(blockIdx.z);
+  const int config = z_idx / ns_local;
+  const int jF_local = z_idx - config * ns_local;
+  if (config >= n_config || jF_local >= ns_local) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int m = static_cast<int>(blockIdx.y);
   const int n = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  if (n > ntor || m >= mpol || jF_local >= ns_local) {
+  if (n > ntor || m >= mpol) {
     return;
   }
 
+  const std::size_t cfg_spec =
+      static_cast<std::size_t>(config) * ns_local * mpol * (ntor + 1);
   const std::size_t spec_idx =
+      cfg_spec +
       static_cast<std::size_t>((jF_local * mpol + m) * (ntor + 1) + n);
   const bool at_axis = (jF_local + nsMinF1_offset) == 0;
   const bool write_rz = (jF_local < jMaxRZ_local) && (!at_axis || m == 0);
@@ -1582,7 +2192,10 @@ __global__ void k_inverse_scatter(
 
   const double ns_n = nscale[n];
   const double nfp_n = static_cast<double>(n * nfp);
+  const std::size_t cfg_x =
+      static_cast<std::size_t>(config) * ns_local * mpol * kBatch * nhalf;
   const std::size_t x_base =
+      cfg_x +
       static_cast<std::size_t>((jF_local * mpol + m) * kBatch * nhalf + n);
 
   if (write_rz) {
@@ -1626,11 +2239,19 @@ __global__ void k_inverse_scatter(
 }
 
 __global__ void k_compute_ru_zu_full(
-    int ns_con_local, int nZnT, int nsMinF_to_nsMinF1,
-    const double* __restrict__ ru_e, const double* __restrict__ ru_o,
-    const double* __restrict__ zu_e, const double* __restrict__ zu_o,
-    const double* __restrict__ sqrtSF, double* __restrict__ ruFull,
-    double* __restrict__ zuFull) {
+    int n_config, int ns_local, int ns_con_local, int nZnT,
+    int nsMinF_to_nsMinF1, const double* __restrict__ ru_e,
+    const double* __restrict__ ru_o, const double* __restrict__ zu_e,
+    const double* __restrict__ zu_o, const double* __restrict__ sqrtSF,
+    double* __restrict__ ruFull, double* __restrict__ zuFull,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jF_con = static_cast<int>(blockIdx.y);
   const int kl = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF_con >= ns_con_local || kl >= nZnT) {
@@ -1638,27 +2259,40 @@ __global__ void k_compute_ru_zu_full(
   }
   const int jF_full = jF_con + nsMinF_to_nsMinF1;
   const std::size_t src =
-      static_cast<std::size_t>(jF_full) * nZnT + static_cast<std::size_t>(kl);
+      (static_cast<std::size_t>(config) * ns_local + jF_full) * nZnT +
+      static_cast<std::size_t>(kl);
   const std::size_t dst =
-      static_cast<std::size_t>(jF_con) * nZnT + static_cast<std::size_t>(kl);
+      (static_cast<std::size_t>(config) * ns_con_local + jF_con) * nZnT +
+      static_cast<std::size_t>(kl);
   const double s = sqrtSF[jF_full];
   ruFull[dst] = ru_e[src] + s * ru_o[src];
   zuFull[dst] = zu_e[src] + s * zu_o[src];
 }
 
 __global__ void k_constraint_force_multiplier(
-    int ns_force_local, int nZnT, int nThetaEff, int jMin, int kEven,
-    double tcon_factor, const double* __restrict__ ruFull,
+    int n_config, int ns_con_local, int ns_force_local, int nZnT, int nThetaEff,
+    int jMin, int kEven, double tcon_factor, const double* __restrict__ ruFull,
     const double* __restrict__ zuFull, const double* __restrict__ ard,
     const double* __restrict__ azd, const double* __restrict__ wInt,
-    double* __restrict__ tcon) {
+    double* __restrict__ tcon,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jF = static_cast<int>(blockIdx.x);
   if (jF >= ns_force_local) {
     return;
   }
+  const std::size_t cfg_con =
+      static_cast<std::size_t>(config) * ns_con_local * nZnT;
+  const std::size_t cfg_prof = static_cast<std::size_t>(config) * ns_con_local;
   if (jF < jMin) {
     if (threadIdx.x == 0) {
-      tcon[jF] = 0.0;
+      tcon[cfg_prof + jF] = 0.0;
     }
     return;
   }
@@ -1668,8 +2302,8 @@ __global__ void k_constraint_force_multiplier(
   double acc_az = 0.0;
   for (int kl = static_cast<int>(threadIdx.x); kl < nZnT;
        kl += static_cast<int>(blockDim.x)) {
-    const std::size_t idx =
-        static_cast<std::size_t>(jF) * nZnT + static_cast<std::size_t>(kl);
+    const std::size_t idx = cfg_con + static_cast<std::size_t>(jF) * nZnT +
+                            static_cast<std::size_t>(kl);
     const double w = wInt[kl % nThetaEff];
     const double r = ruFull[idx];
     const double z = zuFull[idx];
@@ -1691,30 +2325,52 @@ __global__ void k_constraint_force_multiplier(
   if (tid == 0) {
     const double arN = s_ar[0];
     const double azN = s_az[0];
-    const double ar_e = (arN != 0.0) ? fabs(ard[jF * 2 + kEven] / arN) : 0.0;
-    const double az_e = (azN != 0.0) ? fabs(azd[jF * 2 + kEven] / azN) : 0.0;
-    tcon[jF] = ((ar_e < az_e) ? ar_e : az_e) * tcon_factor;
+    const std::size_t cfg_pmat =
+        static_cast<std::size_t>(config) * ns_force_local * 2;
+    const double ar_e =
+        (arN != 0.0) ? fabs(ard[cfg_pmat + jF * 2 + kEven] / arN) : 0.0;
+    const double az_e =
+        (azN != 0.0) ? fabs(azd[cfg_pmat + jF * 2 + kEven] / azN) : 0.0;
+    tcon[cfg_prof + jF] = ((ar_e < az_e) ? ar_e : az_e) * tcon_factor;
   }
 }
 
-__global__ void k_halve_tcon_lcfs(int last_idx, double* __restrict__ tcon) {
-  if (threadIdx.x == 0) {
-    tcon[last_idx] = 0.5 * tcon[last_idx - 1];
+__global__ void k_halve_tcon_lcfs(
+    int n_config, int tcon_stride, int last_idx, double* __restrict__ tcon,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.x);
+  if (config >= n_config || threadIdx.x != 0) {
+    return;
   }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
+  const std::size_t cfg = static_cast<std::size_t>(config) * tcon_stride;
+  tcon[cfg + last_idx] = 0.5 * tcon[cfg + last_idx - 1];
 }
 
 __global__ void k_effective_constraint_force(
-    int ns_con_local, int nZnT, int jMin, const double* __restrict__ rCon,
-    const double* __restrict__ rCon0, const double* __restrict__ zCon,
-    const double* __restrict__ zCon0, const double* __restrict__ ruFull,
-    const double* __restrict__ zuFull, double* __restrict__ gConEff) {
+    int n_config, int ns_con_local, int nZnT, int jMin,
+    const double* __restrict__ rCon, const double* __restrict__ rCon0,
+    const double* __restrict__ zCon, const double* __restrict__ zCon0,
+    const double* __restrict__ ruFull, const double* __restrict__ zuFull,
+    double* __restrict__ gConEff,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jF = static_cast<int>(blockIdx.y);
   const int kl = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF >= ns_con_local || kl >= nZnT) {
     return;
   }
   const std::size_t idx =
-      static_cast<std::size_t>(jF) * nZnT + static_cast<std::size_t>(kl);
+      (static_cast<std::size_t>(config) * ns_con_local + jF) * nZnT +
+      static_cast<std::size_t>(kl);
   if (jF < jMin) {
     gConEff[idx] = 0.0;
     return;
@@ -1724,50 +2380,73 @@ __global__ void k_effective_constraint_force(
 }
 
 __global__ void k_assemble_total_forces(
-    int ns_force_local, int nZnT, int nsMinF_to_nsMinF1,
-    const double* __restrict__ rCon, const double* __restrict__ rCon0,
-    const double* __restrict__ zCon, const double* __restrict__ zCon0,
-    const double* __restrict__ gCon, const double* __restrict__ ruFull,
-    const double* __restrict__ zuFull, const double* __restrict__ sqrtSF,
-    double* __restrict__ brmn_e, double* __restrict__ brmn_o,
-    double* __restrict__ bzmn_e, double* __restrict__ bzmn_o,
-    double* __restrict__ frcon_e, double* __restrict__ frcon_o,
-    double* __restrict__ fzcon_e, double* __restrict__ fzcon_o) {
+    int n_config, int ns_con_local, int ns_force_local, int nZnT,
+    int nsMinF_to_nsMinF1, const double* __restrict__ rCon,
+    const double* __restrict__ rCon0, const double* __restrict__ zCon,
+    const double* __restrict__ zCon0, const double* __restrict__ gCon,
+    const double* __restrict__ ruFull, const double* __restrict__ zuFull,
+    const double* __restrict__ sqrtSF, double* __restrict__ brmn_e,
+    double* __restrict__ brmn_o, double* __restrict__ bzmn_e,
+    double* __restrict__ bzmn_o, double* __restrict__ frcon_e,
+    double* __restrict__ frcon_o, double* __restrict__ fzcon_e,
+    double* __restrict__ fzcon_o,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jF = static_cast<int>(blockIdx.y);
   const int kl = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF >= ns_force_local || kl >= nZnT) {
     return;
   }
-  const std::size_t idx =
-      static_cast<std::size_t>(jF) * nZnT + static_cast<std::size_t>(kl);
-  const double gc = gCon[idx];
-  const double brcon = (rCon[idx] - rCon0[idx]) * gc;
-  const double bzcon = (zCon[idx] - zCon0[idx]) * gc;
+  const std::size_t idx_con =
+      (static_cast<std::size_t>(config) * ns_con_local + jF) * nZnT +
+      static_cast<std::size_t>(kl);
+  const std::size_t idx_force =
+      (static_cast<std::size_t>(config) * ns_force_local + jF) * nZnT +
+      static_cast<std::size_t>(kl);
+  const double gc = gCon[idx_con];
+  const double brcon = (rCon[idx_con] - rCon0[idx_con]) * gc;
+  const double bzcon = (zCon[idx_con] - zCon0[idx_con]) * gc;
   const double sF = sqrtSF[jF + nsMinF_to_nsMinF1];
-  brmn_e[idx] += brcon;
-  bzmn_e[idx] += bzcon;
-  brmn_o[idx] += brcon * sF;
-  bzmn_o[idx] += bzcon * sF;
-  const double frce = ruFull[idx] * gc;
-  const double fzce = zuFull[idx] * gc;
-  frcon_e[idx] = frce;
-  fzcon_e[idx] = fzce;
-  frcon_o[idx] = frce * sF;
-  fzcon_o[idx] = fzce * sF;
+  brmn_e[idx_force] += brcon;
+  bzmn_e[idx_force] += bzcon;
+  brmn_o[idx_force] += brcon * sF;
+  bzmn_o[idx_force] += bzcon * sF;
+  const double frce = ruFull[idx_con] * gc;
+  const double fzce = zuFull[idx_con] * gc;
+  frcon_e[idx_force] = frce;
+  fzcon_e[idx_force] = fzce;
+  frcon_o[idx_force] = frce * sF;
+  fzcon_o[idx_force] = fzce * sF;
 }
 
 __global__ void k_compute_bco(
-    int ns_h, int nZnT, bool lthreed, const double* __restrict__ guu,
-    const double* __restrict__ guv, const double* __restrict__ gvv,
-    const double* __restrict__ bsupu, const double* __restrict__ bsupv,
-    double* __restrict__ bsubu, double* __restrict__ bsubv) {
+    int n_config, int ns_h, int nZnT, bool lthreed,
+    const double* __restrict__ guu, const double* __restrict__ guv,
+    const double* __restrict__ gvv, const double* __restrict__ bsupu,
+    const double* __restrict__ bsupv, double* __restrict__ bsubu,
+    double* __restrict__ bsubv,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jH_local = static_cast<int>(blockIdx.y);
   const int kl = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jH_local >= ns_h || kl >= nZnT) {
     return;
   }
   const std::size_t i =
-      static_cast<std::size_t>(jH_local) * nZnT + static_cast<std::size_t>(kl);
+      (static_cast<std::size_t>(config) * ns_h + jH_local) * nZnT +
+      static_cast<std::size_t>(kl);
   const double bsupu_v = bsupu[i];
   const double bsupv_v = bsupv[i];
   if (lthreed) {
@@ -1780,16 +2459,29 @@ __global__ void k_compute_bco(
 }
 
 __global__ void k_apply_m1_preconditioner(
-    int ns_force_local, int mpol, int ntor, const double* __restrict__ ard,
-    const double* __restrict__ brd, const double* __restrict__ azd,
-    const double* __restrict__ bzd, double* __restrict__ frss,
-    double* __restrict__ fzcs) {
+    int n_config, int ns_local, int ns_force_local, int mpol, int ntor,
+    const double* __restrict__ ard, const double* __restrict__ brd,
+    const double* __restrict__ azd, const double* __restrict__ bzd,
+    double* __restrict__ frss, double* __restrict__ fzcs,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jF_local = static_cast<int>(blockIdx.y);
   const int n = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF_local >= ns_force_local || n > ntor) {
     return;
   }
-  const int ard_idx = jF_local * 2 + 1;
+  const std::size_t cfg_spec =
+      static_cast<std::size_t>(config) * ns_local * mpol * (ntor + 1);
+  const std::size_t cfg_pmat =
+      static_cast<std::size_t>(config) * ns_force_local * 2;
+  const std::size_t ard_idx =
+      cfg_pmat + static_cast<std::size_t>(jF_local * 2 + 1);
   const double a_r = ard[ard_idx];
   const double b_r = brd[ard_idx];
   const double a_z = azd[ard_idx];
@@ -1799,118 +2491,172 @@ __global__ void k_apply_m1_preconditioner(
     return;
   }
   const std::size_t idx_mn =
+      cfg_spec +
       static_cast<std::size_t>(((jF_local * mpol + 1) * (ntor + 1)) + n);
   frss[idx_mn] *= (a_r + b_r) / denom;
   fzcs[idx_mn] *= (a_z + b_z) / denom;
 }
 
 __global__ void k_apply_lambda_preconditioner(
-    int ns_con_local, int mpol, int ntor, bool lthreed,
-    const double* __restrict__ lambdaPreconditioner, double* __restrict__ flsc,
-    double* __restrict__ flcs) {
-  const int jF_local = static_cast<int>(blockIdx.z);
+    int n_config, int ns_local, int ns_con_local, int mpol, int ntor,
+    bool lthreed, const double* __restrict__ lambdaPreconditioner,
+    double* __restrict__ flsc, double* __restrict__ flcs,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int z_idx = static_cast<int>(blockIdx.z);
+  const int config = z_idx / ns_con_local;
+  const int jF_local = z_idx - config * ns_con_local;
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int m = static_cast<int>(blockIdx.y);
   const int n = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF_local >= ns_con_local || m >= mpol || n > ntor) {
     return;
   }
-  const std::size_t idx_mn =
+  const std::size_t cfg_spec =
+      static_cast<std::size_t>(config) * ns_local * mpol * (ntor + 1);
+  const std::size_t cfg_lp =
+      static_cast<std::size_t>(config) * ns_con_local * mpol * (ntor + 1);
+  const std::size_t local_mn =
       static_cast<std::size_t>(((jF_local * mpol + m) * (ntor + 1)) + n);
-  const double scale = lambdaPreconditioner[idx_mn];
+  const double scale = lambdaPreconditioner[cfg_lp + local_mn];
+  const std::size_t idx_mn = cfg_spec + local_mn;
   flsc[idx_mn] *= scale;
   if (lthreed) {
     flcs[idx_mn] *= scale;
   }
 }
 
-__global__ void k_rz_transpose_in(int ns_force_local, int mpol, int ntor,
-                                  int ns_total, int num_basis, int nsMinF,
-                                  bool lthreed, const double* __restrict__ frcc,
-                                  const double* __restrict__ frss,
-                                  const double* __restrict__ fzsc,
-                                  const double* __restrict__ fzcs,
-                                  double* __restrict__ cR,
-                                  double* __restrict__ cZ) {
+__global__ void k_rz_transpose_in(
+    int n_config, int ns_local, int ns_force_local, int mpol, int ntor,
+    int ns_total, int num_basis, int nsMinF, bool lthreed,
+    const double* __restrict__ frcc, const double* __restrict__ frss,
+    const double* __restrict__ fzsc, const double* __restrict__ fzcs,
+    double* __restrict__ cR, double* __restrict__ cZ,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int mnsize = mpol * (ntor + 1);
   const int mn = static_cast<int>(blockIdx.y);
   const int jF = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (mn >= mnsize || jF >= ns_total) {
     return;
   }
+  const std::size_t cfg_spec =
+      static_cast<std::size_t>(config) * ns_local * mnsize;
+  const std::size_t cfg_thomas =
+      static_cast<std::size_t>(config) * mnsize * num_basis * ns_total;
   const int jF_local = jF - nsMinF;
   const std::size_t idx_b0 =
+      cfg_thomas +
       static_cast<std::size_t>((mn * num_basis + 0) * ns_total + jF);
   if (jF_local < 0 || jF_local >= ns_force_local) {
     cR[idx_b0] = 0.0;
     cZ[idx_b0] = 0.0;
     if (lthreed) {
       const std::size_t idx_b1 =
+          cfg_thomas +
           static_cast<std::size_t>((mn * num_basis + 1) * ns_total + jF);
       cR[idx_b1] = 0.0;
       cZ[idx_b1] = 0.0;
     }
     return;
   }
-  const std::size_t idx_spec = static_cast<std::size_t>(jF_local * mnsize + mn);
+  const std::size_t idx_spec =
+      cfg_spec + static_cast<std::size_t>(jF_local * mnsize + mn);
   cR[idx_b0] = frcc[idx_spec];
   cZ[idx_b0] = fzsc[idx_spec];
   if (lthreed) {
     const std::size_t idx_b1 =
+        cfg_thomas +
         static_cast<std::size_t>((mn * num_basis + 1) * ns_total + jF);
     cR[idx_b1] = frss[idx_spec];
     cZ[idx_b1] = fzcs[idx_spec];
   }
 }
 
-__global__ void k_rz_transpose_out(int ns_force_local, int mpol, int ntor,
-                                   int ns_total, int num_basis, int nsMinF,
-                                   bool lthreed, const double* __restrict__ cR,
-                                   const double* __restrict__ cZ,
-                                   double* __restrict__ frcc,
-                                   double* __restrict__ frss,
-                                   double* __restrict__ fzsc,
-                                   double* __restrict__ fzcs) {
+__global__ void k_rz_transpose_out(
+    int n_config, int ns_local, int ns_force_local, int mpol, int ntor,
+    int ns_total, int num_basis, int nsMinF, bool lthreed,
+    const double* __restrict__ cR, const double* __restrict__ cZ,
+    double* __restrict__ frcc, double* __restrict__ frss,
+    double* __restrict__ fzsc, double* __restrict__ fzcs,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int mnsize = mpol * (ntor + 1);
   const int mn = static_cast<int>(blockIdx.y);
   const int jF_local = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (mn >= mnsize || jF_local >= ns_force_local) {
     return;
   }
+  const std::size_t cfg_spec =
+      static_cast<std::size_t>(config) * ns_local * mnsize;
+  const std::size_t cfg_thomas =
+      static_cast<std::size_t>(config) * mnsize * num_basis * ns_total;
   const int jF = jF_local + nsMinF;
-  const std::size_t idx_spec = static_cast<std::size_t>(jF_local * mnsize + mn);
-  frcc[idx_spec] =
-      cR[static_cast<std::size_t>((mn * num_basis + 0) * ns_total + jF)];
-  fzsc[idx_spec] =
-      cZ[static_cast<std::size_t>((mn * num_basis + 0) * ns_total + jF)];
+  const std::size_t idx_spec =
+      cfg_spec + static_cast<std::size_t>(jF_local * mnsize + mn);
+  frcc[idx_spec] = cR[cfg_thomas + static_cast<std::size_t>(
+                                       (mn * num_basis + 0) * ns_total + jF)];
+  fzsc[idx_spec] = cZ[cfg_thomas + static_cast<std::size_t>(
+                                       (mn * num_basis + 0) * ns_total + jF)];
   if (lthreed) {
-    frss[idx_spec] =
-        cR[static_cast<std::size_t>((mn * num_basis + 1) * ns_total + jF)];
-    fzcs[idx_spec] =
-        cZ[static_cast<std::size_t>((mn * num_basis + 1) * ns_total + jF)];
+    frss[idx_spec] = cR[cfg_thomas + static_cast<std::size_t>(
+                                         (mn * num_basis + 1) * ns_total + jF)];
+    fzcs[idx_spec] = cZ[cfg_thomas + static_cast<std::size_t>(
+                                         (mn * num_basis + 1) * ns_total + jF)];
   }
 }
 
 __global__ void k_dealias_fwd(
-    int ns_force_local, int mpol, int ntor, int nZeta, int nThetaReduced,
-    int nThetaEff, int nnyq2_plus_1, const double* __restrict__ gConEff,
-    const double* __restrict__ tcon, const double* __restrict__ sinmui,
-    const double* __restrict__ cosmui, const double* __restrict__ cosnv,
-    const double* __restrict__ sinnv, double* __restrict__ gsc,
-    double* __restrict__ gcs) {
-  const int jF = static_cast<int>(blockIdx.z);
+    int n_config, int ns_force_local, int ns_con_local, int mpol, int ntor,
+    int nZeta, int nThetaReduced, int nThetaEff, int nnyq2_plus_1,
+    const double* __restrict__ gConEff, const double* __restrict__ tcon,
+    const double* __restrict__ sinmui, const double* __restrict__ cosmui,
+    const double* __restrict__ cosnv, const double* __restrict__ sinnv,
+    double* __restrict__ gsc, double* __restrict__ gcs,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int z_idx = static_cast<int>(blockIdx.z);
+  const int config = z_idx / ns_force_local;
+  const int jF = z_idx - config * ns_force_local;
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int m = static_cast<int>(blockIdx.y);
   const int n = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF >= ns_force_local || m >= mpol || n > ntor) {
     return;
   }
+  const std::size_t cfg_con_g =
+      static_cast<std::size_t>(config) * ns_con_local * nZeta * nThetaEff;
+  const std::size_t cfg_tcon = static_cast<std::size_t>(config) * ns_con_local;
+  const std::size_t cfg_spec =
+      static_cast<std::size_t>(config) * ns_force_local * mpol * (ntor + 1);
   const std::size_t idx_mn =
-      static_cast<std::size_t>((jF * mpol + m) * (ntor + 1) + n);
+      cfg_spec + static_cast<std::size_t>((jF * mpol + m) * (ntor + 1) + n);
   if (m == 0 || m >= mpol - 1) {
     gsc[idx_mn] = 0.0;
     gcs[idx_mn] = 0.0;
     return;
   }
-  const double t = tcon[jF];
+  const double t = tcon[cfg_tcon + jF];
   double acc_sc = 0.0;
   double acc_cs = 0.0;
   for (int k = 0; k < nZeta; ++k) {
@@ -1918,7 +2664,8 @@ __global__ void k_dealias_fwd(
     double w1 = 0.0;
     for (int l = 0; l < nThetaReduced; ++l) {
       const double g =
-          gConEff[static_cast<std::size_t>((jF * nZeta + k) * nThetaEff + l)];
+          gConEff[cfg_con_g +
+                  static_cast<std::size_t>((jF * nZeta + k) * nThetaEff + l)];
       const int bml = m * nThetaReduced + l;
       w0 += g * sinmui[bml];
       w1 += g * cosmui[bml];
@@ -1932,18 +2679,31 @@ __global__ void k_dealias_fwd(
 }
 
 __global__ void k_dealias_inv(
-    int ns_force_local, int mpol, int ntor, int nZeta, int nThetaReduced,
-    int nThetaEff, int nnyq2_plus_1, const double* __restrict__ gsc,
-    const double* __restrict__ gcs, const double* __restrict__ sinmu,
-    const double* __restrict__ cosmu, const double* __restrict__ cosnv,
-    const double* __restrict__ sinnv, const double* __restrict__ faccon,
-    double* __restrict__ m_gCon) {
-  const int jF = static_cast<int>(blockIdx.z);
+    int n_config, int ns_force_local, int ns_con_local, int mpol, int ntor,
+    int nZeta, int nThetaReduced, int nThetaEff, int nnyq2_plus_1,
+    const double* __restrict__ gsc, const double* __restrict__ gcs,
+    const double* __restrict__ sinmu, const double* __restrict__ cosmu,
+    const double* __restrict__ cosnv, const double* __restrict__ sinnv,
+    const double* __restrict__ faccon, double* __restrict__ m_gCon,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int z_idx = static_cast<int>(blockIdx.z);
+  const int config = z_idx / ns_force_local;
+  const int jF = z_idx - config * ns_force_local;
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int k = static_cast<int>(blockIdx.y);
   const int l = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF >= ns_force_local || k >= nZeta || l >= nThetaReduced) {
     return;
   }
+  const std::size_t cfg_spec =
+      static_cast<std::size_t>(config) * ns_force_local * mpol * (ntor + 1);
+  const std::size_t cfg_grid =
+      static_cast<std::size_t>(config) * ns_con_local * nZeta * nThetaEff;
   double acc = 0.0;
   for (int m = 1; m < mpol - 1; ++m) {
     const double fac = faccon[m];
@@ -1953,7 +2713,7 @@ __global__ void k_dealias_inv(
     double w0 = 0.0;
     double w1 = 0.0;
     const std::size_t idx_base =
-        static_cast<std::size_t>((jF * mpol + m) * (ntor + 1));
+        cfg_spec + static_cast<std::size_t>((jF * mpol + m) * (ntor + 1));
     for (int n = 0; n <= ntor; ++n) {
       const int kn = k * nnyq2_plus_1 + n;
       w0 += gsc[idx_base + static_cast<std::size_t>(n)] * cosnv[kn];
@@ -1962,26 +2722,38 @@ __global__ void k_dealias_inv(
     const int bml = m * nThetaReduced + l;
     acc += fac * (w0 * sinmu[bml] + w1 * cosmu[bml]);
   }
-  m_gCon[static_cast<std::size_t>((jF * nZeta + k) * nThetaEff + l)] = acc;
+  m_gCon[cfg_grid +
+         static_cast<std::size_t>((jF * nZeta + k) * nThetaEff + l)] = acc;
 }
 
 __global__ void k_decompose_into(
-    int ns_dec_local, int mpol, int ntor, int nsMin_to_nsMinF1, bool lthreed,
-    const double* __restrict__ scalxc, const double* __restrict__ phys_frcc,
-    const double* __restrict__ phys_frss, const double* __restrict__ phys_fzsc,
-    const double* __restrict__ phys_fzcs, const double* __restrict__ phys_flsc,
-    const double* __restrict__ phys_flcs, double* __restrict__ dec_frcc,
-    double* __restrict__ dec_frss, double* __restrict__ dec_fzsc,
-    double* __restrict__ dec_fzcs, double* __restrict__ dec_flsc,
-    double* __restrict__ dec_flcs) {
-  const int jF_dec = static_cast<int>(blockIdx.z);
+    int n_config, int ns_dec_local, int ns_local, int mpol, int ntor,
+    int nsMin_to_nsMinF1, bool lthreed, const double* __restrict__ scalxc,
+    const double* __restrict__ phys_frcc, const double* __restrict__ phys_frss,
+    const double* __restrict__ phys_fzsc, const double* __restrict__ phys_fzcs,
+    const double* __restrict__ phys_flsc, const double* __restrict__ phys_flcs,
+    double* __restrict__ dec_frcc, double* __restrict__ dec_frss,
+    double* __restrict__ dec_fzsc, double* __restrict__ dec_fzcs,
+    double* __restrict__ dec_flsc, double* __restrict__ dec_flcs,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int z_idx = static_cast<int>(blockIdx.z);
+  const int config = z_idx / ns_dec_local;
+  const int jF_dec = z_idx - config * ns_dec_local;
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int m = static_cast<int>(blockIdx.y);
   const int n = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF_dec >= ns_dec_local || m >= mpol || n > ntor) {
     return;
   }
+  const std::size_t cfg_spec =
+      static_cast<std::size_t>(config) * ns_local * mpol * (ntor + 1);
   const std::size_t idx =
-      static_cast<std::size_t>((jF_dec * mpol + m) * (ntor + 1) + n);
+      cfg_spec + static_cast<std::size_t>((jF_dec * mpol + m) * (ntor + 1) + n);
   const double scal = scalxc[(jF_dec + nsMin_to_nsMinF1) * 2 + (m & 1)];
   dec_frcc[idx] = phys_frcc[idx] * scal;
   dec_fzsc[idx] = phys_fzsc[idx] * scal;
@@ -1993,16 +2765,27 @@ __global__ void k_decompose_into(
   }
 }
 
-__global__ void k_m1_constraint(int ns_force_local, int mpol, int ntor,
-                                double scalingFactor, double sigma,
-                                double* __restrict__ dec_frss,
-                                double* __restrict__ dec_fzcs) {
+__global__ void k_m1_constraint(
+    int n_config, int ns_local, int ns_force_local, int mpol, int ntor,
+    double scalingFactor, double sigma, double* __restrict__ dec_frss,
+    double* __restrict__ dec_fzcs,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jF_force = static_cast<int>(blockIdx.y);
   const int n = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF_force >= ns_force_local || n > ntor) {
     return;
   }
+  const std::size_t cfg_spec =
+      static_cast<std::size_t>(config) * ns_local * mpol * (ntor + 1);
   const std::size_t idx =
+      cfg_spec +
       static_cast<std::size_t>((jF_force * mpol + 1) * (ntor + 1) + n);
   const double old_rss = dec_frss[idx];
   const double old_zcs = dec_fzcs[idx];
@@ -2010,30 +2793,50 @@ __global__ void k_m1_constraint(int ns_force_local, int mpol, int ntor,
   dec_fzcs[idx] = (sigma * old_rss - old_zcs) * scalingFactor;
 }
 
-__global__ void k_m1_constraint_gated(int ns_force_local, int mpol, int ntor,
-                                      double scalingFactor, double sigma,
-                                      int zero_z, double* __restrict__ dec_frss,
-                                      double* __restrict__ dec_fzcs) {
+__global__ void k_m1_constraint_gated(
+    int n_config, int ns_local, int ns_force_local, int mpol, int ntor,
+    double scalingFactor, double sigma,
+    const std::uint8_t* __restrict__ zero_flags, int zero_all,
+    double* __restrict__ dec_frss, double* __restrict__ dec_fzcs,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int jF_force = static_cast<int>(blockIdx.y);
   const int n = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (jF_force >= ns_force_local || n > ntor) {
     return;
   }
+  const std::size_t cfg_spec =
+      static_cast<std::size_t>(config) * ns_local * mpol * (ntor + 1);
   const std::size_t idx =
+      cfg_spec +
       static_cast<std::size_t>((jF_force * mpol + 1) * (ntor + 1) + n);
   const double old_rss = dec_frss[idx];
   const double old_zcs = dec_fzcs[idx];
   dec_frss[idx] = (old_rss + sigma * old_zcs) * scalingFactor;
-  dec_fzcs[idx] =
-      (zero_z != 0) ? 0.0 : (sigma * old_rss - old_zcs) * scalingFactor;
+  const bool zeroed =
+      (zero_flags != nullptr) ? (zero_flags[config] != 0) : (zero_all != 0);
+  dec_fzcs[idx] = zeroed ? 0.0 : (sigma * old_rss - old_zcs) * scalingFactor;
 }
 
-__global__ void k_mask_geometry_above(int ns_count, int mpol, int ntor,
-                                      int mpol_geometry, int ntor_geometry,
-                                      int lthreed, double* __restrict__ rcc,
-                                      double* __restrict__ rss,
-                                      double* __restrict__ zsc,
-                                      double* __restrict__ zcs) {
+__global__ void k_mask_geometry_above(
+    int n_config, std::size_t cfg_stride, int ns_count, int mpol, int ntor,
+    int mpol_geometry, int ntor_geometry, int lthreed, double* __restrict__ rcc,
+    double* __restrict__ rss, double* __restrict__ zsc,
+    double* __restrict__ zcs,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int j = static_cast<int>(blockIdx.y);
   const int idx_mn = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (j >= ns_count || idx_mn >= mpol * (ntor + 1)) {
@@ -2044,8 +2847,9 @@ __global__ void k_mask_geometry_above(int ns_count, int mpol, int ntor,
   if (m < mpol_geometry && n <= ntor_geometry) {
     return;
   }
-  const std::size_t idx =
-      static_cast<std::size_t>(j) * mpol * (ntor + 1) + idx_mn;
+  const std::size_t idx = static_cast<std::size_t>(config) * cfg_stride +
+                          static_cast<std::size_t>(j) * mpol * (ntor + 1) +
+                          idx_mn;
   rcc[idx] = 0.0;
   zsc[idx] = 0.0;
   if (lthreed != 0) {
@@ -2054,19 +2858,28 @@ __global__ void k_mask_geometry_above(int ns_count, int mpol, int ntor,
   }
 }
 
-__global__ void k_pres_final_reduce(int ns_h, double deltaS,
-                                    double adiabaticIndex,
-                                    const double* __restrict__ thermal_partial,
-                                    const double* __restrict__ magnetic_partial,
-                                    double* __restrict__ scalars_out) {
+__global__ void k_pres_final_reduce(
+    int n_config, int ns_h, double deltaS, double adiabaticIndex,
+    const double* __restrict__ thermal_partial,
+    const double* __restrict__ magnetic_partial,
+    double* __restrict__ scalars_out,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.x);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
+  const std::size_t cfg_prof = static_cast<std::size_t>(config) * ns_h;
   __shared__ double s_t[256];
   __shared__ double s_m[256];
   double acc_t = 0.0;
   double acc_m = 0.0;
   const int tid = static_cast<int>(threadIdx.x);
   for (int jH = tid; jH < ns_h; jH += static_cast<int>(blockDim.x)) {
-    acc_t += thermal_partial[jH];
-    acc_m += magnetic_partial[jH];
+    acc_t += thermal_partial[cfg_prof + jH];
+    acc_m += magnetic_partial[cfg_prof + jH];
   }
   s_t[tid] = acc_t;
   s_m[tid] = acc_m;
@@ -2082,24 +2895,68 @@ __global__ void k_pres_final_reduce(int ns_h, double deltaS,
   if (tid == 0) {
     const double thermal = s_t[0] * deltaS;
     const double magnetic = fabs(s_m[0]) * deltaS;
-    scalars_out[0] = thermal;
-    scalars_out[1] = magnetic;
-    scalars_out[2] = magnetic + thermal / (adiabaticIndex - 1.0);
+    scalars_out[config * 3 + 0] = thermal;
+    scalars_out[config * 3 + 1] = magnetic;
+    scalars_out[config * 3 + 2] = magnetic + thermal / (adiabaticIndex - 1.0);
   }
 }
 
-__global__ void k_force_norm_final_reduce(int ns_h,
-                                          const double* __restrict__ rz_partial,
-                                          const double* __restrict__ l_partial,
-                                          double* __restrict__ scalars_out) {
+__global__ void k_rz_norm_per_cfg(
+    int n_config, int ns_local, int j_begin, int j_count, int mpol, int ntor,
+    bool lthreed, const double* __restrict__ d_x_rcc,
+    const double* __restrict__ d_x_rss, const double* __restrict__ d_x_zsc,
+    const double* __restrict__ d_x_zcs, double* __restrict__ d_fnorm1,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int cfg = static_cast<int>(blockIdx.x);
+  if (cfg >= n_config || threadIdx.x != 0) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[cfg] == 0) {
+    return;
+  }
+  const std::size_t base =
+      static_cast<std::size_t>(cfg) * ns_local * mpol * (ntor + 1);
+  double norm2 = 0.0;
+  for (int j = 0; j < j_count; ++j) {
+    for (int m = 0; m < mpol; ++m) {
+      for (int n = 0; n <= ntor; ++n) {
+        const std::size_t idx =
+            base +
+            (static_cast<std::size_t>(j_begin + j) * mpol + m) * (ntor + 1) + n;
+        if (n > 0 || m > 0) {
+          norm2 += d_x_rcc[idx] * d_x_rcc[idx];
+        }
+        norm2 += d_x_zsc[idx] * d_x_zsc[idx];
+        if (lthreed) {
+          norm2 += d_x_rss[idx] * d_x_rss[idx];
+          norm2 += d_x_zcs[idx] * d_x_zcs[idx];
+        }
+      }
+    }
+  }
+  d_fnorm1[cfg] = 1.0 / norm2;
+}
+
+__global__ void k_force_norm_final_reduce(
+    int n_config, int ns_h, const double* __restrict__ rz_partial,
+    const double* __restrict__ l_partial, double* __restrict__ scalars_out,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.x);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
+  const std::size_t cfg_prof = static_cast<std::size_t>(config) * ns_h;
   __shared__ double s_rz[256];
   __shared__ double s_l[256];
   double acc_rz = 0.0;
   double acc_l = 0.0;
   const int tid = static_cast<int>(threadIdx.x);
   for (int jH = tid; jH < ns_h; jH += static_cast<int>(blockDim.x)) {
-    acc_rz += rz_partial[jH];
-    acc_l += l_partial[jH];
+    acc_rz += rz_partial[cfg_prof + jH];
+    acc_l += l_partial[cfg_prof + jH];
   }
   s_rz[tid] = acc_rz;
   s_l[tid] = acc_l;
@@ -2113,20 +2970,35 @@ __global__ void k_force_norm_final_reduce(int ns_h,
     __syncthreads();
   }
   if (tid == 0) {
-    scalars_out[0] = s_rz[0];
-    scalars_out[1] = s_l[0];
+    scalars_out[config * 2 + 0] = s_rz[0];
+    scalars_out[config * 2 + 1] = s_l[0];
   }
 }
 
 __global__ void k_residuals_par_K(
-    int jLocal_max_rz, int jLocal_max_boundary, int jLocal_lcfs, int mpol,
-    int ntor, bool lthreed, int n_partitions, const double* __restrict__ frcc,
-    const double* __restrict__ frss, const double* __restrict__ fzsc,
-    const double* __restrict__ fzcs, const double* __restrict__ flsc,
-    const double* __restrict__ flcs, double* __restrict__ partials_out) {
+    int n_config, int ns_local, int jLocal_max_rz, int jLocal_max_boundary,
+    int jLocal_lcfs, int mpol, int ntor, bool lthreed, int n_partitions,
+    const double* __restrict__ frcc, const double* __restrict__ frss,
+    const double* __restrict__ fzsc, const double* __restrict__ fzcs,
+    const double* __restrict__ flsc, const double* __restrict__ flcs,
+    double* __restrict__ partials_out,
+    const std::uint8_t* __restrict__ d_active_per_cfg, int jLocal_max_rz_edge,
+    const std::uint8_t* __restrict__ edge_per_cfg) {
+  const int config = static_cast<int>(blockIdx.y);
   const int partition = static_cast<int>(blockIdx.x);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
+  if (edge_per_cfg != nullptr && edge_per_cfg[config] != 0) {
+    jLocal_max_rz = jLocal_max_rz_edge;
+  }
   const int tid = static_cast<int>(threadIdx.x);
   const int num_mn = mpol * (ntor + 1);
+  const std::size_t cfg_spec =
+      static_cast<std::size_t>(config) * ns_local * num_mn;
   const int total = jLocal_max_boundary * num_mn;
   const int per_part = (total + n_partitions - 1) / n_partitions;
   const int part_lo = partition * per_part;
@@ -2140,8 +3012,9 @@ __global__ void k_residuals_par_K(
     const int jLocal = i / num_mn;
     const bool in_rz = (jLocal < jLocal_max_rz);
     const bool at_lcfs = (jLocal == jLocal_lcfs);
-    const double v_rcc = frcc[i];
-    const double v_zsc = fzsc[i];
+    const std::size_t cidx = cfg_spec + static_cast<std::size_t>(i);
+    const double v_rcc = frcc[cidx];
+    const double v_zsc = fzsc[cidx];
     if (in_rz) {
       acc_R += v_rcc * v_rcc;
       acc_Z += v_zsc * v_zsc;
@@ -2149,11 +3022,11 @@ __global__ void k_residuals_par_K(
     if (at_lcfs) {
       acc_lcfs += v_rcc * v_rcc + v_zsc * v_zsc;
     }
-    const double v_lsc = flsc[i];
+    const double v_lsc = flsc[cidx];
     acc_L += v_lsc * v_lsc;
     if (lthreed) {
-      const double v_rss = frss[i];
-      const double v_zcs = fzcs[i];
+      const double v_rss = frss[cidx];
+      const double v_zcs = fzcs[cidx];
       if (in_rz) {
         acc_R += v_rss * v_rss;
         acc_Z += v_zcs * v_zcs;
@@ -2161,7 +3034,7 @@ __global__ void k_residuals_par_K(
       if (at_lcfs) {
         acc_lcfs += v_rss * v_rss + v_zcs * v_zcs;
       }
-      const double v_lcs = flcs[i];
+      const double v_lcs = flcs[cidx];
       acc_L += v_lcs * v_lcs;
     }
   }
@@ -2186,7 +3059,8 @@ __global__ void k_residuals_par_K(
   }
   if (tid == 0) {
     const std::size_t base =
-        static_cast<std::size_t>(partition) * kResidualsScalars;
+        (static_cast<std::size_t>(config) * n_partitions + partition) *
+        kResidualsScalars;
     partials_out[base + 0] = s_R[0];
     partials_out[base + 1] = s_Z[0];
     partials_out[base + 2] = s_L[0];
@@ -2194,16 +3068,26 @@ __global__ void k_residuals_par_K(
   }
 }
 
-__global__ void k_residuals_finalize_K(int n_partitions,
-                                       const double* __restrict__ partials_in,
-                                       double* __restrict__ scalars_out) {
+__global__ void k_residuals_finalize_K(
+    int n_config, int n_partitions, const double* __restrict__ partials_in,
+    double* __restrict__ scalars_out,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.x);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int tid = static_cast<int>(threadIdx.x);
   double v_R = 0.0;
   double v_Z = 0.0;
   double v_L = 0.0;
   double v_lcfs = 0.0;
   if (tid < n_partitions) {
-    const std::size_t base = static_cast<std::size_t>(tid) * kResidualsScalars;
+    const std::size_t base =
+        (static_cast<std::size_t>(config) * n_partitions + tid) *
+        kResidualsScalars;
     v_R = partials_in[base + 0];
     v_Z = partials_in[base + 1];
     v_L = partials_in[base + 2];
@@ -2216,22 +3100,34 @@ __global__ void k_residuals_finalize_K(int n_partitions,
     v_lcfs += __shfl_xor_sync(0xffffffff, v_lcfs, delta);
   }
   if (tid == 0) {
-    scalars_out[0] = v_R;
-    scalars_out[1] = v_Z;
-    scalars_out[2] = v_L;
-    scalars_out[3] = v_lcfs;
+    const std::size_t out =
+        static_cast<std::size_t>(config) * kResidualsScalars;
+    scalars_out[out + 0] = v_R;
+    scalars_out[out + 1] = v_Z;
+    scalars_out[out + 2] = v_L;
+    scalars_out[out + 3] = v_lcfs;
   }
 }
 
-__global__ void k_tau_minmax(int total, const double* __restrict__ tau,
-                             double* __restrict__ out2) {
+__global__ void k_tau_minmax(
+    int n_config, int total, const double* __restrict__ tau,
+    double* __restrict__ out2,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.x);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
+  const std::size_t cfg = static_cast<std::size_t>(config) * total;
   __shared__ double s_min[256];
   __shared__ double s_max[256];
   double mn = 1.0e300;
   double mx = -1.0e300;
   const int tid = static_cast<int>(threadIdx.x);
   for (int i = tid; i < total; i += static_cast<int>(blockDim.x)) {
-    const double t = tau[i];
+    const double t = tau[cfg + static_cast<std::size_t>(i)];
     if (t < mn) {
       mn = t;
     }
@@ -2255,17 +3151,24 @@ __global__ void k_tau_minmax(int total, const double* __restrict__ tau,
     __syncthreads();
   }
   if (tid == 0) {
-    out2[0] = s_min[0];
-    out2[1] = s_max[0];
+    out2[config * 2 + 0] = s_min[0];
+    out2[config * 2 + 1] = s_max[0];
   }
 }
 
-__global__ void k_apply_rz_pcr(int mnsize, int ns_total, int num_basis,
-                               const int* __restrict__ jMin, int jMax,
-                               const double* __restrict__ a_in,
-                               const double* __restrict__ d_in,
-                               const double* __restrict__ b_in,
-                               double* __restrict__ c_inout) {
+__global__ void k_apply_rz_pcr(
+    int n_config, int mnsize, int ns_total, int num_basis,
+    const int* __restrict__ jMin, int jMax, const double* __restrict__ a_in,
+    const double* __restrict__ d_in, const double* __restrict__ b_in,
+    double* __restrict__ c_inout,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.y);
+  if (config >= n_config) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
   const int mn = static_cast<int>(blockIdx.x);
   if (mn >= mnsize) {
     return;
@@ -2276,6 +3179,10 @@ __global__ void k_apply_rz_pcr(int mnsize, int ns_total, int num_basis,
     return;
   }
   const int tid = static_cast<int>(threadIdx.x);
+  const std::size_t cfg_mat =
+      static_cast<std::size_t>(config) * mnsize * ns_total;
+  const std::size_t cfg_c =
+      static_cast<std::size_t>(config) * mnsize * num_basis * ns_total;
 
   extern __shared__ double smem[];
   double* s_a = smem;
@@ -2285,12 +3192,13 @@ __global__ void k_apply_rz_pcr(int mnsize, int ns_total, int num_basis,
 
   if (tid < N) {
     const int gi = tid + j0;
-    s_a[tid] = a_in[mn * ns_total + gi];
-    s_d[tid] = d_in[mn * ns_total + gi];
-    s_b[tid] = b_in[mn * ns_total + gi];
+    s_a[tid] = a_in[cfg_mat + static_cast<std::size_t>(mn * ns_total + gi)];
+    s_d[tid] = d_in[cfg_mat + static_cast<std::size_t>(mn * ns_total + gi)];
+    s_b[tid] = b_in[cfg_mat + static_cast<std::size_t>(mn * ns_total + gi)];
     for (int ib = 0; ib < num_basis; ++ib) {
-      s_c[tid * 2 + ib] = c_inout[static_cast<std::size_t>(
-          (mn * num_basis + ib) * ns_total + gi)];
+      s_c[tid * 2 + ib] =
+          c_inout[cfg_c + static_cast<std::size_t>(
+                              (mn * num_basis + ib) * ns_total + gi)];
     }
   }
   __syncthreads();
@@ -2348,27 +3256,36 @@ __global__ void k_apply_rz_pcr(int mnsize, int ns_total, int num_basis,
   if (tid < N) {
     const int gi = tid + j0;
     for (int ib = 0; ib < num_basis; ++ib) {
-      c_inout[static_cast<std::size_t>((mn * num_basis + ib) * ns_total + gi)] =
+      c_inout[cfg_c +
+              static_cast<std::size_t>((mn * num_basis + ib) * ns_total + gi)] =
           s_c[tid * 2 + ib] / s_d[tid];
     }
   }
 }
 
-__global__ void k_apply_rz_thomas_block(int mnsize, int ns_total, int num_basis,
-                                        const int* __restrict__ jMin, int jMax,
-                                        const double* __restrict__ a_in,
-                                        const double* __restrict__ d_in,
-                                        const double* __restrict__ b_in,
-                                        double* __restrict__ c_inout) {
-  const int mn = static_cast<int>(blockIdx.x);
-  if (mn >= mnsize) {
+__global__ void k_apply_rz_thomas_block(
+    int n_config, int mnsize, int ns_total, int num_basis,
+    const int* __restrict__ jMin, int jMax, const double* __restrict__ a_in,
+    const double* __restrict__ d_in, const double* __restrict__ b_in,
+    double* __restrict__ c_inout,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int config = row / mnsize;
+  const int mn = row - config * mnsize;
+  if (config >= n_config || mn >= mnsize) {
+    return;
+  }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
     return;
   }
   const int j0 = jMin[mn];
   if (jMax - j0 <= 0) {
     return;
   }
-  const std::size_t r0 = static_cast<std::size_t>(mn) * ns_total;
+  const std::size_t r0 =
+      (static_cast<std::size_t>(config) * mnsize + mn) * ns_total;
+  const std::size_t cfg_c =
+      static_cast<std::size_t>(config) * mnsize * num_basis * ns_total;
   extern __shared__ double s_aloc[];
 
   for (int j = j0 + static_cast<int>(threadIdx.x); j < jMax;
@@ -2390,8 +3307,8 @@ __global__ void k_apply_rz_thomas_block(int mnsize, int ns_total, int num_basis,
 
   const int ib = static_cast<int>(threadIdx.x);
   if (ib < num_basis) {
-    double* c =
-        c_inout + static_cast<std::size_t>(mn * num_basis + ib) * ns_total;
+    double* c = c_inout + cfg_c +
+                static_cast<std::size_t>(mn * num_basis + ib) * ns_total;
     c[j0] /= d_in[r0 + static_cast<std::size_t>(j0)];
     for (int j = j0 + 1; j < jMax; ++j) {
       const double denominator =
@@ -2407,21 +3324,23 @@ __global__ void k_apply_rz_thomas_block(int mnsize, int ns_total, int num_basis,
 }
 
 __global__ void k_assemble_rz_preconditioner(
-    int mpol, int ntor, int nfp, int ns_total, int ns_force_local, int nsMinF,
-    int nsMinH, int nsMaxH, int jMax, int lcfs_owning, double edge_pedestal,
-    double mult_fact_zc00, const double* __restrict__ d_arm,
-    const double* __restrict__ d_brm, const double* __restrict__ d_azm,
-    const double* __restrict__ d_bzm, const double* __restrict__ d_ard,
-    const double* __restrict__ d_brd, const double* __restrict__ d_azd,
-    const double* __restrict__ d_bzd, const double* __restrict__ d_cxd,
-    double* __restrict__ d_aR, double* __restrict__ d_dR,
-    double* __restrict__ d_bR, double* __restrict__ d_aZ,
-    double* __restrict__ d_dZ, double* __restrict__ d_bZ,
-    int* __restrict__ d_jMin) {
+    int n_config, int ns_h, int mpol, int ntor, int nfp, int ns_total,
+    int ns_force_local, int nsMinF, int nsMinH, int nsMaxH, int jMax,
+    int lcfs_owning, double edge_pedestal, double mult_fact_zc00,
+    const double* __restrict__ d_arm, const double* __restrict__ d_brm,
+    const double* __restrict__ d_azm, const double* __restrict__ d_bzm,
+    const double* __restrict__ d_ard, const double* __restrict__ d_brd,
+    const double* __restrict__ d_azd, const double* __restrict__ d_bzd,
+    const double* __restrict__ d_cxd, double* __restrict__ d_aR,
+    double* __restrict__ d_dR, double* __restrict__ d_bR,
+    double* __restrict__ d_aZ, double* __restrict__ d_dZ,
+    double* __restrict__ d_bZ, int* __restrict__ d_jMin,
+    const std::uint8_t* __restrict__ d_active_per_cfg) {
+  const int config = static_cast<int>(blockIdx.z);
   const int mnsize = mpol * (ntor + 1);
   const int mn = static_cast<int>(blockIdx.x);
   const int jF = static_cast<int>(blockIdx.y * blockDim.x + threadIdx.x);
-  if (mn >= mnsize || jF >= ns_total) {
+  if (config >= n_config || mn >= mnsize || jF >= ns_total) {
     return;
   }
 
@@ -2430,11 +3349,22 @@ __global__ void k_assemble_rz_preconditioner(
   const int m_parity = m & 1;
   const int jMin_value = (m > 0) ? 1 : 0;
 
-  if (jF == 0) {
+  if (config == 0 && jF == 0) {
     d_jMin[mn] = jMin_value;
   }
+  if (d_active_per_cfg != nullptr && d_active_per_cfg[config] == 0) {
+    return;
+  }
 
-  const std::size_t out_idx = static_cast<std::size_t>(mn * ns_total + jF);
+  const std::size_t cfg_half_prof = static_cast<std::size_t>(config) * ns_h * 2;
+  const std::size_t cfg_force_prof =
+      static_cast<std::size_t>(config) * ns_force_local * 2;
+  const std::size_t cfg_cxd = static_cast<std::size_t>(config) * ns_force_local;
+  const std::size_t cfg_mat =
+      static_cast<std::size_t>(config) * mnsize * ns_total;
+
+  const std::size_t out_idx =
+      cfg_mat + static_cast<std::size_t>(mn * ns_total + jF);
   const int nsMaxF = nsMinF + ns_force_local;
   const int jF_upper = (nsMaxF < jMax) ? nsMaxF : jMax;
   const bool in_range = (jF >= nsMinF) && (jF < jF_upper);
@@ -2455,23 +3385,27 @@ __global__ void k_assemble_rz_preconditioner(
   double a_Z = 0.0;
   if (jF < nsMaxH) {
     const int jH_o = jF - nsMinH;
-    a_R = -(d_arm[jH_o * 2 + m_parity] + d_brm[jH_o * 2 + m_parity] * m * m);
-    a_Z = -(d_azm[jH_o * 2 + m_parity] + d_bzm[jH_o * 2 + m_parity] * m * m);
+    a_R = -(d_arm[cfg_half_prof + jH_o * 2 + m_parity] +
+            d_brm[cfg_half_prof + jH_o * 2 + m_parity] * m * m);
+    a_Z = -(d_azm[cfg_half_prof + jH_o * 2 + m_parity] +
+            d_bzm[cfg_half_prof + jH_o * 2 + m_parity] * m * m);
   }
 
-  double d_R = -(d_ard[jF_local * 2 + m_parity] +
-                 d_brd[jF_local * 2 + m_parity] * m * m +
-                 d_cxd[jF_local] * n * nfp * n * nfp);
-  double d_Z = -(d_azd[jF_local * 2 + m_parity] +
-                 d_bzd[jF_local * 2 + m_parity] * m * m +
-                 d_cxd[jF_local] * n * nfp * n * nfp);
+  double d_R = -(d_ard[cfg_force_prof + jF_local * 2 + m_parity] +
+                 d_brd[cfg_force_prof + jF_local * 2 + m_parity] * m * m +
+                 d_cxd[cfg_cxd + jF_local] * n * nfp * n * nfp);
+  double d_Z = -(d_azd[cfg_force_prof + jF_local * 2 + m_parity] +
+                 d_bzd[cfg_force_prof + jF_local * 2 + m_parity] * m * m +
+                 d_cxd[cfg_cxd + jF_local] * n * nfp * n * nfp);
 
   double b_R = 0.0;
   double b_Z = 0.0;
   if (jF > 0) {
     const int jH_i = jF - 1 - nsMinH;
-    b_R = -(d_arm[jH_i * 2 + m_parity] + d_brm[jH_i * 2 + m_parity] * m * m);
-    b_Z = -(d_azm[jH_i * 2 + m_parity] + d_bzm[jH_i * 2 + m_parity] * m * m);
+    b_R = -(d_arm[cfg_half_prof + jH_i * 2 + m_parity] +
+            d_brm[cfg_half_prof + jH_i * 2 + m_parity] * m * m);
+    b_Z = -(d_azm[cfg_half_prof + jH_i * 2 + m_parity] +
+            d_bzm[cfg_half_prof + jH_i * 2 + m_parity] * m * m);
   }
 
   if (jF == 1 && m == 1) {

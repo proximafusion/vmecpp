@@ -9,9 +9,11 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <string>
@@ -288,14 +290,15 @@ int VacuumNfp(const vmecpp::VmecINDATA& indata, const vmecpp::Sizes& s) {
 void FlushDecomposedXFromDevice(
     const vmecpp::Sizes& s,
     const std::vector<std::unique_ptr<vmecpp::RadialPartitioning>>& r,
-    std::vector<std::unique_ptr<vmecpp::FourierGeometry>>& m_decomposed_x) {
+    std::vector<std::unique_ptr<vmecpp::FourierGeometry>>& m_decomposed_x,
+    int cfg = 0) {
   for (std::size_t t = 0; t < m_decomposed_x.size(); ++t) {
     const int ns_local = r[t]->nsMaxF1 - r[t]->nsMinF1;
     vmecpp::FlushDecomposedXToHostCuda(
-        ns_local, s.mpol, s.ntor, s.lthreed, m_decomposed_x[t]->rmncc.data(),
-        m_decomposed_x[t]->rmnss.data(), m_decomposed_x[t]->zmnsc.data(),
-        m_decomposed_x[t]->zmncs.data(), m_decomposed_x[t]->lmnsc.data(),
-        m_decomposed_x[t]->lmncs.data());
+        cfg, ns_local, s.mpol, s.ntor, s.lthreed,
+        m_decomposed_x[t]->rmncc.data(), m_decomposed_x[t]->rmnss.data(),
+        m_decomposed_x[t]->zmnsc.data(), m_decomposed_x[t]->zmncs.data(),
+        m_decomposed_x[t]->lmnsc.data(), m_decomposed_x[t]->lmncs.data());
   }
 }
 #endif  // VMECPP_USE_CUDA
@@ -400,6 +403,21 @@ absl::StatusOr<bool> Vmec::run(const VmecCheckpoint& checkpoint,
   }
   const int ns_max_cuda =
       (indata_.ns_array.size() > 0) ? indata_.ns_array.maxCoeff() : 0;
+  vmecpp::ResetCudaStateForNewVmecRun(ns_max_cuda, batch_size_,
+                                      !batch_indata_.empty());
+  struct CudaRunScope {
+    bool clear_on_exit = true;
+    ~CudaRunScope() {
+      if (clear_on_exit) {
+        vmecpp::ClearPtsXInitializedCuda();
+      }
+    }
+  } cuda_run_scope{batch_indata_.size() <= 1};
+  if (indata_.lfreeb && vmecpp::GetNConfigMaxCuda() > 1 &&
+      indata_.free_boundary_method != FreeBoundaryMethod::NESTOR) {
+    return absl::UnimplementedError(
+        "batched free-boundary runs support the NESTOR vacuum solver only");
+  }
   {
     const int ns_supported = vmecpp::CudaMaxRadialResolution();
     if (ns_max_cuda > ns_supported) {
@@ -410,18 +428,17 @@ absl::StatusOr<bool> Vmec::run(const VmecCheckpoint& checkpoint,
     }
     long long needed_bytes = 0;
     long long free_bytes = 0;
-    if (!vmecpp::CudaVramBudgetCuda(ns_max_cuda, s_.mpol, s_.ntor, s_.nZeta,
-                                    s_.nThetaEff, &needed_bytes, &free_bytes)) {
+    if (!vmecpp::CudaVramBudgetCuda(vmecpp::GetNConfigMaxCuda(), ns_max_cuda,
+                                    s_.mpol, s_.ntor, s_.nZeta, s_.nThetaEff,
+                                    &needed_bytes, &free_bytes)) {
       return absl::ResourceExhaustedError(absl::StrFormat(
           "the CUDA device does not have enough free memory for this run: "
-          "estimated need %lld MiB at ns = %d, free %lld MiB",
-          needed_bytes >> 20, ns_max_cuda, free_bytes >> 20));
+          "estimated need %lld MiB for %d configuration slot(s) at ns = %d, "
+          "free %lld MiB",
+          needed_bytes >> 20, vmecpp::GetNConfigMaxCuda(), ns_max_cuda,
+          free_bytes >> 20));
     }
   }
-  vmecpp::ResetCudaStateForNewVmecRun(ns_max_cuda);
-  struct CudaRunScope {
-    ~CudaRunScope() { vmecpp::ClearPtsXInitializedCuda(); }
-  } cuda_run_scope;
 #endif  // VMECPP_USE_CUDA
 
   if (indata_.lfreeb && !magnetic_field_) {
@@ -480,6 +497,13 @@ absl::StatusOr<bool> Vmec::run(const VmecCheckpoint& checkpoint,
 
   fc_.ns_old = 0;
   fc_.delt0r = indata_.delt;
+
+#ifdef VMECPP_USE_CUDA
+  fc_.ResizeForBatch(vmecpp::GetNConfigMaxCuda());
+  fc_.per_cfg_control = batch_indata_.size() > 1;
+  std::fill(fc_.failed_per_cfg.begin(), fc_.failed_per_cfg.end(),
+            static_cast<std::uint8_t>(0));
+#endif  // VMECPP_USE_CUDA
 
   // Set when the solver gives up on a fundamentally broken equilibrium (e.g.
   // persistently bad Jacobian) while
@@ -567,6 +591,15 @@ absl::StatusOr<bool> Vmec::run(const VmecCheckpoint& checkpoint,
       logger_.BeginStage(igrid + jacob_off_, max_grids + jacob_off_, fc_.nsval,
                          s_.mnmax, fc_.ftolv, fc_.niterv, fc_.lfreeb);
 
+#ifdef VMECPP_USE_CUDA
+      fc_.ResetActivePerCfgForNextStage(indata_.delt);
+      if (fc_.per_cfg_control &&
+          std::none_of(fc_.active_per_cfg.begin(), fc_.active_per_cfg.end(),
+                       [](std::uint8_t active) { return active != 0; })) {
+        break;
+      }
+#endif  // VMECPP_USE_CUDA
+
       // initialize ns-dependent arrays
       // and (if previous solution is available) interpolate to current ns
       // value
@@ -582,6 +615,14 @@ absl::StatusOr<bool> Vmec::run(const VmecCheckpoint& checkpoint,
       if (*initialized) {
         return true;
       }
+#ifdef VMECPP_USE_CUDA
+      if (igrid == 0 && jacob_off_ == 0 && !batch_ijacob_.empty()) {
+        fc_.ijacob = batch_ijacob_[0];
+        if (batch_ijacob_.size() == fc_.ijacob_per_cfg.size()) {
+          fc_.ijacob_per_cfg = batch_ijacob_;
+        }
+      }
+#endif  // VMECPP_USE_CUDA
 
       // *HERE* is the *ACTUAL* call to the equilibrium solver !
       const absl::StatusOr<bool> reached_checkpoint =
@@ -676,12 +717,30 @@ absl::StatusOr<bool> Vmec::run(const VmecCheckpoint& checkpoint,
   // Budget exhaustion and a callback stop can leave the geometry one step
   // ahead of the last force evaluation. Refresh fields and residuals at the
   // returned geometry without advancing it or invoking the callback again.
-  if (status_ == VmecStatus::NORMAL_TERMINATION || stopped_by_callback_) {
-    absl::Status evaluated = EvaluateFinalState();
-    if (!evaluated.ok()) {
-      return evaluated;
+#ifdef VMECPP_USE_CUDA
+  if (fc_.per_cfg_control) {
+    const bool any_timed_out =
+        std::any_of(fc_.timed_out_per_cfg.begin(), fc_.timed_out_per_cfg.end(),
+                    [](std::uint8_t b) { return b != 0; });
+    if (any_timed_out) {
+      fc_.active_per_cfg = fc_.timed_out_per_cfg;
+      vmecpp::StagePhaseDActiveCuda(fc_.active_per_cfg);
+      absl::Status evaluated = EvaluateFinalState();
+      std::fill(fc_.active_per_cfg.begin(), fc_.active_per_cfg.end(),
+                static_cast<std::uint8_t>(0));
+      vmecpp::StagePhaseDActiveCuda(fc_.active_per_cfg);
+      if (!evaluated.ok()) {
+        return evaluated;
+      }
     }
-  }
+  } else
+#endif  // VMECPP_USE_CUDA
+    if (status_ == VmecStatus::NORMAL_TERMINATION || stopped_by_callback_) {
+      absl::Status evaluated = EvaluateFinalState();
+      if (!evaluated.ok()) {
+        return evaluated;
+      }
+    }
 
 #ifdef VMECPP_USE_CUDA
   for (auto& mhd : m_) {
@@ -693,7 +752,12 @@ absl::StatusOr<bool> Vmec::run(const VmecCheckpoint& checkpoint,
   // A converged free-boundary result must not rest on a vacuum field that was
   // clamped to the grid edge. h_.vacuum_status holds the last vacuum solve, so
   // a boundary that only left the grid transiently has already cleared it.
-  if (!h_.vacuum_status.ok()) {
+#ifdef VMECPP_USE_CUDA
+  const bool check_vacuum_status = !fc_.per_cfg_control;
+#else
+  const bool check_vacuum_status = true;
+#endif  // VMECPP_USE_CUDA
+  if (check_vacuum_status && !h_.vacuum_status.ok()) {
     if (!indata_.return_outputs_even_if_not_converged) {
       return h_.vacuum_status;
     }
@@ -788,6 +852,55 @@ void Vmec::SetupVacuumSolvers() {
                                  "' not implemented yet");
     }  // indata_.free_boundary_method
   }  // vac_thread_id
+
+#ifdef VMECPP_USE_CUDA
+  const int n_cfg_fb = vmecpp::GetNConfigMaxCuda();
+  if (n_cfg_fb > 1 &&
+      indata_.free_boundary_method == FreeBoundaryMethod::NESTOR) {
+    const int nf = vacuum_s_.ntor;
+    const int mf = vacuum_s_.mpol + 1;
+    const int mnpd = (2 * nf + 1) * (mf + 1);
+    const std::size_t extra_count = static_cast<std::size_t>(n_cfg_fb - 1);
+    h_extra_cfg_.resize(extra_count);
+    fb_matrix_per_cfg_.resize(extra_count);
+    fb_lu_per_cfg_.resize(extra_count);
+    fb_bvec_per_cfg_.resize(extra_count);
+    fb_reduce_slots_per_cfg_.resize(extra_count);
+    fb_extra_cfg_.resize(extra_count);
+    for (int c = 0; c + 1 < n_cfg_fb; ++c) {
+      h_extra_cfg_[c] = std::make_unique<HandoverStorage>(&s_);
+      h_extra_cfg_[c]->SetVacuumCutoffs(vacuum_s_.mpol, vacuum_s_.ntor);
+      h_extra_cfg_[c]->vacuum_magnetic_pressure.setZero(s_.nZnT);
+      h_extra_cfg_[c]->initial_plasma_pressure_at_boundary.setZero(s_.nZnT);
+      h_extra_cfg_[c]->initial_vacuum_pressure_at_boundary.setZero(s_.nZnT);
+      h_extra_cfg_[c]->edge_total_pressure.setZero(s_.nZnT);
+      h_extra_cfg_[c]->vacuum_b_r.setZero(s_.nZnT);
+      h_extra_cfg_[c]->vacuum_b_phi.setZero(s_.nZnT);
+      h_extra_cfg_[c]->vacuum_b_z.setZero(s_.nZnT);
+
+      fb_matrix_per_cfg_[c].setZero(mnpd * mnpd);
+      fb_bvec_per_cfg_[c].setZero(mnpd);
+      fb_reduce_slots_per_cfg_[c].setZero(mnpd * mnpd);
+      fb_extra_cfg_[c] = std::make_unique<Nestor>(
+          &vacuum_s_, tp_vac_[0].get(), &magnetic_field_,
+          std::span<double>(fb_matrix_per_cfg_[c].data(),
+                            fb_matrix_per_cfg_[c].size()),
+          std::span<double>(fb_bvec_per_cfg_[c].data(),
+                            fb_bvec_per_cfg_[c].size()),
+          std::span<double>(h_extra_cfg_[c]->vacuum_magnetic_pressure.data(),
+                            h_extra_cfg_[c]->vacuum_magnetic_pressure.size()),
+          &fb_lu_per_cfg_[c],
+          std::span<double>(h_extra_cfg_[c]->vacuum_b_r.data(),
+                            h_extra_cfg_[c]->vacuum_b_r.size()),
+          std::span<double>(h_extra_cfg_[c]->vacuum_b_phi.data(),
+                            h_extra_cfg_[c]->vacuum_b_phi.size()),
+          std::span<double>(h_extra_cfg_[c]->vacuum_b_z.data(),
+                            h_extra_cfg_[c]->vacuum_b_z.size()),
+          std::span<double>(fb_reduce_slots_per_cfg_[c].data(),
+                            fb_reduce_slots_per_cfg_[c].size()));
+    }
+  }
+#endif  // VMECPP_USE_CUDA
 }  // SetupVacuumSolvers
 
 // initialize_radial quantities, return true if a checkpoint was reached
@@ -860,7 +973,9 @@ absl::StatusOr<bool> Vmec::InitializeRadial(
     }
 
 #ifdef VMECPP_USE_CUDA
-    vmecpp::InvalidatePtsXCuda();
+    if (batch_indata_.empty()) {
+      vmecpp::InvalidatePtsXCuda();
+    }
     num_threads_ = GrantedThreads(vmec_adjust_num_threads(
         /*max_threads=*/1, fc_.num_surfaces_to_distribute));
 #else
@@ -907,6 +1022,13 @@ absl::StatusOr<bool> Vmec::InitializeRadial(
                                               printout_radial_partitioning);
 
       h_.allocate(*r_[thread_id], fc_.ns);
+#ifdef VMECPP_USE_CUDA
+      if (thread_id == 0) {
+        for (auto& h_extra : h_extra_cfg_) {
+          h_extra->allocate(*r_[0], fc_.ns);
+        }
+      }
+#endif  // VMECPP_USE_CUDA
 
       ls_[thread_id] = std::make_unique<ThreadLocalStorage>(&s_);
 
@@ -915,6 +1037,20 @@ absl::StatusOr<bool> Vmec::InitializeRadial(
 
       // update profile parameterizations based on p****_type strings
       p_[thread_id]->setupInputProfiles();
+
+#ifdef VMECPP_USE_CUDA
+      if (thread_id == 0 && !batch_indata_.empty()) {
+        p_percfg_.clear();
+        p_percfg_.reserve(batch_indata_.size());
+        for (VmecINDATA& cfg_indata : batch_indata_) {
+          auto rp = std::make_unique<RadialProfiles>(r_[thread_id].get(), &h_,
+                                                     &cfg_indata, &fc_,
+                                                     cfg_indata.signgs, kPDamp);
+          rp->setupInputProfiles();
+          p_percfg_.push_back(std::move(rp));
+        }
+      }
+#endif  // VMECPP_USE_CUDA
 
       // setup MHD model. The free-boundary vacuum solvers (fb_vac_) are shared
       // across all radial threads, each of which drives one of them, so the
@@ -927,6 +1063,20 @@ absl::StatusOr<bool> Vmec::InitializeRadial(
           indata_.ncurr, indata_.gamma, indata_.tcon0, indata_.lforbal,
           indata_.lambda_preconditioner_scale,
           indata_.lambda_precondition_checkerboard_terms);
+#ifdef VMECPP_USE_CUDA
+      if (!fb_extra_cfg_.empty()) {
+        std::vector<FreeBoundaryBase*> fb_ptrs;
+        std::vector<HandoverStorage*> h_ptrs;
+        fb_ptrs.push_back(fb_vac_[0].get());
+        h_ptrs.push_back(&h_);
+        for (std::size_t c = 0; c < fb_extra_cfg_.size(); ++c) {
+          fb_ptrs.push_back(fb_extra_cfg_[c].get());
+          h_ptrs.push_back(h_extra_cfg_[c].get());
+        }
+        m_[thread_id]->SetPerCfgFreeBoundary(std::move(fb_ptrs),
+                                             std::move(h_ptrs));
+      }
+#endif  // VMECPP_USE_CUDA
     }  // thread_id
 
     absl::Status current_profile_status =
@@ -934,6 +1084,15 @@ absl::StatusOr<bool> Vmec::InitializeRadial(
     if (!current_profile_status.ok()) {
       return current_profile_status;
     }
+#ifdef VMECPP_USE_CUDA
+    for (auto& rp_cfg : p_percfg_) {
+      absl::Status cfg_profile_status =
+          rp_cfg->CheckCurrentProfileEnclosesEdgeCurrent();
+      if (!cfg_profile_status.ok()) {
+        return cfg_profile_status;
+      }
+    }
+#endif  // VMECPP_USE_CUDA
 
     if (is_checkpoint_step &&
         checkpoint == VmecCheckpoint::SPECTRAL_CONSTRAINT &&
@@ -988,6 +1147,44 @@ absl::StatusOr<bool> Vmec::InitializeRadial(
     // Now that all contributions to lamscale have been accumulated in
     // VmecConstants::rmsPhiP, can update lamscale.
     constants_.lamscale = sqrt(constants_.rmsPhiP * fc_.deltaS);
+
+#ifdef VMECPP_USE_CUDA
+    if (!p_percfg_.empty()) {
+      const RadialPartitioning& rp0 = *r_[0];
+      const int ns_h = rp0.nsMaxH - rp0.nsMinH;
+      const int ns_f = rp0.nsMaxF1 - rp0.nsMinF1;
+      const int n_cfg = static_cast<int>(p_percfg_.size());
+      std::vector<double> phipF(static_cast<std::size_t>(n_cfg) * ns_f);
+      std::vector<double> phipH(static_cast<std::size_t>(n_cfg) * ns_h);
+      std::vector<double> currH(static_cast<std::size_t>(n_cfg) * ns_h);
+      std::vector<double> iotaH(static_cast<std::size_t>(n_cfg) * ns_h);
+      std::vector<double> massH(static_cast<std::size_t>(n_cfg) * ns_h);
+      std::vector<double> lamscale_per_cfg(static_cast<std::size_t>(n_cfg));
+      constants_percfg_.assign(static_cast<std::size_t>(n_cfg),
+                               VmecConstants{});
+      for (int c = 0; c < n_cfg; ++c) {
+        constants_percfg_[c].reset();
+        p_percfg_[c]->evalRadialProfiles(fc_.haveToFlipTheta,
+                                         constants_percfg_[c]);
+        constants_percfg_[c].lamscale =
+            std::sqrt(constants_percfg_[c].rmsPhiP * fc_.deltaS);
+        lamscale_per_cfg[c] = constants_percfg_[c].lamscale;
+        std::copy_n(p_percfg_[c]->phipF.data(), ns_f,
+                    phipF.data() + static_cast<std::size_t>(c) * ns_f);
+        std::copy_n(p_percfg_[c]->phipH.data(), ns_h,
+                    phipH.data() + static_cast<std::size_t>(c) * ns_h);
+        std::copy_n(p_percfg_[c]->currH.data(), ns_h,
+                    currH.data() + static_cast<std::size_t>(c) * ns_h);
+        std::copy_n(p_percfg_[c]->iotaH.data(), ns_h,
+                    iotaH.data() + static_cast<std::size_t>(c) * ns_h);
+        std::copy_n(p_percfg_[c]->massH.data(), ns_h,
+                    massH.data() + static_cast<std::size_t>(c) * ns_h);
+      }
+      SetBatchProfilesCuda(n_cfg, ns_h, ns_f, phipF.data(), phipH.data(),
+                           currH.data(), iotaH.data(), massH.data(),
+                           lamscale_per_cfg.data());
+    }
+#endif  // VMECPP_USE_CUDA
 
     if (is_checkpoint_step &&
         checkpoint == VmecCheckpoint::RADIAL_PROFILES_EVAL &&
@@ -1283,8 +1480,16 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
       return SolveEqLoopStatus::CHECKPOINT_REACHED;
     }
 
+#ifdef VMECPP_USE_CUDA
+    const bool single_config_run = batch_indata_.empty();
+    const bool per_cfg_control = fc_.per_cfg_control;
+#else
+    const bool single_config_run = true;
+    const bool per_cfg_control = false;
+#endif  // VMECPP_USE_CUDA
+
     // check for bad jacobian and bad initial guess for axis
-    if (fc_.ijacob == 0 &&
+    if (single_config_run && fc_.ijacob == 0 &&
         (status_ == VmecStatus::BAD_JACOBIAN ||
          fc_.restart_reason == RestartReason::HUGE_INITIAL_FORCES) &&
         fc_.ns >= 3) {
@@ -1335,7 +1540,8 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
       // continue at all; a bad Jacobian on the first pass returns to run(),
       // which retries from a three-surface mesh
       const bool retry_from_three_surfaces =
-          status_ == VmecStatus::BAD_JACOBIAN && jacob_off_ == 0;
+          status_ == VmecStatus::BAD_JACOBIAN && jacob_off_ == 0 &&
+          single_config_run;
       if (!indata_.return_outputs_even_if_not_converged &&
           !retry_from_three_surfaces) {
         const auto msg = absl::StrFormat(
@@ -1380,7 +1586,7 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
     // the blocks for ijacob=25 or 50 are equal up to the point
     // that for 25, delt0r is reset to 0.98*delt (delt given by user)
     // and  for 50, delt0r is reset to 0.96*delt (delt given by user)
-    if (fc_.ijacob == 25 || fc_.ijacob == 50) {
+    if (!per_cfg_control && (fc_.ijacob == 25 || fc_.ijacob == 50)) {
       // jacobian changed sign 25/50 times: hmmm? :-/
 
 #ifdef _OPENMP
@@ -1417,7 +1623,7 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
       // try again: GOTO 20
       // but need to leave m_liter_flag loop first...
       return SolveEqLoopStatus::MUST_RETRY;
-    } else if (fc_.ijacob >= 75) {
+    } else if (!per_cfg_control && fc_.ijacob >= 75) {
       // jacobian changed sign at least 75 times: time to give up :-(
 
 #ifdef _OPENMP
@@ -1435,71 +1641,82 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
 #endif  // _OPENMP
     {
       // TIME STEP CONTROL
-
-      if (iter2 == iter1_ || fc_.res0 == -1) {
-        // if res0 has never been assigned (-1), give it the current value of
-        // fsq
-        fc_.res0 = fc_.fsq;
-      }
-
-      // res0 is the best force residual we got so far
-      fc_.res0 = std::min(fc_.res0, fc_.fsq);
-
-      // PARVMEC additionally tracks the invariant residual minimum res1. Keep
-      // it (and its inputs) off the vmec_8_52 path so the default control stays
-      // byte-for-byte unchanged.
-      if (indata_.iteration_style == IterationStyle::PARVMEC) {
-        const double fsq_invariant = fc_.fsqr + fc_.fsqz + fc_.fsql;
-        if (iter2 == iter1_ || fc_.res1 == -1) {
-          fc_.res1 = fsq_invariant;
+      if (!per_cfg_control) {
+        if (iter2 == iter1_ || fc_.res0 == -1) {
+          // if res0 has never been assigned (-1), give it the current value of
+          // fsq
+          fc_.res0 = fc_.fsq;
         }
-        fc_.res1 = std::min(fc_.res1, fsq_invariant);
+
+        // res0 is the best force residual we got so far
+        fc_.res0 = std::min(fc_.res0, fc_.fsq);
+
+        // PARVMEC additionally tracks the invariant residual minimum res1. Keep
+        // it (and its inputs) off the vmec_8_52 path so the default control
+        // stays byte-for-byte unchanged.
+        if (indata_.iteration_style == IterationStyle::PARVMEC) {
+          const double fsq_invariant = fc_.fsqr + fc_.fsqz + fc_.fsql;
+          if (iter2 == iter1_ || fc_.res1 == -1) {
+            fc_.res1 = fsq_invariant;
+          }
+          fc_.res1 = std::min(fc_.res1, fsq_invariant);
+        }
       }
     }
 
-    if (indata_.iteration_style == IterationStyle::PARVMEC) {
-      // PARVMEC control: store when both residual minima improve; revert via
-      // BAD_PROGRESS (delt0r /= 1.03, no ijacob) when either exceeds 1e4 * its
-      // minimum after 10 steps.
-      const double fsq_invariant = fc_.fsqr + fc_.fsqz + fc_.fsql;
-      if (fc_.fsq <= fc_.res0 && fsq_invariant <= fc_.res1) {
+#ifdef VMECPP_USE_CUDA
+    if (per_cfg_control) {
+#ifdef _OPENMP
+#pragma omp single
+#endif  // _OPENMP
+      ApplyPerConfigurationRestarts(iter2);
+    } else
+#endif  // VMECPP_USE_CUDA
+      if (indata_.iteration_style == IterationStyle::PARVMEC) {
+        // PARVMEC control: store when both residual minima improve; revert via
+        // BAD_PROGRESS (delt0r /= 1.03, no ijacob) when either exceeds 1e4 *
+        // its minimum after 10 steps.
+        const double fsq_invariant = fc_.fsqr + fc_.fsqz + fc_.fsql;
+        if (fc_.fsq <= fc_.res0 && fsq_invariant <= fc_.res1) {
+          RestartIteration(fc_.delt0r, thread_id,
+                           indata_.backup_evaluated_state);
+        } else if ((iter2 - iter1_) > 10 &&
+                   (fc_.fsq > 1.0e4 * fc_.res0 ||
+                    fsq_invariant > 1.0e4 * fc_.res1)) {
+#ifdef _OPENMP
+#pragma omp single
+#endif  // _OPENMP
+          fc_.restart_reason = RestartReason::BAD_PROGRESS;
+        }
+      } else if (fc_.fsq <= fc_.res0 && (iter2 - iter1_) > 10) {
+        // Store current state (restart_reason=NO_RESTART)
+        // --> was able to reduce force consistenly over at least 10 iterations
         RestartIteration(fc_.delt0r, thread_id, indata_.backup_evaluated_state);
-      } else if ((iter2 - iter1_) > 10 && (fc_.fsq > 1.0e4 * fc_.res0 ||
-                                           fsq_invariant > 1.0e4 * fc_.res1)) {
+      } else if (fc_.fsq > 100.0 * fc_.res0 && iter2 > iter1_) {
+        // Residuals are growing in time, reduce time step
+
+#ifdef _OPENMP
+#pragma omp single
+#endif  // _OPENMP
+        fc_.restart_reason = RestartReason::BAD_JACOBIAN;
+      } else if ((iter2 - iter1_) > fc_.kPreconditionerUpdateInterval / 2 &&
+                 iter2 > 2 * fc_.kPreconditionerUpdateInterval &&
+                 fc_.fsqr + fc_.fsqz > 1.0e-2) {
+        // quite some iterations and quite large forces
+        // --> restart with different timestep
+
+        // Lowering this threshold is a behaviour change, not a tuning knob: it
+        // makes the restart fire earlier, which changes the iteration path and
+        // so the converged state. Against the reference outputs, 1e-3 moves 3
+        // of the 45 test targets outside tolerance and 1e-4 moves 10. It may
+        // still be the right thing for cases that stall at ~2e-3, but it needs
+        // the reference outputs regenerated with it.
+
 #ifdef _OPENMP
 #pragma omp single
 #endif  // _OPENMP
         fc_.restart_reason = RestartReason::BAD_PROGRESS;
       }
-    } else if (fc_.fsq <= fc_.res0 && (iter2 - iter1_) > 10) {
-      // Store current state (restart_reason=NO_RESTART)
-      // --> was able to reduce force consistenly over at least 10 iterations
-      RestartIteration(fc_.delt0r, thread_id, indata_.backup_evaluated_state);
-    } else if (fc_.fsq > 100.0 * fc_.res0 && iter2 > iter1_) {
-      // Residuals are growing in time, reduce time step
-
-#ifdef _OPENMP
-#pragma omp single
-#endif  // _OPENMP
-      fc_.restart_reason = RestartReason::BAD_JACOBIAN;
-    } else if ((iter2 - iter1_) > fc_.kPreconditionerUpdateInterval / 2 &&
-               iter2 > 2 * fc_.kPreconditionerUpdateInterval &&
-               fc_.fsqr + fc_.fsqz > 1.0e-2) {
-      // quite some iterations and quite large forces
-      // --> restart with different timestep
-
-      // Lowering this threshold is a behaviour change, not a tuning knob: it
-      // makes the restart fire earlier, which changes the iteration path and
-      // so the converged state. Against the reference outputs, 1e-3 moves 3 of
-      // the 45 test targets outside tolerance and 1e-4 moves 10. It may still
-      // be the right thing for cases that stall at ~2e-3, but it needs the
-      // reference outputs regenerated with it.
-
-#ifdef _OPENMP
-#pragma omp single
-#endif  // _OPENMP
-      fc_.restart_reason = RestartReason::BAD_PROGRESS;
-    }
 
     const RestartReason restart_reason = fc_.restart_reason;
 // protect read of restart_reason above from write (in different thread) below
@@ -1616,8 +1833,183 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
     iter2_ = (force_iteration - bad_resets) + 1;  // equivalent to iter2++
   }  // while m_liter_flag
 
+#ifdef VMECPP_USE_CUDA
+#ifdef _OPENMP
+#pragma omp single
+#endif  // _OPENMP
+  {
+    const int n_cfg_post = static_cast<int>(fc_.active_per_cfg.size());
+    if (n_cfg_post > 1 && status_ != VmecStatus::SUCCESSFUL_TERMINATION) {
+      int converged_count = 0;
+      int timed_out_count = 0;
+      for (int c = 0; c < n_cfg_post; ++c) {
+        const bool was_converged =
+            (static_cast<int>(fc_.converged_per_cfg.size()) > c &&
+             fc_.converged_per_cfg[c] != 0);
+        if (was_converged) {
+          ++converged_count;
+        }
+        if (fc_.active_per_cfg[c] != 0) {
+          fc_.active_per_cfg[c] = 0;
+          if (static_cast<int>(fc_.converged_per_cfg.size()) > c) {
+            fc_.converged_per_cfg[c] = 0;
+          }
+          if (static_cast<int>(fc_.timed_out_per_cfg.size()) > c) {
+            fc_.timed_out_per_cfg[c] = 1;
+          }
+          if (static_cast<int>(fc_.niter_per_cfg.size()) > c) {
+            fc_.niter_per_cfg[c] = fc_.iter2_per_cfg[c];
+          }
+          ++timed_out_count;
+        }
+      }
+      if (converged_count > 0) {
+        status_ = VmecStatus::SUCCESSFUL_TERMINATION;
+        if (timed_out_count > 0 && verbose_) {
+          std::cout << absl::StrFormat(
+              "%d of %d configurations converged within niter = %d\n",
+              converged_count, n_cfg_post, fc_.niterv);
+        }
+      }
+    }
+  }
+#endif  // VMECPP_USE_CUDA
+
   return SolveEqLoopStatus::NORMAL_TERMINATION;
 }
+
+#ifdef VMECPP_USE_CUDA
+void Vmec::ApplyPerConfigurationRestarts(int iter2) {
+  const int n_cfg = static_cast<int>(fc_.active_per_cfg.size());
+  std::vector<std::uint8_t> restore_first(static_cast<std::size_t>(n_cfg), 0);
+  std::vector<std::uint8_t> store_first(static_cast<std::size_t>(n_cfg), 0);
+  std::vector<std::uint8_t> restore_second(static_cast<std::size_t>(n_cfg), 0);
+  std::vector<std::uint8_t> store_second(static_cast<std::size_t>(n_cfg), 0);
+  std::vector<std::uint8_t> give_up(static_cast<std::size_t>(n_cfg), 0);
+  bool any_held = false;
+  bool any_advanced = false;
+  const int interval = fc_.kPreconditionerUpdateInterval;
+  for (int c = 0; c < n_cfg; ++c) {
+    const bool just_converged =
+        c < static_cast<int>(just_converged_per_cfg_.size()) &&
+        just_converged_per_cfg_[c] != 0;
+    if (fc_.active_per_cfg[c] == 0 && !just_converged) {
+      continue;
+    }
+    RestartReason reason = fc_.restart_reason_per_cfg[c];
+    int& ijacob = fc_.ijacob_per_cfg[c];
+    int& iter1 = fc_.iter1_per_cfg[c];
+    double& delt = fc_.delt0r_per_cfg[c];
+    const int iter = fc_.iter2_per_cfg[c];
+    auto restart = [&](RestartReason r, std::vector<std::uint8_t>& m_restore,
+                       std::vector<std::uint8_t>& m_store) {
+      if (r == RestartReason::BAD_JACOBIAN) {
+        m_restore[c] = 1;
+        delt *= 0.9;
+        ijacob += 1;
+        iter1 = iter;
+      } else if (r == RestartReason::BAD_PROGRESS) {
+        m_restore[c] = 1;
+        delt /= 1.03;
+      } else {
+        m_store[c] = 1;
+      }
+    };
+    if (just_converged) {
+      const double fsq =
+          fc_.fsqr1_per_cfg[c] + fc_.fsqz1_per_cfg[c] + fc_.fsql1_per_cfg[c];
+      double& res0 = fc_.res0_per_cfg[c];
+      if (iter == iter1 || res0 == -1) {
+        res0 = fsq;
+      }
+      res0 = std::min(res0, fsq);
+      if (indata_.iteration_style == IterationStyle::PARVMEC) {
+        const double fsq_inv =
+            fc_.fsqr_per_cfg[c] + fc_.fsqz_per_cfg[c] + fc_.fsql_per_cfg[c];
+        double& res1 = fc_.res1_per_cfg[c];
+        if (iter == iter1 || res1 == -1) {
+          res1 = fsq_inv;
+        }
+        res1 = std::min(res1, fsq_inv);
+        if (fsq <= res0 && fsq_inv <= res1) {
+          store_first[c] = 1;
+        }
+      } else if (fsq <= res0 && (iter - iter1) > 10) {
+        store_first[c] = 1;
+      }
+      continue;
+    }
+    if (ijacob == 25 || ijacob == 50) {
+      restart(RestartReason::BAD_JACOBIAN, restore_first, store_first);
+      delt = (ijacob < 50 ? 0.98 : 0.96) * indata_.delt;
+      any_held = true;
+      continue;
+    }
+    give_up[c] = static_cast<std::uint8_t>(ijacob >= 75);
+    const double fsq =
+        fc_.fsqr1_per_cfg[c] + fc_.fsqz1_per_cfg[c] + fc_.fsql1_per_cfg[c];
+    double& res0 = fc_.res0_per_cfg[c];
+    if (iter == iter1 || res0 == -1) {
+      res0 = fsq;
+    }
+    res0 = std::min(res0, fsq);
+    auto store_or_restore = [&]() {
+      restart(reason, restore_first, store_first);
+      if (reason == RestartReason::BAD_JACOBIAN) {
+        reason = RestartReason::NO_RESTART;
+        any_advanced = true;
+      }
+    };
+    if (indata_.iteration_style == IterationStyle::PARVMEC) {
+      const double fsq_invariant =
+          fc_.fsqr_per_cfg[c] + fc_.fsqz_per_cfg[c] + fc_.fsql_per_cfg[c];
+      double& res1 = fc_.res1_per_cfg[c];
+      if (iter == iter1 || res1 == -1) {
+        res1 = fsq_invariant;
+      }
+      res1 = std::min(res1, fsq_invariant);
+      if (fsq <= res0 && fsq_invariant <= res1) {
+        store_or_restore();
+      } else if ((iter - iter1) > 10 &&
+                 (fsq > 1.0e4 * res0 || fsq_invariant > 1.0e4 * res1)) {
+        reason = RestartReason::BAD_PROGRESS;
+      }
+    } else if (fsq <= res0 && (iter - iter1) > 10) {
+      store_or_restore();
+    } else if (fsq > 100.0 * res0 && iter > iter1) {
+      reason = RestartReason::BAD_JACOBIAN;
+    } else if ((iter - iter1) > interval / 2 && iter > 2 * interval &&
+               fc_.fsqr_per_cfg[c] + fc_.fsqz_per_cfg[c] > 1.0e-2) {
+      reason = RestartReason::BAD_PROGRESS;
+    }
+    if (reason != RestartReason::NO_RESTART) {
+      restart(reason, restore_second, store_second);
+      iter1 = iter;
+      any_held = true;
+    } else {
+      fc_.iter2_per_cfg[c] = iter + 1;
+    }
+  }
+  just_converged_per_cfg_.assign(static_cast<std::size_t>(n_cfg), 0);
+  vmecpp::RestorePtsXFromBackupPerCfgCuda(restore_first);
+  vmecpp::BackupPtsXPerCfgCuda(store_first, indata_.backup_evaluated_state);
+  vmecpp::RestorePtsXFromBackupPerCfgCuda(restore_second);
+  vmecpp::BackupPtsXPerCfgCuda(store_second, /*from_evaluated=*/false);
+  for (int c = 0; c < n_cfg; ++c) {
+    if (give_up[c] != 0) {
+      fc_.active_per_cfg[c] = 0;
+      fc_.converged_per_cfg[c] = 0;
+      fc_.failed_per_cfg[c] = 1;
+      fc_.niter_per_cfg[c] = fc_.iter2_per_cfg[c];
+    }
+  }
+  if (any_held) {
+    iter1_ = iter2 + 1;
+  } else if (any_advanced) {
+    iter1_ = iter2;
+  }
+}
+#endif  // VMECPP_USE_CUDA
 
 // aligned visually with restart_iter.f90
 void Vmec::RestartIteration(double& m_delt0r, int thread_id,
@@ -1633,7 +2025,17 @@ void Vmec::RestartIteration(double& m_delt0r, int thread_id,
     decomposed_v_[thread_id]->setZero();
 
 #ifdef VMECPP_USE_CUDA
-    vmecpp::RestorePtsXFromBackupCuda();
+    {
+      const int n_cfg_cuda = vmecpp::GetNConfigMaxCuda();
+      const std::vector<std::uint8_t> mask =
+          (n_cfg_cuda > 1) ? vmecpp::BadJacobianPerCfgCuda(n_cfg_cuda)
+                           : std::vector<std::uint8_t>();
+      if (std::find(mask.begin(), mask.end(), 1) != mask.end()) {
+        vmecpp::RestorePtsXFromBackupPerCfgCuda(mask);
+      } else {
+        vmecpp::RestorePtsXFromBackupCuda();
+      }
+    }
 #else
     // restore state from backup
     *decomposed_x_[thread_id] = *physical_x_backup_[thread_id];
@@ -1666,7 +2068,15 @@ void Vmec::RestartIteration(double& m_delt0r, int thread_id,
     decomposed_v_[thread_id]->setZero();
 
 #ifdef VMECPP_USE_CUDA
-    vmecpp::RestorePtsXFromBackupCuda();
+    {
+      const int n_cfg_cuda = vmecpp::GetNConfigMaxCuda();
+      if (n_cfg_cuda > 1 &&
+          static_cast<int>(fc_.active_per_cfg.size()) == n_cfg_cuda) {
+        vmecpp::RestorePtsXFromBackupPerCfgCuda(fc_.active_per_cfg);
+      } else {
+        vmecpp::RestorePtsXFromBackupCuda();
+      }
+    }
 #else
     // restore state from backup
     *decomposed_x_[thread_id] = *physical_x_backup_[thread_id];
@@ -1724,25 +2134,109 @@ absl::StatusOr<bool> Vmec::Evolve(VmecCheckpoint checkpoint,
     return reached_checkpoint;
   }
 
+#ifdef VMECPP_USE_CUDA
+  if (fc_.per_cfg_control) {
+#ifdef _OPENMP
+#pragma omp single
+#endif  // _OPENMP
+    {
+      const int n_cfg = static_cast<int>(fc_.active_per_cfg.size());
+      const std::vector<std::uint8_t> bad_jacobian =
+          vmecpp::BadJacobianPerCfgCuda(n_cfg);
+      for (int c = 0; c < n_cfg; ++c) {
+        if (fc_.active_per_cfg[c] == 0) {
+          continue;
+        }
+        const bool bad = !bad_jacobian.empty() && bad_jacobian[c] != 0;
+        if (bad && fc_.iter2_per_cfg[c] == 1) {
+          fc_.active_per_cfg[c] = 0;
+          fc_.converged_per_cfg[c] = 0;
+          fc_.failed_per_cfg[c] = 1;
+          fc_.niter_per_cfg[c] = 1;
+          continue;
+        }
+        RestartReason reason =
+            bad ? RestartReason::BAD_JACOBIAN : RestartReason::NO_RESTART;
+        if (fc_.iter2_per_cfg[c] == 1 &&
+            fc_.fsqr_per_cfg[c] + fc_.fsqz_per_cfg[c] + fc_.fsql_per_cfg[c] >
+                1.0e2) {
+          reason = RestartReason::HUGE_INITIAL_FORCES;
+        }
+        fc_.restart_reason_per_cfg[c] = reason;
+      }
+      fc_.restart_reason = RestartReason::NO_RESTART;
+    }
+  }
+#endif  // VMECPP_USE_CUDA
+
 #ifdef _OPENMP
 #pragma omp single
 #endif  // _OPENMP
   {
     // COMPUTE ABSOLUTE STOPPING CRITERION
     // A residual is either NaN or inf, guard for highly degenerate inputs
-    bool all_residuals_finite = std::isfinite(fc_.fsqr) &&
-                                std::isfinite(fc_.fsqz) &&
-                                std::isfinite(fc_.fsql);
+#ifdef VMECPP_USE_CUDA
+    const bool per_cfg_stop_control = fc_.per_cfg_control;
+#else
+    const bool per_cfg_stop_control = false;
+#endif  // VMECPP_USE_CUDA
+    bool all_residuals_finite =
+        per_cfg_stop_control ||
+        (std::isfinite(fc_.fsqr) && std::isfinite(fc_.fsqz) &&
+         std::isfinite(fc_.fsql));
     if ((iter2_ == 1 && fc_.restart_reason == RestartReason::BAD_JACOBIAN) ||
         !all_residuals_finite) {
       // first iteration and Jacobian was not computed correctly
       status_ = VmecStatus::BAD_JACOBIAN;
-    } else if (fc_.fsqr <= fc_.ftolv && fc_.fsqz <= fc_.ftolv &&
-               fc_.fsql <= fc_.ftolv) {
-      // converged to desired tolerance
-
-      m_liter_flag = false;
-      status_ = VmecStatus::SUCCESSFUL_TERMINATION;
+    } else {
+#ifdef VMECPP_USE_CUDA
+      const int n_cfg = static_cast<int>(fc_.active_per_cfg.size());
+      if (n_cfg > 1 && static_cast<int>(fc_.fsqr_per_cfg.size()) == n_cfg &&
+          static_cast<int>(fc_.fsqz_per_cfg.size()) == n_cfg &&
+          static_cast<int>(fc_.fsql_per_cfg.size()) == n_cfg) {
+        just_converged_per_cfg_.assign(static_cast<std::size_t>(n_cfg), 0);
+        bool all_done = true;
+        for (int c = 0; c < n_cfg; ++c) {
+          if (fc_.active_per_cfg[c] != 0) {
+            if (fc_.per_cfg_control &&
+                fc_.restart_reason_per_cfg[c] == RestartReason::BAD_JACOBIAN) {
+              all_done = false;
+              continue;
+            }
+            if (!std::isfinite(fc_.fsqr_per_cfg[c]) ||
+                !std::isfinite(fc_.fsqz_per_cfg[c]) ||
+                !std::isfinite(fc_.fsql_per_cfg[c])) {
+              fc_.active_per_cfg[c] = 0;
+              fc_.converged_per_cfg[c] = 0;
+              fc_.failed_per_cfg[c] = 1;
+              fc_.niter_per_cfg[c] = fc_.iter2_per_cfg[c];
+              continue;
+            }
+            const bool cfg_done = (fc_.fsqr_per_cfg[c] <= fc_.ftolv &&
+                                   fc_.fsqz_per_cfg[c] <= fc_.ftolv &&
+                                   fc_.fsql_per_cfg[c] <= fc_.ftolv);
+            if (cfg_done) {
+              fc_.active_per_cfg[c] = 0;
+              fc_.converged_per_cfg[c] = 1;
+              fc_.niter_per_cfg[c] = fc_.iter2_per_cfg[c] + 1;
+              just_converged_per_cfg_[c] = 1;
+            } else {
+              all_done = false;
+            }
+          }
+        }
+        vmecpp::StagePhaseDActiveCuda(fc_.active_per_cfg);
+        if (all_done) {
+          m_liter_flag = false;
+          status_ = VmecStatus::SUCCESSFUL_TERMINATION;
+        }
+      } else
+#endif  // VMECPP_USE_CUDA
+        if (fc_.fsqr <= fc_.ftolv && fc_.fsqz <= fc_.ftolv &&
+            fc_.fsql <= fc_.ftolv) {
+          m_liter_flag = false;
+          status_ = VmecStatus::SUCCESSFUL_TERMINATION;
+        }
     }
   }  // #pragma omp single (there is an implicit omp barrier here)
 
@@ -1812,6 +2306,39 @@ absl::StatusOr<bool> Vmec::Evolve(VmecCheckpoint checkpoint,
     }
     fc_.restart_reasons.push_back(fc_.restart_reason);
     fc_.mhd_energy.push_back(h_.mhdEnergy);
+#ifdef VMECPP_USE_CUDA
+    const int n_cfg = static_cast<int>(fc_.active_per_cfg.size());
+    if (n_cfg > 1) {
+      const std::vector<double>& energies =
+          vmecpp::GetPressureScalarsPerCfgCache();
+      const bool have_energies = static_cast<int>(energies.size()) == 3 * n_cfg;
+      const std::vector<std::uint8_t> bad_jacobian =
+          (fc_.restart_reason == RestartReason::BAD_JACOBIAN)
+              ? vmecpp::BadJacobianPerCfgCuda(n_cfg)
+              : std::vector<std::uint8_t>();
+      const bool per_cfg_jacobian =
+          std::find(bad_jacobian.begin(), bad_jacobian.end(), 1) !=
+          bad_jacobian.end();
+      for (int c = 0; c < n_cfg; ++c) {
+        if (fc_.active_per_cfg[c] == 0) {
+          continue;
+        }
+        fc_.force_residual_r_per_cfg[c].push_back(fc_.fsqr_per_cfg[c]);
+        fc_.force_residual_z_per_cfg[c].push_back(fc_.fsqz_per_cfg[c]);
+        fc_.force_residual_lambda_per_cfg[c].push_back(fc_.fsql_per_cfg[c]);
+        fc_.mhd_energy_per_cfg[c].push_back(have_energies ? energies[3 * c + 2]
+                                                          : 0.0);
+        fc_.delbsq_per_cfg[c].push_back(m_[thread_id]->get_delbsq_per_cfg(c));
+        fc_.lcfs_force_timetrace_per_cfg[c].push_back(
+            fc_.lfreeb ? fc_.lcfs_force_per_cfg[c] : 0.0);
+        fc_.restart_reasons_per_cfg[c].push_back(
+            fc_.per_cfg_control ? fc_.restart_reason_per_cfg[c]
+            : (per_cfg_jacobian && bad_jacobian[c] == 0)
+                ? RestartReason::NO_RESTART
+                : fc_.restart_reason);
+      }
+    }
+#endif  // VMECPP_USE_CUDA
   }
 
   // averaging over ndamp entries : 1/ndamp*sum(invTau)
@@ -1956,24 +2483,26 @@ void Vmec::Printout(double delt0r, int thread_id, int iter2) {
 #ifdef VMECPP_USE_CUDA
   {
     const int ns_local = r_[thread_id]->nsMaxF1 - r_[thread_id]->nsMinF1;
-    vmecpp::FlushDecomposedXToHostCuda(ns_local, s_.mpol, s_.ntor, s_.lthreed,
-                                       decomposed_x_[thread_id]->rmncc.data(),
-                                       decomposed_x_[thread_id]->rmnss.data(),
-                                       decomposed_x_[thread_id]->zmnsc.data(),
-                                       decomposed_x_[thread_id]->zmncs.data(),
-                                       decomposed_x_[thread_id]->lmnsc.data(),
-                                       decomposed_x_[thread_id]->lmncs.data());
-    vmecpp::FlushBackupXToHostCuda(ns_local, s_.mpol, s_.ntor, s_.lthreed,
-                                   physical_x_backup_[thread_id]->rmncc.data(),
-                                   physical_x_backup_[thread_id]->rmnss.data(),
-                                   physical_x_backup_[thread_id]->zmnsc.data(),
-                                   physical_x_backup_[thread_id]->zmncs.data(),
-                                   physical_x_backup_[thread_id]->lmnsc.data(),
-                                   physical_x_backup_[thread_id]->lmncs.data());
+    vmecpp::FlushDecomposedXToHostCuda(
+        /*cfg=*/0, ns_local, s_.mpol, s_.ntor, s_.lthreed,
+        decomposed_x_[thread_id]->rmncc.data(),
+        decomposed_x_[thread_id]->rmnss.data(),
+        decomposed_x_[thread_id]->zmnsc.data(),
+        decomposed_x_[thread_id]->zmncs.data(),
+        decomposed_x_[thread_id]->lmnsc.data(),
+        decomposed_x_[thread_id]->lmncs.data());
+    vmecpp::FlushBackupXToHostCuda(
+        /*cfg=*/0, ns_local, s_.mpol, s_.ntor, s_.lthreed,
+        physical_x_backup_[thread_id]->rmncc.data(),
+        physical_x_backup_[thread_id]->rmnss.data(),
+        physical_x_backup_[thread_id]->zmnsc.data(),
+        physical_x_backup_[thread_id]->zmncs.data(),
+        physical_x_backup_[thread_id]->lmnsc.data(),
+        physical_x_backup_[thread_id]->lmncs.data());
     physical_x_backup_[thread_id]->ComputeSpectralWidth(t_, *p_[thread_id]);
     const int ns_h = r_[thread_id]->nsMaxH - r_[thread_id]->nsMinH;
     std::vector<double> dvdsh_staged(std::max(ns_h, 0), 0.0);
-    vmecpp::FlushDVdsHToHostCuda(ns_h, dvdsh_staged.data());
+    vmecpp::FlushDVdsHToHostCuda(/*cfg=*/0, ns_h, dvdsh_staged.data());
     SpectralWidthContribution swc = {.numerator = 0.0, .denominator = 0.0};
     const auto& spectral_width = p_[thread_id]->spectral_width;
     const int nsMinH = r_[thread_id]->nsMinH;
@@ -2044,12 +2573,30 @@ absl::StatusOr<bool> Vmec::UpdateForwardModel(
   if (!reached_checkpoint.ok()) {
     return reached_checkpoint;
   }
+#ifdef VMECPP_USE_CUDA
+  if (fc_.per_cfg_control) {
+    vmecpp::StagePhaseDActiveCuda(fc_.active_per_cfg);
+  }
+#endif  // VMECPP_USE_CUDA
 
   // triggered at activation of vacuum forces.
   // all threads return the same value for this flag.
   if (need_restart) {
     double delt0 = indata_.delt;
     RestartIteration(delt0, thread_id);
+#ifdef VMECPP_USE_CUDA
+    if (fc_.per_cfg_control) {
+#ifdef _OPENMP
+#pragma omp single
+#endif  // _OPENMP
+      for (std::size_t c = 0; c < fc_.active_per_cfg.size(); ++c) {
+        if (fc_.active_per_cfg[c] != 0) {
+          fc_.ijacob_per_cfg[c] += 1;
+          fc_.iter1_per_cfg[c] = fc_.iter2_per_cfg[c];
+        }
+      }
+    }
+#endif  // VMECPP_USE_CUDA
 
 #ifdef _OPENMP
 #pragma omp single nowait
@@ -2130,7 +2677,17 @@ void Vmec::PerformTimeStep(double fac, double b1, double time_step,
       fc_.restart_reason == RestartReason::HUGE_INITIAL_FORCES) {
 #ifdef VMECPP_USE_CUDA
     if (indata_.backup_evaluated_state) {
-      vmecpp::SnapshotEvaluatedPtsXCuda();
+      if (fc_.per_cfg_control) {
+        std::vector<std::uint8_t> evaluated(fc_.active_per_cfg.size(), 0);
+        for (std::size_t c = 0; c < evaluated.size(); ++c) {
+          evaluated[c] = static_cast<std::uint8_t>(
+              fc_.active_per_cfg[c] != 0 &&
+              fc_.restart_reason_per_cfg[c] != RestartReason::BAD_JACOBIAN);
+        }
+        vmecpp::SnapshotEvaluatedPtsXPerCfgCuda(evaluated);
+      } else {
+        vmecpp::SnapshotEvaluatedPtsXCuda();
+      }
     }
 #else
     *last_evaluated_x_[thread_id] = *decomposed_x_[thread_id];
@@ -2161,15 +2718,15 @@ void Vmec::performTimeStep(const Sizes& s, const FlowControl& fc,
   // GRADIENT METHOD, WITHOUT THE LINE SEARCHES (FLETCHER-REEVES),
   // BASED ON A METHOD GIVEN BY P. GARABEDIAN
 #ifdef VMECPP_USE_CUDA
-  (void)fc;
   (void)m_decomposed_v;
   (void)decomposed_f;
-  (void)m_h_;
+  const int iter_phase_for_devstep = (iter2_ == iter1_) ? 0 : 1;
   vmecpp::PerformTimeStepCuda(
-      r, s, velocity_scale, conjugation_parameter, time_step,
-      m_decomposed_x.rmncc.data(), m_decomposed_x.rmnss.data(),
-      m_decomposed_x.zmnsc.data(), m_decomposed_x.zmncs.data(),
-      m_decomposed_x.lmnsc.data(), m_decomposed_x.lmncs.data());
+      r, s, fc, velocity_scale, conjugation_parameter, time_step, m_h_.fNorm1,
+      iter_phase_for_devstep, m_decomposed_x.rmncc.data(),
+      m_decomposed_x.rmnss.data(), m_decomposed_x.zmnsc.data(),
+      m_decomposed_x.zmncs.data(), m_decomposed_x.lmnsc.data(),
+      m_decomposed_x.lmncs.data());
   return;
 #endif  // VMECPP_USE_CUDA
 
@@ -2694,6 +3251,439 @@ void Vmec::InterpolateToNextMultigridStep(
 void ReleaseCudaThreadWorkspace() {
 #ifdef VMECPP_USE_CUDA
   ReleaseCudaWorkspace();
+#endif  // VMECPP_USE_CUDA
+}
+
+#ifdef VMECPP_USE_CUDA
+absl::StatusOr<std::vector<OutputQuantities>> Vmec::DeriveDistinctBatchOutputs(
+    const std::vector<BatchTracePrefix>& trace_prefix) {
+  const int n_cfg = static_cast<int>(batch_indata_.size());
+  if (n_cfg <= 1 || m_.empty() || r_.empty() || p_.empty() ||
+      decomposed_x_.empty() || physical_x_backup_.empty() ||
+      static_cast<int>(p_percfg_.size()) != n_cfg ||
+      static_cast<int>(constants_percfg_.size()) != n_cfg ||
+      static_cast<int>(trace_prefix.size()) != n_cfg ||
+      static_cast<int>(fc_.converged_per_cfg.size()) != n_cfg ||
+      static_cast<int>(fc_.niter_per_cfg.size()) != n_cfg) {
+    return absl::InternalError(
+        "DeriveDistinctBatchOutputs: batch state inconsistent");
+  }
+  const std::vector<double>& pres_cache = GetPressureScalarsPerCfgCache();
+  const std::vector<double>& vol_cache = GetPlasmaVolumePerCfgCache();
+  if (static_cast<int>(pres_cache.size()) != 3 * n_cfg ||
+      static_cast<int>(vol_cache.size()) != n_cfg) {
+    return absl::InternalError(
+        "DeriveDistinctBatchOutputs: per-configuration scalar caches missing");
+  }
+
+  auto prefixed = [](auto prefix, const auto& trace) {
+    prefix.insert(prefix.end(), trace.begin(), trace.end());
+    return prefix;
+  };
+
+  std::vector<OutputQuantities> outs;
+  outs.reserve(static_cast<std::size_t>(n_cfg));
+  const int ns_local = r_[0]->nsMaxF1 - r_[0]->nsMinF1;
+
+  for (int c = 0; c < n_cfg; ++c) {
+    RadialProfiles& dst_p = *p_[0];
+    const RadialProfiles& src_p = *p_percfg_[c];
+    dst_p.sqrtSH = src_p.sqrtSH;
+    dst_p.sqrtSF = src_p.sqrtSF;
+    dst_p.sm = src_p.sm;
+    dst_p.sp = src_p.sp;
+    dst_p.phipH = src_p.phipH;
+    dst_p.phipF = src_p.phipF;
+    dst_p.massH = src_p.massH;
+    dst_p.currH = src_p.currH;
+    dst_p.currv = src_p.currv;
+    dst_p.scalxc = src_p.scalxc;
+
+    HandoverStorage& h_c = (c == 0 || !fc_.lfreeb ||
+                            c - 1 >= static_cast<int>(h_extra_cfg_.size()) ||
+                            h_extra_cfg_[c - 1] == nullptr)
+                               ? h_
+                               : *h_extra_cfg_[c - 1];
+
+    m_[0]->FlushConfigForOutputCuda(c, h_c);
+    FlushDecomposedXFromDevice(s_, r_, decomposed_x_, c);
+    FlushBackupXToHostCuda(c, ns_local, s_.mpol, s_.ntor, s_.lthreed,
+                           physical_x_backup_[0]->rmncc.data(),
+                           physical_x_backup_[0]->rmnss.data(),
+                           physical_x_backup_[0]->zmnsc.data(),
+                           physical_x_backup_[0]->zmncs.data(),
+                           physical_x_backup_[0]->lmnsc.data(),
+                           physical_x_backup_[0]->lmncs.data());
+    physical_x_backup_[0]->ComputeSpectralWidth(t_, dst_p);
+
+    SpectralWidthContribution swc = {.numerator = 0.0, .denominator = 0.0};
+    const int nsMinH = r_[0]->nsMinH;
+    const int nsMaxH = r_[0]->nsMaxH;
+    const int nsMinF1 = r_[0]->nsMinF1;
+    for (int jH = nsMinH; jH < nsMaxH; ++jH) {
+      if (jH < nsMaxH - 1 || jH == fc_.ns - 2) {
+        const double width_on_half_grid =
+            (dst_p.spectral_width[jH + 1 - nsMinF1] +
+             dst_p.spectral_width[jH - nsMinF1]) /
+            2.0;
+        swc.numerator += width_on_half_grid * dst_p.dVdsH[jH - nsMinH];
+        swc.denominator += dst_p.dVdsH[jH - nsMinH];
+      }
+    }
+    h_c.ResetSpectralWidthAccumulators();
+    h_c.RegisterSpectralWidthContribution(swc);
+    h_c.thermalEnergy = pres_cache[3 * c + 0];
+    h_c.magneticEnergy = pres_cache[3 * c + 1];
+    h_c.mhdEnergy = pres_cache[3 * c + 2];
+    h_c.plasmaVolume = vol_cache[c];
+
+    VmecStatus cfg_status =
+        (fc_.converged_per_cfg[c] != 0)
+            ? VmecStatus::SUCCESSFUL_TERMINATION
+            : ((c < static_cast<int>(fc_.failed_per_cfg.size()) &&
+                fc_.failed_per_cfg[c] != 0)
+                   ? VmecStatus::JACOBIAN_75_TIMES_BAD
+                   : VmecStatus::NORMAL_TERMINATION);
+    if (fc_.lfreeb) {
+      if (!h_c.vacuum_status.ok()) {
+        if (!batch_indata_[c].return_outputs_even_if_not_converged) {
+          return h_c.vacuum_status;
+        }
+        cfg_status = VmecStatus::UNRECOVERABLE_ERROR;
+      }
+      h_c.vacuum_potential = (c == 0) ? bvecShare : fb_bvec_per_cfg_[c - 1];
+    }
+
+    FlowControl fc_c = fc_;
+    fc_c.fsqr = fc_.fsqr_per_cfg[c];
+    fc_c.fsqz = fc_.fsqz_per_cfg[c];
+    fc_c.fsql = fc_.fsql_per_cfg[c];
+    fc_c.lcfs_force = fc_.lcfs_force_per_cfg[c];
+    const BatchTracePrefix& prefix = trace_prefix[c];
+    fc_c.force_residual_r = prefixed(prefix.r, fc_.force_residual_r_per_cfg[c]);
+    fc_c.force_residual_z = prefixed(prefix.z, fc_.force_residual_z_per_cfg[c]);
+    fc_c.force_residual_lambda =
+        prefixed(prefix.lambda, fc_.force_residual_lambda_per_cfg[c]);
+    fc_c.mhd_energy = prefixed(prefix.energy, fc_.mhd_energy_per_cfg[c]);
+    fc_c.delbsq = prefixed(prefix.delbsq, fc_.delbsq_per_cfg[c]);
+    fc_c.lcfs_force_timetrace =
+        prefixed(prefix.lcfs_force, fc_.lcfs_force_timetrace_per_cfg[c]);
+    fc_c.restart_reasons =
+        prefixed(prefix.reasons, fc_.restart_reasons_per_cfg[c]);
+
+    outs.push_back(ComputeOutputQuantities(
+        batch_indata_[c].signgs, batch_indata_[c], s_, fc_c,
+        constants_percfg_[c], t_, h_c, mgrid_.mgrid_mode,
+        mgrid_.coil_group_names, r_, decomposed_x_, m_, p_,
+        VmecCheckpoint::NONE, vacuum_pressure_state_, cfg_status,
+        fc_.niter_per_cfg[c]));
+  }
+  return outs;
+}
+#endif  // VMECPP_USE_CUDA
+
+absl::StatusOr<BatchedGpuResult> RunBatchedGpu(
+    const std::vector<VmecINDATA>& indata_list, OutputMode verbose,
+    bool return_spectra, bool distinct, InterruptCallback interrupt_callback) {
+#ifndef VMECPP_USE_CUDA
+  (void)indata_list;
+  (void)verbose;
+  (void)return_spectra;
+  (void)distinct;
+  (void)interrupt_callback;
+  return absl::UnimplementedError(
+      "run_batched_gpu requires a build with VMECPP_USE_CUDA");
+#else
+  struct BatchRunCleanup {
+    ~BatchRunCleanup() {
+      ClearBatchStagingCuda();
+      ClearBatchProfilesCuda();
+      ReleaseCudaWorkspace();
+    }
+  } batch_run_cleanup;
+
+  const int n_cfg = static_cast<int>(indata_list.size());
+  if (n_cfg <= 0) {
+    return absl::InvalidArgumentError("run_batched_gpu: empty indata list");
+  }
+  const VmecINDATA& seed = indata_list[0];
+  if (seed.ns_array.size() == 0) {
+    return absl::InvalidArgumentError(
+        "run_batched_gpu: seed.ns_array is empty");
+  }
+  const int ns_first = seed.ns_array(0);
+  const int mpol = seed.mpol;
+  const int ntor = seed.ntor;
+  for (int c = 1; c < n_cfg; ++c) {
+    const VmecINDATA& v = indata_list[c];
+    if (v.mpol != mpol || v.ntor != ntor || v.nfp != seed.nfp ||
+        v.lasym != seed.lasym || v.ns_array.size() != seed.ns_array.size() ||
+        v.ns_array(0) != ns_first) {
+      return absl::InvalidArgumentError(
+          "run_batched_gpu: all inputs must share mpol, ntor, nfp, lasym, and "
+          "ns_array[0]");
+    }
+  }
+
+  constexpr int kMaxGridBlocks = 65535;
+  const int ns_max = seed.ns_array.maxCoeff();
+  if (n_cfg > kMaxGridBlocks / ns_max) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "run_batched_gpu: a batch at ns = %d holds at most %d configurations, "
+        "but %d were given; split the batch",
+        ns_max, kMaxGridBlocks / ns_max, n_cfg));
+  }
+
+  if (seed.lfreeb) {
+    for (int c = 1; c < n_cfg; ++c) {
+      const VmecINDATA& v = indata_list[c];
+      const bool extcur_matches =
+          v.extcur.size() == seed.extcur.size() &&
+          (v.extcur.size() == 0 ||
+           (v.extcur.array() == seed.extcur.array()).all());
+      if (!v.lfreeb || v.mgrid_file != seed.mgrid_file || !extcur_matches) {
+        return absl::InvalidArgumentError(
+            "run_batched_gpu: free-boundary batches must share lfreeb, "
+            "mgrid_file, and extcur across all inputs");
+      }
+    }
+  }
+
+  if (distinct && seed.always_fix_m1_gauge && seed.ns_array.size() > 1) {
+    return absl::InvalidArgumentError(
+        "run_batched_gpu distinct mode supports always_fix_m1_gauge with a "
+        "single-entry ns_array only; solve multigrid inputs with "
+        "always_fix_m1_gauge through vmecpp.run");
+  }
+
+  if (distinct) {
+    const absl::StatusOr<std::string> seed_json = seed.ToJson();
+    if (!seed_json.ok()) {
+      return seed_json.status();
+    }
+    for (int c = 1; c < n_cfg; ++c) {
+      VmecINDATA probe = indata_list[c];
+      probe.rbc = seed.rbc;
+      probe.zbs = seed.zbs;
+      probe.rbs = seed.rbs;
+      probe.zbc = seed.zbc;
+      probe.raxis_c = seed.raxis_c;
+      probe.zaxis_s = seed.zaxis_s;
+      probe.raxis_s = seed.raxis_s;
+      probe.zaxis_c = seed.zaxis_c;
+      probe.phiedge = seed.phiedge;
+      probe.pmass_type = seed.pmass_type;
+      probe.am = seed.am;
+      probe.am_aux_s = seed.am_aux_s;
+      probe.am_aux_f = seed.am_aux_f;
+      probe.pres_scale = seed.pres_scale;
+      probe.spres_ped = seed.spres_ped;
+      probe.piota_type = seed.piota_type;
+      probe.ai = seed.ai;
+      probe.ai_aux_s = seed.ai_aux_s;
+      probe.ai_aux_f = seed.ai_aux_f;
+      probe.pcurr_type = seed.pcurr_type;
+      probe.ac = seed.ac;
+      probe.ac_aux_s = seed.ac_aux_s;
+      probe.ac_aux_f = seed.ac_aux_f;
+      probe.curtor = seed.curtor;
+      const absl::StatusOr<std::string> probe_json = probe.ToJson();
+      if (!probe_json.ok()) {
+        return probe_json.status();
+      }
+      if (*probe_json != *seed_json) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+            "run_batched_gpu distinct mode stages per-configuration boundary, "
+            "magnetic axis, phiedge, and plasma profiles to the device; "
+            "configuration %d differs from configuration 0 in a shared solver "
+            "control field",
+            c));
+      }
+    }
+  }
+
+  std::vector<VmecINDATA> indata_local;
+  const VmecINDATA* run_seed = &seed;
+  std::vector<int> seed_ijacob;
+  std::vector<BatchTracePrefix> trace_prefix;
+
+  if (distinct) {
+    seed_ijacob.assign(static_cast<std::size_t>(n_cfg), 0);
+    trace_prefix.assign(static_cast<std::size_t>(n_cfg), BatchTracePrefix{});
+    const std::size_t spec_len =
+        static_cast<std::size_t>(ns_first) * mpol * (ntor + 1);
+    constexpr int kNumSpecs = 6;
+    std::vector<double> batch_buf(
+        static_cast<std::size_t>(kNumSpecs) * n_cfg * spec_len, 0.0);
+    std::vector<double> dec_x_buf(
+        static_cast<std::size_t>(kNumSpecs) * n_cfg * spec_len, 0.0);
+
+    indata_local.assign(indata_list.begin(), indata_list.end());
+    run_seed = &indata_local[0];
+
+    for (int c = 0; c < n_cfg; ++c) {
+      {
+        auto probe_or = Vmec::FromIndata(indata_local[c],
+                                         /*magnetic_response_table=*/nullptr,
+                                         /*max_threads=*/1, OutputMode::kSilent,
+                                         interrupt_callback);
+        if (!probe_or.ok()) {
+          return probe_or.status();
+        }
+        auto& probe = *probe_or;
+        auto first_or = probe->run(VmecCheckpoint::EVOLVE,
+                                   /*iterations_before_checkpointing=*/1,
+                                   /*maximum_multi_grid_step=*/1);
+        if (!first_or.ok()) {
+          return first_or.status();
+        }
+        seed_ijacob[c] = probe->fc_.ijacob;
+        const FlowControl& probe_fc = probe->fc_;
+        if (probe->get_jacob_off() == 0 &&
+            probe_fc.force_residual_r.size() > 1) {
+          auto all_but_last = [](auto trace) {
+            trace.pop_back();
+            return trace;
+          };
+          BatchTracePrefix& prefix = trace_prefix[c];
+          prefix.r = all_but_last(probe_fc.force_residual_r);
+          prefix.z = all_but_last(probe_fc.force_residual_z);
+          prefix.lambda = all_but_last(probe_fc.force_residual_lambda);
+          prefix.energy = all_but_last(probe_fc.mhd_energy);
+          prefix.delbsq = all_but_last(probe_fc.delbsq);
+          prefix.lcfs_force = all_but_last(probe_fc.lcfs_force_timetrace);
+          prefix.reasons = all_but_last(probe_fc.restart_reasons);
+        }
+        if (probe_fc.ijacob > 0) {
+          const int ntor_c = indata_local[c].ntor;
+          for (int n = 0; n <= ntor_c; ++n) {
+            indata_local[c].raxis_c[n] = probe->b_.raxis_c[n];
+            indata_local[c].zaxis_s[n] = probe->b_.zaxis_s[n];
+          }
+        }
+      }
+
+      auto vmec_or = Vmec::FromIndata(indata_local[c],
+                                      /*magnetic_response_table=*/nullptr,
+                                      /*max_threads=*/1, OutputMode::kSilent,
+                                      interrupt_callback);
+      if (!vmec_or.ok()) {
+        return vmec_or.status();
+      }
+      auto& vmec = *vmec_or;
+      auto run_or = vmec->run(VmecCheckpoint::SETUP_INITIAL_STATE,
+                              /*iterations_before_checkpointing=*/1,
+                              /*maximum_multi_grid_step=*/1);
+      if (!run_or.ok()) {
+        return run_or.status();
+      }
+      const auto& dx = *vmec->decomposed_x_[0];
+      const std::array<const double*, 6> dec_srcs = {
+          dx.rmncc.data(), dx.rmnss.data(), dx.zmnsc.data(),
+          dx.zmncs.data(), dx.lmnsc.data(), dx.lmncs.data()};
+      const std::array<std::size_t, 6> dec_sizes = {
+          static_cast<std::size_t>(dx.rmncc.size()),
+          static_cast<std::size_t>(dx.rmnss.size()),
+          static_cast<std::size_t>(dx.zmnsc.size()),
+          static_cast<std::size_t>(dx.zmncs.size()),
+          static_cast<std::size_t>(dx.lmnsc.size()),
+          static_cast<std::size_t>(dx.lmncs.size())};
+      for (int sp = 0; sp < kNumSpecs; ++sp) {
+        if (dec_sizes[sp] < spec_len) {
+          continue;
+        }
+        std::memcpy(
+            &dec_x_buf[(static_cast<std::size_t>(sp) * n_cfg + c) * spec_len],
+            dec_srcs[sp], spec_len * sizeof(double));
+      }
+
+      vmec->decomposed_x_[0]->decomposeInto(*vmec->physical_x_[0],
+                                            vmec->p_[0]->scalxc);
+      vmec->physical_x_[0]->m1Constraint(1.0, vmec->indata_.signgs);
+      vmec->physical_x_[0]->extrapolateTowardsAxis();
+      const auto& px = *vmec->physical_x_[0];
+      const std::array<const double*, 6> srcs = {
+          px.rmncc.data(), px.rmnss.data(), px.zmnsc.data(),
+          px.zmncs.data(), px.lmnsc.data(), px.lmncs.data()};
+      const std::array<std::size_t, 6> src_sizes = {
+          static_cast<std::size_t>(px.rmncc.size()),
+          static_cast<std::size_t>(px.rmnss.size()),
+          static_cast<std::size_t>(px.zmnsc.size()),
+          static_cast<std::size_t>(px.zmncs.size()),
+          static_cast<std::size_t>(px.lmnsc.size()),
+          static_cast<std::size_t>(px.lmncs.size())};
+      for (int sp = 0; sp < kNumSpecs; ++sp) {
+        if (src_sizes[sp] < spec_len) {
+          continue;
+        }
+        std::memcpy(
+            &batch_buf[(static_cast<std::size_t>(sp) * n_cfg + c) * spec_len],
+            srcs[sp], spec_len * sizeof(double));
+      }
+    }
+
+    SetBatchStagingCuda(batch_buf.data(), dec_x_buf.data(), n_cfg, ns_first,
+                        mpol, ntor);
+  }
+
+  auto seed_or =
+      Vmec::FromIndata(*run_seed, /*magnetic_response_table=*/nullptr,
+                       /*max_threads=*/1, verbose, interrupt_callback);
+  if (!seed_or.ok()) {
+    return seed_or.status();
+  }
+  Vmec& seed_vmec = **seed_or;
+  seed_vmec.batch_size_ = n_cfg;
+  seed_vmec.batch_ijacob_ = seed_ijacob;
+  if (distinct) {
+    seed_vmec.batch_indata_ = indata_local;
+  }
+
+  absl::StatusOr<bool> seed_ok = seed_vmec.run();
+  if (!seed_ok.ok()) {
+    return seed_ok.status();
+  }
+
+  if (distinct && n_cfg > 1 &&
+      !run_seed->return_outputs_even_if_not_converged) {
+    const auto& converged = seed_vmec.fc_.converged_per_cfg;
+    std::string unconverged;
+    for (int c = 0; c < n_cfg; ++c) {
+      if (c >= static_cast<int>(converged.size()) || converged[c] == 0) {
+        unconverged += (unconverged.empty() ? "" : ", ") + std::to_string(c);
+      }
+    }
+    if (!unconverged.empty()) {
+      return absl::InternalError(absl::StrFormat(
+          "run_batched_gpu: configuration(s) %s did not converge; set "
+          "return_outputs_even_if_not_converged for their best-effort outputs",
+          unconverged));
+    }
+  }
+
+  BatchedGpuResult result;
+  if (return_spectra) {
+    int sn = 0;
+    int sns = 0;
+    int smpol = 0;
+    int sntor = 0;
+    if (GetBatchOutputSpectraCuda(&result.spectra, &sn, &sns, &smpol, &sntor)) {
+      result.spectra_shape = {sn, sns, smpol, sntor};
+      result.has_spectra = true;
+    }
+  }
+
+  if (distinct && n_cfg > 1) {
+    absl::StatusOr<std::vector<OutputQuantities>> derived =
+        seed_vmec.DeriveDistinctBatchOutputs(trace_prefix);
+    if (!derived.ok()) {
+      return derived.status();
+    }
+    result.outputs = std::move(*derived);
+  } else {
+    result.outputs.push_back(std::move(seed_vmec.output_quantities_));
+  }
+  return result;
 #endif  // VMECPP_USE_CUDA
 }
 

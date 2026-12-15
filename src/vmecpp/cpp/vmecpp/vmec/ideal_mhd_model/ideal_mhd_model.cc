@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <limits>
 #include <numbers>
 #include <numeric>
 #include <span>
@@ -438,6 +440,98 @@ void IdealMhdModel::evalFResInvar(const Eigen::Vector3d& localFResInvar) {
     m_fc_.fsqr = m_fc_.fResInvar[0] * m_h_.fNormRZ * r1scale;
     m_fc_.fsqz = m_fc_.fResInvar[1] * m_h_.fNormRZ * r1scale;
     m_fc_.fsql = m_fc_.fResInvar[2] * m_h_.fNormL;
+
+#ifdef VMECPP_USE_CUDA
+    const auto& res_cache = vmecpp::GetResidualsPerCfgCacheInvar();
+    const auto& fnorm_cache = vmecpp::GetFnormScalarsPerCfgCache();
+    const auto& pres_cache = vmecpp::GetPressureScalarsPerCfgCache();
+    const auto& vol_cache = vmecpp::GetPlasmaVolumePerCfgCache();
+    const auto& lam_cache = vmecpp::GetLamscalePerCfgCuda();
+    const int n_cfg = static_cast<int>(m_fc_.active_per_cfg.size());
+    const bool vol_per_cfg_valid = static_cast<int>(vol_cache.size()) == n_cfg;
+    const bool lam_per_cfg_valid = static_cast<int>(lam_cache.size()) == n_cfg;
+    const bool fnorm_rz_per_cfg_valid =
+        n_cfg > 1 && static_cast<int>(fnorm_rz_per_cfg_.size()) == n_cfg;
+    if (n_cfg > 0 && static_cast<int>(res_cache.size()) == 4 * n_cfg &&
+        static_cast<int>(fnorm_cache.size()) == 2 * n_cfg &&
+        static_cast<int>(pres_cache.size()) == 3 * n_cfg) {
+      const double pv_fallback = m_h_.plasmaVolume;
+      for (int c = 0; c < n_cfg; ++c) {
+        if (m_fc_.per_cfg_control) {
+          if (c < static_cast<int>(evaluated_per_cfg_.size()) &&
+              evaluated_per_cfg_[c] == 0) {
+            continue;
+          }
+        } else if (m_fc_.active_per_cfg[c] == 0) {
+          continue;
+        }
+        const double fResR_c = res_cache[4 * c + 0];
+        const double fResZ_c = res_cache[4 * c + 1];
+        const double fResL_c = res_cache[4 * c + 2];
+        const double fResLcfs_c = res_cache[4 * c + 3];
+        const double sum_rz_c = fnorm_cache[2 * c + 0];
+        const double sum_l_c = fnorm_cache[2 * c + 1];
+        const double thermal_c = pres_cache[3 * c + 0];
+        const double magnetic_c = pres_cache[3 * c + 1];
+        const double pv_c = vol_per_cfg_valid ? vol_cache[c] : pv_fallback;
+        const double lamscale_c =
+            lam_per_cfg_valid ? lam_cache[c] : constants_.lamscale;
+        const double energyDensity_c = std::max(magnetic_c, thermal_c) / pv_c;
+        const double fNormRZ_c =
+            fnorm_rz_per_cfg_valid
+                ? fnorm_rz_per_cfg_[c]
+                : 1.0 / (sum_rz_c * energyDensity_c * energyDensity_c);
+        const double fNormL_c = 1.0 / (sum_l_c * lamscale_c * lamscale_c);
+        m_fc_.fResInvar_per_cfg[c] = Eigen::Vector3d(fResR_c, fResZ_c, fResL_c);
+        m_fc_.fsqr_per_cfg[c] = fResR_c * fNormRZ_c * r1scale;
+        m_fc_.fsqz_per_cfg[c] = fResZ_c * fNormRZ_c * r1scale;
+        m_fc_.fsql_per_cfg[c] = fResL_c * fNormL_c;
+        if (m_fc_.lfreeb &&
+            c < static_cast<int>(m_fc_.lcfs_force_per_cfg.size())) {
+          m_fc_.lcfs_force_per_cfg[c] = fResLcfs_c * fNormRZ_c * r1scale;
+        }
+      }
+      bool any_inactive = false;
+      bool any_active = false;
+      for (int c = 0; c < n_cfg; ++c) {
+        if (m_fc_.active_per_cfg[c] != 0) {
+          any_active = true;
+        } else {
+          any_inactive = true;
+        }
+      }
+      if (n_cfg > 1 && (m_fc_.per_cfg_control || any_inactive) && any_active) {
+        bool any_finite = false;
+        double max_r = 0.0;
+        double max_z = 0.0;
+        double max_l = 0.0;
+        for (int c = 0; c < n_cfg; ++c) {
+          if (m_fc_.active_per_cfg[c] == 0) {
+            continue;
+          }
+          const double r = m_fc_.fsqr_per_cfg[c];
+          const double z = m_fc_.fsqz_per_cfg[c];
+          const double l = m_fc_.fsql_per_cfg[c];
+          if (!std::isfinite(r) || !std::isfinite(z) || !std::isfinite(l)) {
+            continue;
+          }
+          any_finite = true;
+          max_r = std::max(max_r, r);
+          max_z = std::max(max_z, z);
+          max_l = std::max(max_l, l);
+        }
+        if (any_finite) {
+          m_fc_.fsqr = max_r;
+          m_fc_.fsqz = max_z;
+          m_fc_.fsql = max_l;
+        } else {
+          m_fc_.fsqr = std::numeric_limits<double>::quiet_NaN();
+          m_fc_.fsqz = m_fc_.fsqr;
+          m_fc_.fsql = m_fc_.fsqr;
+        }
+      }
+    }
+#endif  // VMECPP_USE_CUDA
   }
 }
 
@@ -462,6 +556,63 @@ void IdealMhdModel::evalFResPrecd(const Eigen::Vector3d& localFResPrecd) {
     m_fc_.fsqr1 = m_fc_.fResPrecd[0] * m_h_.fNorm1;
     m_fc_.fsqz1 = m_fc_.fResPrecd[1] * m_h_.fNorm1;
     m_fc_.fsql1 = m_fc_.fResPrecd[2] * m_fc_.deltaS;
+
+#ifdef VMECPP_USE_CUDA
+    const auto& res_cache = vmecpp::GetResidualsPerCfgCachePrecd();
+    const int n_cfg = static_cast<int>(m_fc_.active_per_cfg.size());
+    if (n_cfg > 0 && static_cast<int>(res_cache.size()) == 4 * n_cfg) {
+      const double fNorm1 = m_h_.fNorm1;
+      const double deltaS = m_fc_.deltaS;
+      const auto& fnorm1_cache = vmecpp::GetFnorm1PerCfgCache();
+      const bool fnorm1_per_cfg_valid =
+          static_cast<int>(fnorm1_cache.size()) == n_cfg;
+      for (int c = 0; c < n_cfg; ++c) {
+        if (m_fc_.per_cfg_control) {
+          if (c < static_cast<int>(evaluated_per_cfg_.size()) &&
+              evaluated_per_cfg_[c] == 0) {
+            continue;
+          }
+        } else if (m_fc_.active_per_cfg[c] == 0) {
+          continue;
+        }
+        const double fResR_c = res_cache[4 * c + 0];
+        const double fResZ_c = res_cache[4 * c + 1];
+        const double fResL_c = res_cache[4 * c + 2];
+        const double fNorm1_c = (fnorm1_per_cfg_valid && fnorm1_cache[c] > 0.0)
+                                    ? fnorm1_cache[c]
+                                    : fNorm1;
+        m_fc_.fResPrecd_per_cfg[c] = Eigen::Vector3d(fResR_c, fResZ_c, fResL_c);
+        m_fc_.fsqr1_per_cfg[c] = fResR_c * fNorm1_c;
+        m_fc_.fsqz1_per_cfg[c] = fResZ_c * fNorm1_c;
+        m_fc_.fsql1_per_cfg[c] = fResL_c * deltaS;
+      }
+      bool any_inactive = false;
+      bool any_active = false;
+      for (int c = 0; c < n_cfg; ++c) {
+        if (m_fc_.active_per_cfg[c] != 0) {
+          any_active = true;
+        } else {
+          any_inactive = true;
+        }
+      }
+      if (n_cfg > 1 && any_inactive && any_active) {
+        double max_r = 0.0;
+        double max_z = 0.0;
+        double max_l = 0.0;
+        for (int c = 0; c < n_cfg; ++c) {
+          if (m_fc_.active_per_cfg[c] == 0) {
+            continue;
+          }
+          max_r = std::max(max_r, m_fc_.fsqr1_per_cfg[c]);
+          max_z = std::max(max_z, m_fc_.fsqz1_per_cfg[c]);
+          max_l = std::max(max_l, m_fc_.fsql1_per_cfg[c]);
+        }
+        m_fc_.fsqr1 = max_r;
+        m_fc_.fsqz1 = max_z;
+        m_fc_.fsql1 = max_l;
+      }
+    }
+#endif  // VMECPP_USE_CUDA
   }
 }
 
@@ -475,6 +626,11 @@ absl::StatusOr<bool> IdealMhdModel::update(
     bool always_fix_m1_gauge) {
   ++force_evaluation_count_;
 
+#ifdef VMECPP_USE_CUDA
+  vmecpp::StagePhaseDActiveCuda(m_fc.active_per_cfg);
+  evaluated_per_cfg_ = m_fc.active_per_cfg;
+#endif  // VMECPP_USE_CUDA
+
   // An axis re-guess after a bad Jacobian can repopulate high geometry modes
   // directly, bypassing the force mask; clear them on the state each iteration.
   if (s_.mpolGeometry < s_.mpol || s_.ntorGeometry < s_.ntor) {
@@ -487,6 +643,13 @@ absl::StatusOr<bool> IdealMhdModel::update(
   // preprocess Fourier coefficients of geometry
 #ifdef VMECPP_USE_CUDA
   bool host_triplet_dead = false;
+  if (iter2 < 2 && vmecpp::GetNConfigMaxCuda() > 1) {
+    vmecpp::PrepareStagePtsXCuda(
+        r_, s_, t_, m_fc_, m_p_.scalxc, m_decomposed_x.rmncc.data(),
+        m_decomposed_x.rmnss.data(), m_decomposed_x.zmnsc.data(),
+        m_decomposed_x.zmncs.data(), m_decomposed_x.lmnsc.data(),
+        m_decomposed_x.lmncs.data());
+  }
   if (PtsXMatchesCuda(r_.nsMaxF1 - r_.nsMinF1, s_.mpol, s_.ntor)) {
     RecomposeToPhysicalCuda(
         r_, s_, signOfJacobian, m_p_.scalxc, m_decomposed_x.rmncc.data(),
@@ -498,7 +661,7 @@ absl::StatusOr<bool> IdealMhdModel::update(
   if (!host_triplet_dead) {
     if (PtsXInitializedCuda()) {
       FlushDecomposedXToHostCuda(
-          r_.nsMaxF1 - r_.nsMinF1, s_.mpol, s_.ntor, s_.lthreed,
+          /*cfg=*/0, r_.nsMaxF1 - r_.nsMinF1, s_.mpol, s_.ntor, s_.lthreed,
           m_decomposed_x.rmncc.data(), m_decomposed_x.rmnss.data(),
           m_decomposed_x.zmnsc.data(), m_decomposed_x.zmncs.data(),
           m_decomposed_x.lmnsc.data(), m_decomposed_x.lmncs.data());
@@ -559,6 +722,31 @@ absl::StatusOr<bool> IdealMhdModel::update(
   if (r_.nsMinF1 == 0) {
     GeometricOffset geometric_offset = {.r_00 = r1_e[0], .z_00 = z1_e[0]};
     m_h_.SetGeometricOffset(geometric_offset);
+  }
+  if (m_fc_.per_cfg_control) {
+    evaluated_per_cfg_ = m_fc_.active_per_cfg;
+    const std::vector<std::uint8_t> bad = vmecpp::BadJacobianPerCfgCuda(
+        static_cast<int>(evaluated_per_cfg_.size()));
+    if (!bad.empty()) {
+      bool any_bad = false;
+      bool any_evaluated = false;
+      for (std::size_t c = 0; c < evaluated_per_cfg_.size(); ++c) {
+        if (evaluated_per_cfg_[c] == 0) {
+          continue;
+        }
+        if (bad[c] != 0) {
+          evaluated_per_cfg_[c] = 0;
+          any_bad = true;
+        } else {
+          any_evaluated = true;
+        }
+      }
+      m_fc_.restart_reason = any_evaluated ? RestartReason::NO_RESTART
+                                           : RestartReason::BAD_JACOBIAN;
+      if (any_evaluated && any_bad) {
+        vmecpp::StagePhaseDActiveCuda(evaluated_per_cfg_);
+      }
+    }
   }
 #endif
 
@@ -653,7 +841,27 @@ absl::StatusOr<bool> IdealMhdModel::update(
   // NOTE: No need to return here in case of iequi != 0,
   // since we don't overwrite stuff in-place in VMEC++.
 
-  if (shouldUpdateRadialPreconditioner(iter1, iter2)) {
+  bool update_preconditioner = shouldUpdateRadialPreconditioner(iter1, iter2);
+#ifdef VMECPP_USE_CUDA
+  if (m_fc_.per_cfg_control) {
+    const int n_cfg = static_cast<int>(m_fc_.active_per_cfg.size());
+    precond_due_.assign(static_cast<std::size_t>(n_cfg), 0);
+    update_preconditioner = false;
+    for (int c = 0; c < n_cfg; ++c) {
+      if (evaluated_per_cfg_[c] != 0 &&
+          (m_fc_.iter2_per_cfg[c] - m_fc_.iter1_per_cfg[c]) %
+                  m_fc_.kPreconditionerUpdateInterval ==
+              0) {
+        precond_due_[c] = 1;
+        update_preconditioner = true;
+      }
+    }
+    if (update_preconditioner) {
+      vmecpp::StagePhaseDActiveCuda(precond_due_);
+    }
+  }
+#endif  // VMECPP_USE_CUDA
+  if (update_preconditioner) {
 #ifdef _OPENMP
 #pragma omp single nowait
 #endif  // _OPENMP
@@ -674,7 +882,7 @@ absl::StatusOr<bool> IdealMhdModel::update(
 #ifdef VMECPP_USE_CUDA
     if (PtsXInitializedCuda()) {
       FlushDecomposedXToHostCuda(
-          r_.nsMaxF1 - r_.nsMinF1, s_.mpol, s_.ntor, s_.lthreed,
+          /*cfg=*/0, r_.nsMaxF1 - r_.nsMinF1, s_.mpol, s_.ntor, s_.lthreed,
           m_decomposed_x.rmncc.data(), m_decomposed_x.rmnss.data(),
           m_decomposed_x.zmnsc.data(), m_decomposed_x.zmncs.data(),
           m_decomposed_x.lmnsc.data(), m_decomposed_x.lmncs.data());
@@ -695,6 +903,11 @@ absl::StatusOr<bool> IdealMhdModel::update(
       return true;
     }
   }  // update radial preconditioner?
+#ifdef VMECPP_USE_CUDA
+  if (m_fc_.per_cfg_control && update_preconditioner) {
+    vmecpp::StagePhaseDActiveCuda(evaluated_per_cfg_);
+  }
+#endif  // VMECPP_USE_CUDA
 
   // virtual checkpoint, if maximum_iterations not integer multiple of
   // kPreconditionerUpdateInterval
@@ -760,17 +973,196 @@ absl::StatusOr<bool> IdealMhdModel::update(
       // IF INITIALLY ON, MUST TURN OFF rcon0, zcon0 SLOWLY
 #ifdef VMECPP_USE_CUDA
       ScaleRZCon0Cuda(0.9);
-      FlushVacuumHostDataCuda(r_, s_, r1_e, r1_o, z1_e, totalPressure,
-                              m_p_.presH, m_p_.bucoH, m_p_.bvcoH);
-      if (r_.nsMinH == 0) {
-        m_h_.rBtor0 = 1.5 * m_p_.bvcoH[0] - 0.5 * m_p_.bvcoH[1];
+      const int n_vac_cfg =
+          fb_per_cfg_.empty() ? 1 : static_cast<int>(fb_per_cfg_.size());
+      if (static_cast<int>(delbsq_per_cfg_.size()) != n_vac_cfg) {
+        delbsq_per_cfg_.assign(static_cast<std::size_t>(n_vac_cfg), 0.0);
       }
-      if (r_.nsMaxH == m_fc_.ns - 1) {
-        m_h_.rBtor = 1.5 * m_p_.bvcoH[r_.nsMaxH - 1 - r_.nsMinH] -
-                     0.5 * m_p_.bvcoH[r_.nsMaxH - 2 - r_.nsMinH];
-        m_h_.cTor = (1.5 * m_p_.bucoH[r_.nsMaxH - 1 - r_.nsMinH] -
-                     0.5 * m_p_.bucoH[r_.nsMaxH - 2 - r_.nsMinH]) *
-                    signOfJacobian * 2.0 * std::numbers::pi;
+      m_h_.vacuum_status = absl::OkStatus();
+      for (int vac_cfg = 0; vac_cfg < n_vac_cfg; ++vac_cfg) {
+        if (n_vac_cfg > 1) {
+          const bool vac_active =
+              m_fc_.per_cfg_control
+                  ? (vac_cfg < static_cast<int>(evaluated_per_cfg_.size()) &&
+                     evaluated_per_cfg_[vac_cfg] != 0)
+                  : (vac_cfg < static_cast<int>(m_fc_.active_per_cfg.size()) &&
+                     m_fc_.active_per_cfg[vac_cfg] != 0);
+          if (!vac_active) {
+            continue;
+          }
+        }
+        FreeBoundaryBase* fb_cfg = fb_per_cfg_.empty()
+                                       ? (*m_fb_vac_)[r_.get_thread_id()].get()
+                                       : fb_per_cfg_[vac_cfg];
+        HandoverStorage& h_cfg =
+            (h_per_cfg_.empty() ||
+             vac_cfg >= static_cast<int>(h_per_cfg_.size()) ||
+             h_per_cfg_[vac_cfg] == nullptr)
+                ? m_h_
+                : *h_per_cfg_[vac_cfg];
+        FlushVacuumHostDataCuda(vac_cfg, r_, s_, r1_e, r1_o, z1_e,
+                                totalPressure, m_p_.presH, m_p_.bucoH,
+                                m_p_.bvcoH);
+        if (n_vac_cfg > 1) {
+          FlushDecomposedXToHostCuda(
+              vac_cfg, r_.nsMaxF1 - r_.nsMinF1, s_.mpol, s_.ntor, s_.lthreed,
+              m_decomposed_x.rmncc.data(), m_decomposed_x.rmnss.data(),
+              m_decomposed_x.zmnsc.data(), m_decomposed_x.zmncs.data(),
+              m_decomposed_x.lmnsc.data(), m_decomposed_x.lmncs.data());
+          m_decomposed_x.decomposeInto(m_physical_x, m_p_.scalxc);
+          m_physical_x.m1Constraint(1.0, signOfJacobian);
+          m_physical_x.extrapolateTowardsAxis();
+        }
+        if (r_.nsMinH == 0) {
+          h_cfg.rBtor0 = 1.5 * m_p_.bvcoH[0] - 0.5 * m_p_.bvcoH[1];
+        }
+        if (r_.nsMaxH == m_fc_.ns - 1) {
+          h_cfg.rBtor = 1.5 * m_p_.bvcoH[r_.nsMaxH - 1 - r_.nsMinH] -
+                        0.5 * m_p_.bvcoH[r_.nsMaxH - 2 - r_.nsMinH];
+          h_cfg.cTor = (1.5 * m_p_.bucoH[r_.nsMaxH - 1 - r_.nsMinH] -
+                        0.5 * m_p_.bucoH[r_.nsMaxH - 2 - r_.nsMinH]) *
+                       signOfJacobian * 2.0 * std::numbers::pi;
+        }
+        if (r_.nsMaxF1 == m_fc_.ns) {
+          HandOverBoundaryGeometry(
+              h_cfg, m_physical_x, s_,
+              /*offset=*/(r_.nsMaxF1 - 1 - r_.nsMinF1) * s_.mnsize);
+        }
+        if (r_.nsMinF == 0) {
+          HandOverMagneticAxis(h_cfg, r1_e, z1_e, s_);
+        }
+
+        h_cfg.vacuum_status = absl::OkStatus();
+        const double netToroidalCurrent = h_cfg.cTor / MU_0;
+        const absl::StatusOr<bool> rc = fb_cfg->update(
+            h_cfg.rCC_LCFS, h_cfg.rSS_LCFS, h_cfg.rSC_LCFS, h_cfg.rCS_LCFS,
+            h_cfg.zSC_LCFS, h_cfg.zCS_LCFS, h_cfg.zCC_LCFS, h_cfg.zSS_LCFS,
+            signOfJacobian, h_cfg.rAxis, h_cfg.zAxis, &(h_cfg.bSubUVac),
+            &(h_cfg.bSubVVac), netToroidalCurrent, ivacskip, checkpoint,
+            iter2 >= iterations_before_checkpointing);
+        if (!rc.ok()) {
+          h_cfg.vacuum_status = rc.status();
+          if (m_h_.vacuum_status.ok()) {
+            m_h_.vacuum_status = rc.status();
+          }
+          if (verbose) {
+            std::cout << "WARNING: " << rc.status().message() << "\n";
+          }
+        } else if (*rc) {
+          return true;
+        }
+
+        if (h_cfg.rBtor * h_cfg.bSubVVac < 0.0) {
+          return absl::FailedPreconditionError(
+              "IdealMHDModel::update: rbtor and bsubvvac must have the same "
+              "sign - maybe flip the sign of phiedge or the sign of the coil "
+              "currents");
+        } else if (std::fabs((h_cfg.cTor - h_cfg.bSubUVac) / h_cfg.rBtor) >
+                   0.01) {
+          return absl::FailedPreconditionError(
+              "IdealMHDModel::update: VAC-VMEC I_TOR MISMATCH : BOUNDARY MAY "
+              "ENCLOSE EXT. COIL");
+        }
+
+        if (r_.nsMaxF1 == m_fc_.ns) {
+          for (int kl = 0; kl < s_.nZnT; ++kl) {
+            insideTotalPressure[kl] =
+                1.5 *
+                    totalPressure[(r_.nsMaxH - 1 - r_.nsMinH) * s_.nZnT + kl] -
+                0.5 * totalPressure[(r_.nsMaxH - 2 - r_.nsMinH) * s_.nZnT + kl];
+            const int k = kl / s_.nThetaEff;
+            const int l = kl % s_.nThetaEff;
+            const int idx_lk = l * s_.nZeta + k;
+            const double outsideEdgePressure =
+                h_cfg.vacuum_magnetic_pressure[idx_lk];
+            const int idx_kl = (r_.nsMaxF1 - 1 - r_.nsMinF1) * s_.nZnT + kl;
+            rBSq[kl] = outsideEdgePressure * (r1_e[idx_kl] + r1_o[idx_kl]) /
+                       m_fc_.deltaS;
+            delBSq[kl] =
+                std::fabs(outsideEdgePressure - insideTotalPressure[kl]);
+            h_cfg.edge_total_pressure[kl] = insideTotalPressure[kl];
+          }
+          if (m_vacuum_pressure_state_ == VacuumPressureState::kInitializing ||
+              m_vacuum_pressure_state_ == VacuumPressureState::kInitialized) {
+            for (int kl = 0; kl < s_.nZnT; ++kl) {
+              h_cfg.initial_plasma_pressure_at_boundary[kl] =
+                  totalPressure[(r_.nsMaxH - 1 - r_.nsMinH) * s_.nZnT + kl];
+              h_cfg.initial_vacuum_pressure_at_boundary[kl] =
+                  h_cfg.vacuum_magnetic_pressure[kl];
+            }
+          }
+          StageRbsqCuda(vac_cfg, rBSq);
+        }
+      }
+
+      if (n_vac_cfg > 1) {
+        FlushDecomposedXToHostCuda(
+            /*cfg=*/0, r_.nsMaxF1 - r_.nsMinF1, s_.mpol, s_.ntor, s_.lthreed,
+            m_decomposed_x.rmncc.data(), m_decomposed_x.rmnss.data(),
+            m_decomposed_x.zmnsc.data(), m_decomposed_x.zmncs.data(),
+            m_decomposed_x.lmnsc.data(), m_decomposed_x.lmncs.data());
+        m_decomposed_x.decomposeInto(m_physical_x, m_p_.scalxc);
+        m_physical_x.m1Constraint(1.0, signOfJacobian);
+        m_physical_x.extrapolateTowardsAxis();
+      }
+
+      if (m_vacuum_pressure_state_ == VacuumPressureState::kInitializing) {
+        m_vacuum_pressure_state_ = VacuumPressureState::kInitialized;
+        if (verbose) {
+          const double fac = 1.0e-6 / MU_0;
+          std::cout << "\n";
+          std::cout << absl::StrFormat(
+              "2*pi * a * -BPOL(vac) = %10.2e MA       R * BTOR(vacuum) = "
+              "%10.2e\n",
+              m_h_.bSubUVac * fac, m_h_.bSubVVac);
+          std::cout << absl::StrFormat(
+              "     TOROIDAL CURRENT = %10.2e MA       R * BTOR(plasma) = "
+              "%10.2e\n",
+              m_h_.cTor * fac, m_h_.rBtor);
+        }
+      }
+
+      if (r_.nsMaxF1 == m_fc_.ns &&
+          m_vacuum_pressure_state_ >= VacuumPressureState::kActive) {
+        for (int vac_cfg = 0; vac_cfg < n_vac_cfg; ++vac_cfg) {
+          if (n_vac_cfg > 1) {
+            const bool vac_active =
+                m_fc_.per_cfg_control
+                    ? (vac_cfg < static_cast<int>(evaluated_per_cfg_.size()) &&
+                       evaluated_per_cfg_[vac_cfg] != 0)
+                    : (vac_cfg <
+                           static_cast<int>(m_fc_.active_per_cfg.size()) &&
+                       m_fc_.active_per_cfg[vac_cfg] != 0);
+            if (!vac_active) {
+              continue;
+            }
+          }
+          const HandoverStorage& h_cfg =
+              (h_per_cfg_.empty() ||
+               vac_cfg >= static_cast<int>(h_per_cfg_.size()) ||
+               h_per_cfg_[vac_cfg] == nullptr)
+                  ? m_h_
+                  : *h_per_cfg_[vac_cfg];
+          double avg = 0.0;
+          double norm = 0.0;
+          for (int kl = 0; kl < s_.nZnT; ++kl) {
+            const int k = kl / s_.nThetaEff;
+            const int l = kl % s_.nThetaEff;
+            const double out_p =
+                h_cfg.vacuum_magnetic_pressure[l * s_.nZeta + k];
+            const double in_p = h_cfg.edge_total_pressure[kl];
+            avg += std::fabs(out_p - in_p) * s_.wInt[l];
+            norm += in_p * s_.wInt[l];
+          }
+          delbsq_per_cfg_[vac_cfg] = (norm != 0.0) ? (avg / norm) : 0.0;
+        }
+      }
+
+      if (m_vacuum_pressure_state_ == VacuumPressureState::kInitialized) {
+        m_fc_.restart_reason = RestartReason::BAD_JACOBIAN;
+        m_need_restart = true;
+      } else {
+        m_need_restart = false;
       }
 #else
       for (int jF = r_.nsMinF; jF < r_.nsMaxF; ++jF) {
@@ -782,7 +1174,6 @@ absl::StatusOr<bool> IdealMhdModel::update(
           zCon0[idx_kl] *= 0.9;
         }  // kl
       }  // j
-#endif
 
       if (r_.nsMaxF1 == m_fc_.ns) {
         // can only get this from thread that has the LCFS !!!
@@ -957,10 +1348,8 @@ absl::StatusOr<bool> IdealMhdModel::update(
                 m_h_.vacuum_magnetic_pressure[kl];
           }  // kl
         }
-#ifdef VMECPP_USE_CUDA
-        StageRbsqCuda(rBSq);
-#endif
       }
+#endif  // VMECPP_USE_CUDA
 
       if (checkpoint == VmecCheckpoint::RBSQ &&
           iter2 >= iterations_before_checkpointing) {
@@ -1063,13 +1452,29 @@ absl::StatusOr<bool> IdealMhdModel::update(
   Eigen::Vector3d localFResInvar;
   localFResInvar.setZero();
 #ifdef VMECPP_USE_CUDA
+  if (m_fc_.per_cfg_control) {
+    const int n_cfg = static_cast<int>(m_fc_.active_per_cfg.size());
+    edge_per_cfg_.assign(static_cast<std::size_t>(n_cfg), 0);
+    for (int c = 0; c < n_cfg; ++c) {
+      const bool almost_converged_c =
+          (m_fc_.fsqr_per_cfg[c] + m_fc_.fsqz_per_cfg[c]) < 1.0e-6;
+      edge_per_cfg_[c] = static_cast<std::uint8_t>(
+          (m_fc_.iter2_per_cfg[c] - m_fc_.iter1_per_cfg[c]) < 50 &&
+          (almost_converged_c || hot_restart));
+    }
+  }
   double localLcfsForce = 0.0;
   ResidualsCuda(r_, s_, m_fc_, includeEdgeRZForces, localFResInvar[0],
                 localFResInvar[1], localFResInvar[2], /*is_precd=*/false,
-                &localLcfsForce);
+                &localLcfsForce,
+                m_fc_.per_cfg_control ? &edge_per_cfg_ : nullptr);
   evalFResInvar(localFResInvar);
   if (m_fc_.lfreeb) {
     m_fc_.lcfs_force = localLcfsForce * m_h_.fNormRZ * 0.25;
+    if (!m_fc_.lcfs_force_per_cfg.empty() && m_fc_.active_per_cfg[0] != 0 &&
+        (!m_fc_.per_cfg_control || evaluated_per_cfg_[0] != 0)) {
+      m_fc_.lcfs_force = m_fc_.lcfs_force_per_cfg[0];
+    }
   }
 #else
   m_decomposed_f.residuals(localFResInvar, includeEdgeRZForces);
@@ -2198,6 +2603,28 @@ void IdealMhdModel::computeForceNorms(const FourierGeometry& decomposed_x) {
   ComputeForceNormsCuda(r_, s_, m_fc_, m_h_.magneticEnergy, m_h_.thermalEnergy,
                         m_h_.plasmaVolume, constants_.lamscale, forceNorm1_host,
                         m_h_.fNormRZ, m_h_.fNormL, m_h_.fNorm1);
+  const auto& fnorm_cache = vmecpp::GetFnormScalarsPerCfgCache();
+  const auto& pres_cache = vmecpp::GetPressureScalarsPerCfgCache();
+  const auto& vol_cache = vmecpp::GetPlasmaVolumePerCfgCache();
+  const int n_cfg = static_cast<int>(m_fc_.active_per_cfg.size());
+  if (n_cfg > 1 && static_cast<int>(fnorm_cache.size()) == 2 * n_cfg &&
+      static_cast<int>(pres_cache.size()) == 3 * n_cfg &&
+      static_cast<int>(vol_cache.size()) == n_cfg) {
+    fnorm_rz_per_cfg_.resize(static_cast<std::size_t>(n_cfg), 0.0);
+    for (int c = 0; c < n_cfg; ++c) {
+      const bool updates = m_fc_.per_cfg_control
+                               ? (c < static_cast<int>(precond_due_.size()) &&
+                                  precond_due_[c] != 0)
+                               : (m_fc_.active_per_cfg[c] != 0);
+      if (!updates) {
+        continue;
+      }
+      const double energy_density =
+          std::max(pres_cache[3 * c + 1], pres_cache[3 * c + 0]) / vol_cache[c];
+      fnorm_rz_per_cfg_[c] =
+          1.0 / (fnorm_cache[2 * c + 0] * energy_density * energy_density);
+    }
+  }
   return;
 #endif  // VMECPP_USE_CUDA
   // r2 in Fortran VMEC
@@ -4527,10 +4954,9 @@ void IdealMhdModel::applyLambdaPreconditioner(FourierForces& m_decomposed_f) {
 #ifdef VMECPP_USE_CUDA
   if (!s_.lasym) {
     (void)m_decomposed_f;
-    const double step_scale = lambda_preconditioner_scale_ /
-                              (constants_.lamscale * constants_.lamscale);
     ApplyLambdaPreconditionerCuda(
-        r_, s_, lambda_precondition_checkerboard_terms_, step_scale);
+        r_, s_, lambda_precondition_checkerboard_terms_,
+        lambda_preconditioner_scale_, constants_.lamscale);
     return;
   }
 #endif
@@ -4647,9 +5073,19 @@ double IdealMhdModel::get_delbsq() const {
 int IdealMhdModel::get_ivacskip() const { return ivacskip; }
 
 #ifdef VMECPP_USE_CUDA
-void IdealMhdModel::FlushForOutputCuda() {
-  FlushForOutputQuantitiesCuda(
-      r_, s_, m_fc_, gsqrt.data(), guu.data(), guv.data(), gvv.data(),
+double IdealMhdModel::get_delbsq_per_cfg(int cfg) const {
+  if (!m_fc_.lfreeb ||
+      m_vacuum_pressure_state_ < VacuumPressureState::kActive || cfg < 0 ||
+      cfg >= static_cast<int>(delbsq_per_cfg_.size())) {
+    return 0.0;
+  }
+  return delbsq_per_cfg_[cfg];
+}
+
+void IdealMhdModel::FlushConfigForOutputCuda(int cfg,
+                                             HandoverStorage& m_h_out) {
+  FlushConfigForOutputQuantitiesCuda(
+      cfg, r_, s_, m_fc_, gsqrt.data(), guu.data(), guv.data(), gvv.data(),
       bsubu.data(), bsubv.data(), bsupu.data(), bsupv.data(),
       totalPressure.data(), r12.data(), ru12.data(), zu12.data(), rs.data(),
       zs.data(), r1_e.data(), r1_o.data(), z1_e.data(), z1_o.data(),
@@ -4662,15 +5098,29 @@ void IdealMhdModel::FlushForOutputCuda() {
       m_p_.iotaF.data());
 
   if (r_.nsMinH == 0) {
-    m_h_.rBtor0 = 1.5 * m_p_.bvcoH[0] - 0.5 * m_p_.bvcoH[1];
+    m_h_out.rBtor0 = 1.5 * m_p_.bvcoH[0] - 0.5 * m_p_.bvcoH[1];
   }
   if (r_.nsMaxH == m_fc_.ns - 1) {
-    m_h_.rBtor = 1.5 * m_p_.bvcoH[r_.nsMaxH - 1 - r_.nsMinH] -
-                 0.5 * m_p_.bvcoH[r_.nsMaxH - 2 - r_.nsMinH];
-    m_h_.cTor = (1.5 * m_p_.bucoH[r_.nsMaxH - 1 - r_.nsMinH] -
-                 0.5 * m_p_.bucoH[r_.nsMaxH - 2 - r_.nsMinH]) *
-                signOfJacobian * 2.0 * std::numbers::pi;
+    m_h_out.rBtor = 1.5 * m_p_.bvcoH[r_.nsMaxH - 1 - r_.nsMinH] -
+                    0.5 * m_p_.bvcoH[r_.nsMaxH - 2 - r_.nsMinH];
+    m_h_out.cTor = (1.5 * m_p_.bucoH[r_.nsMaxH - 1 - r_.nsMinH] -
+                    0.5 * m_p_.bucoH[r_.nsMaxH - 2 - r_.nsMinH]) *
+                   signOfJacobian * 2.0 * std::numbers::pi;
   }
+  if (r_.nsMaxF1 == m_fc_.ns) {
+    const int outer_index = (m_fc_.ns - 1 - r_.nsMinF1) * s_.nZnT;
+    const int inner_index =
+        (m_fc_.ns - 1 - r_.nsMinF1) * s_.nZnT + (s_.nThetaReduced - 1);
+    m_h_out.SetRadialExtent({.r_outer = r1_e[outer_index] + r1_o[outer_index],
+                             .r_inner = r1_e[inner_index] + r1_o[inner_index]});
+  }
+  if (r_.nsMinF1 == 0) {
+    m_h_out.SetGeometricOffset({.r_00 = r1_e[0], .z_00 = z1_e[0]});
+  }
+}
+
+void IdealMhdModel::FlushForOutputCuda() {
+  FlushConfigForOutputCuda(/*cfg=*/0, m_h_);
 }
 #endif  // VMECPP_USE_CUDA
 

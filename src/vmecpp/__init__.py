@@ -3150,6 +3150,15 @@ class SolverState:
         )
 
 
+def _vmec_output_from_cpp(
+    input: VmecInput, cpp_output_quantities: _vmecpp.OutputQuantities
+) -> VmecOutput:
+    wout = VmecWOut._from_cpp_wout(cpp_output_quantities.wout)
+    return VmecOutput(
+        input=input, wout=wout, **_output_tables_from_cpp(cpp_output_quantities)
+    )
+
+
 def run(
     input: VmecInput,
     magnetic_field: MagneticFieldResponseTable | MagneticFieldFunction | None = None,
@@ -3323,10 +3332,39 @@ def run(
         )
         raise TypeError(msg)
 
-    wout = VmecWOut._from_cpp_wout(cpp_output_quantities.wout)
-    return VmecOutput(
-        input=input, wout=wout, **_output_tables_from_cpp(cpp_output_quantities)
+    return _vmec_output_from_cpp(input, cpp_output_quantities)
+
+
+def run_batch(
+    inputs: list[VmecInput],
+    *,
+    distinct: bool = True,
+    verbose: bool | int | OutputMode = OutputMode.SILENT,
+) -> list[VmecOutput]:
+    """Solve several equilibria of a shared shape in one CUDA-resident batched run.
+
+    Requires a CUDA-enabled build (``-DVMECPP_USE_CUDA=ON``) and an NVIDIA GPU. All
+    inputs must share ``mpol``, ``ntor``, ``nfp``, ``lasym``, and ``ns_array[0]``.
+    Per-configuration boundary, magnetic axis, ``phiedge``, and plasma profiles are
+    staged independently; solver convergence controls (``ns_array``, ``ftol_array``,
+    ``niter_array``) are taken from the first input.
+    """
+    validated = [VmecInput.model_validate(i) for i in inputs]
+    if not validated:
+        msg = "run_batch requires at least one input"
+        raise ValueError(msg)
+
+    _verbose = _output_mode(verbose)
+    cpp_indatas = [i._to_cpp_vmecindata() for i in validated]
+    cpp_outputs = _vmecpp.run_batched_gpu(
+        cpp_indatas,
+        verbose=_verbose.value,
+        distinct=distinct,
     )
+    return [
+        _vmec_output_from_cpp(inp, oq)
+        for inp, oq in zip(validated, cpp_outputs, strict=False)
+    ]
 
 
 def has_exact_force_jacobian() -> bool:
@@ -3514,6 +3552,7 @@ populate_raw_profile = set_profile
 __all__ = [  # noqa: RUF022
     "HotRestartMismatchError",
     "run",
+    "run_batch",
     "interpolate_solution",
     "rescale",
     "VmecInput",
