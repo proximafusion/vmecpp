@@ -43,6 +43,10 @@ def _load_free_boundary_input(name: str) -> vmecpp.VmecInput:
     vmec_input = vmecpp.VmecInput.from_file(DATA_DIR / f"{name}.json")
     if vmec_input.mgrid_file:
         mgrid_path = DATA_DIR / Path(vmec_input.mgrid_file).name
+        if mgrid_path.read_bytes().startswith(
+            b"version https://git-lfs.github.com/spec/v1"
+        ):
+            pytest.skip(f"Git LFS file {mgrid_path.name} is not checked out")
         vmec_input = vmec_input.model_copy(update={"mgrid_file": str(mgrid_path)})
     return vmec_input
 
@@ -71,8 +75,17 @@ def test_cuda_nestor_disable_env_toggle(monkeypatch: pytest.MonkeyPatch) -> None
     """Setting VMECPP_DISABLE_CUDA_NESTOR=1 forces CPU NESTOR cleanly."""
     monkeypatch.setenv("VMECPP_DISABLE_CUDA_NESTOR", "1")
     assert not _cuda_nestor_available()
-    vmec_input = _load_free_boundary_input("cth_like_free_bdy")
-    out = vmecpp.run(vmec_input, max_threads=1, verbose=False)
+    makegrid_params = vmecpp.MakegridParameters.from_file(
+        DATA_DIR / "makegrid_parameters_cth_like.json"
+    )
+    makegrid_params.number_of_r_grid_points = 31
+    makegrid_params.number_of_phi_grid_points = 36
+    makegrid_params.number_of_z_grid_points = 20
+    response = vmecpp.MagneticFieldResponseTable.from_coils_file(
+        DATA_DIR / "coils.cth_like", makegrid_params
+    )
+    vmec_input = vmecpp.VmecInput.from_file(DATA_DIR / "cth_like_free_bdy.json")
+    out = vmecpp.run(vmec_input, response, max_threads=1, verbose=False)
     assert out.wout.wb > 0.0
     assert out.wout.volume_p > 0.0
 
