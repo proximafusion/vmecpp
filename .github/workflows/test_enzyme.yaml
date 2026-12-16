@@ -97,14 +97,16 @@ jobs:
             -DVMECPP_ENABLE_ENZYME=ON
             -DVMECPP_ENZYME_PLUGIN=${{ env.ENZYME_PLUGIN }}
         run: |
-          uv sync --reinstall-package vmecpp
-          uv run --with pytest pytest -q \
+          uv sync --extra test --reinstall-package vmecpp
+          uv run --no-sync pytest -q \
             tests/test_hessian.py \
-            tests/test_external_optimizers.py
+            tests/test_external_optimizers.py \
+            tests/test_joint_free_boundary.py \
+            tests/test_joint_free_boundary_coils.py
 
       - name: Run exact-HVP benchmark
         run: |
-          uv run python benchmarks/benchmark_exact_hvp.py | tee exact_hvp_benchmark.txt
+          uv run --no-sync python benchmarks/benchmark_exact_hvp.py | tee exact_hvp_benchmark.txt
           {
             echo "### Exact-HVP benchmark"
             echo '```text'

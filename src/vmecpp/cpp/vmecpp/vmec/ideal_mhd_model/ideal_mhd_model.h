@@ -309,6 +309,14 @@ class IdealMhdModel {
   void decomposeForceTangent(FourierForces& m_physical_f,
                              FourierForces& m_decomposed, bool fix_m1_gauge);
 
+  // Decomposed vacuum boundary force contribution from NESTOR alone at the
+  // current state, matching the rBSq term assembleTotalForces adds on the LCFS.
+  absl::Status evaluateVacuumForce(FourierGeometry& m_decomposed_x,
+                                   FourierGeometry& m_physical_x,
+                                   FourierForces& m_physical_f,
+                                   FourierForces& m_decomposed_f,
+                                   bool fix_m1_gauge);
+
   // Transposes of the spectral transforms, for the transposed exact Hessian.
   // dft_ForcesToFourierTranspose: (forcesToFourier)^T, decomposed-force coeff
   // cotangent -> real-space force-density member cotangents (armn_e ..
