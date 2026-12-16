@@ -304,6 +304,9 @@ class Vmec {
                        HandoverStorage& m_h_) const;
 
   int get_ivac() const { return static_cast<int>(vacuum_pressure_state_); }
+  void set_vacuum_pressure_state(VacuumPressureState state) {
+    vacuum_pressure_state_ = state;
+  }
   int get_num_eqsolve_retries() const { return num_eqsolve_retries_; }
   VmecStatus get_status() const { return status_; }
   int get_iter1() const { return iter1_; }
