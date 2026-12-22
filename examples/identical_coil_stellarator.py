@@ -20,73 +20,75 @@ NFP = 3
 # in m from the centre. U_COS, U_SIN, V_COS, V_SIN, W_COS and W_SIN hold the Fourier
 # coefficients of u, v and w for m = 1..5.
 U_COS = (
-    1.165305781,
-    -0.087406486,
-    0.049068366,
-    0.019597151,
-    -0.038377138,
+    1.259617844,
+    -0.106130977,
+    0.041515182,
+    0.032307010,
+    -0.051234275,
 )
 U_SIN = (
-    0.016466062,
-    0.042180742,
-    0.010373644,
-    0.009470931,
-    -0.000605408,
+    0.008300186,
+    0.052222642,
+    -0.000907778,
+    0.005890092,
+    0.002566057,
 )
 V_COS = (
-    0.498402956,
-    0.275741345,
-    0.036652366,
-    -0.000726597,
-    -0.034134381,
+    0.554544003,
+    0.290976284,
+    0.048200135,
+    0.014557550,
+    -0.016544194,
 )
 V_SIN = (
-    1.279427680,
-    0.086689403,
-    0.025213287,
-    -0.001823671,
-    0.009882846,
+    1.436860298,
+    0.084884586,
+    0.049272896,
+    0.004006464,
+    0.008854046,
 )
 W_COS = (
-    -0.775736439,
-    -0.166511588,
-    -0.111662948,
-    0.023232869,
-    -0.030049857,
+    -0.837172498,
+    -0.163981956,
+    -0.129053571,
+    0.024205565,
+    -0.031732861,
 )
 W_SIN = (
-    -0.200046109,
-    0.313656947,
-    0.023504163,
-    0.017196426,
-    -0.025412355,
+    -0.225102072,
+    0.338318458,
+    -0.005002672,
+    0.041224813,
+    -0.016310843,
 )
-CURRENT = 1.0e6  # coil current magnitude in A
+CURRENT = 1.0e6  # mean magnitude of the coil currents in A
+# Currents of the 4 coils in the first half of a field period over the mean.
+RATIOS = np.array([1.004867120, 1.003869604, 1.004978747, 0.986284529])
 # Centres in m of the 4 coils in the first half of a field period.
 CENTRES = np.array(
     [
-        [4.445667570179, 0.349619097417, 0.382352588347],
-        [4.012654911067, 1.346302758042, 0.680067018780],
-        [3.289908366668, 2.067555047617, 0.695914676598],
-        [2.190853529218, 2.607806498832, 0.105033753707],
+        [4.921469865508, 0.406635713049, 0.442722692271],
+        [4.423081652373, 1.507953232245, 0.759078163380],
+        [3.638557294774, 2.258985782985, 0.799425120847],
+        [2.424778403371, 2.900429791929, 0.111849840047],
     ]
 )
 # Unit normals of the same coils.
 NORMALS = np.array(
     [
-        [-0.245785620724, 0.540603870595, 0.804572485077],
-        [-0.835690708688, 0.363674381970, 0.411536126374],
-        [-0.990929118961, 0.125273336183, -0.048642290621],
-        [-0.955166262378, -0.036239279206, -0.293843709917],
+        [-0.267900552140, 0.548054192008, 0.792379894234],
+        [-0.840110639016, 0.371100515435, 0.395598940413],
+        [-0.991494237272, 0.124802295960, -0.036926472613],
+        [-0.960078844011, -0.041162887997, -0.276684350720],
     ]
 )
 # Unit vectors in the planes of the same coils along which t = 0.
 AXES = np.array(
     [
-        [0.584007738602, 0.745060531096, -0.322210748200],
-        [0.361332043138, 0.928399270941, -0.086683033622],
-        [0.121511153654, 0.989839939494, 0.073837210945],
-        [-0.124028785623, 0.950173777921, 0.285983657031],
+        [0.599315176956, 0.738749741297, -0.308334458670],
+        [0.364102556135, 0.926416440720, -0.095822267665],
+        [0.121775877012, 0.989704015419, 0.075210355944],
+        [-0.125769175491, 0.947021175548, 0.295521585608],
     ]
 )
 PRESSURES = (8000.0, 16000.0, 24000.0)  # p_0 in Pa of the profile p_0 (1 - s)
@@ -113,7 +115,7 @@ class Interior:
 
 
 DESIGN = Interior(
-    nfp=NFP, axis=(4.36, 4.48), planes=48, offset=0.132236, mpol=12, ntor=20
+    nfp=NFP, axis=(4.83, 4.95), planes=48, offset=0.149613, mpol=12, ntor=20
 )
 # W7-X in the standard configuration. Its boundary lies inside the 5/5 islands.
 W7X = Interior(nfp=5, axis=(5.90, 6.00), planes=48, offset=0.22, mpol=12, ntor=12)
@@ -156,9 +158,7 @@ def coils():
     centres = np.concatenate([CENTRES, flip * CENTRES])
     normals = np.concatenate([NORMALS, flip * NORMALS])
     axes = np.concatenate([AXES, flip * AXES])
-    currents = np.concatenate(
-        [np.full(len(CENTRES), CURRENT), np.full(len(CENTRES), -CURRENT)]
-    )
+    currents = np.concatenate([CURRENT * RATIOS, -CURRENT * RATIOS])
     out = []
     for k in range(NFP):
         cos, sin = np.cos(2.0 * np.pi * k / NFP), np.sin(2.0 * np.pi * k / NFP)
@@ -639,7 +639,7 @@ def main():
         f"{len(every)} coils of semi-axes {U_COS[0]:.3f} m and {V_SIN[0]:.3f} m: "
         "magnetic axis through R = "
         f"{k['r_axis']:.5f} m on the midplane of phi = 0 with iota "
-        f"{k['iota_axis']:.4f} on it, boundary traced from 13.2236 cm outboard "
+        f"{k['iota_axis']:.4f} on it, boundary traced from 14.9613 cm outboard "
         f"of it with iota {abs(k['iota_surface']):.4f}, fitted within "
         f"{k['misfit']:.1e} m"
     )
