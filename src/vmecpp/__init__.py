@@ -3342,6 +3342,15 @@ def has_exact_force_jacobian() -> bool:
     return bool(_vmecpp.VMECPP_ENABLE_ENZYME)
 
 
+def has_cuda() -> bool:
+    """Returns true if this build runs the iteration body on an NVIDIA GPU.
+
+    This is a static build feature (`-DVMECPP_USE_CUDA=ON`). A CUDA build rejects
+    non-stellarator-symmetric (`lasym`) and `lforbal` inputs with an error.
+    """
+    return bool(_vmecpp.VMECPP_USE_CUDA)
+
+
 def is_vmec2000_input(input_file: Path) -> bool:
     """Returns true if the input file looks like a Fortran VMEC/VMEC2000 INDATA file."""
     # we peek at the first few non-blank, non-comment lines in the file:
@@ -3527,4 +3536,5 @@ __all__ = [  # noqa: RUF022
     "SolverState",
     "HalfGridFields",
     "has_exact_force_jacobian",
+    "has_cuda",
 ]

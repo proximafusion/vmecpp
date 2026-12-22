@@ -287,6 +287,12 @@ class VmecModel {
   static std::unique_ptr<VmecModel> Create(
       const VmecINDATA &indata, int ns,
       const std::optional<vmecpp::HotRestartState> &initial_state) {
+#ifdef VMECPP_USE_CUDA
+    throw std::runtime_error(
+        "VmecModel drives the host iteration and is not available in the "
+        "CUDA build (VMECPP_USE_CUDA); use vmecpp.run, or build without "
+        "VMECPP_USE_CUDA for the iteration API");
+#endif  // VMECPP_USE_CUDA
     auto vmec_or = vmecpp::Vmec::FromIndata(
         indata, /*magnetic_response_table=*/nullptr, /*max_threads=*/1,
         vmecpp::OutputMode::kSilent);
@@ -1335,6 +1341,12 @@ PYBIND11_MODULE(_vmecpp, m) {
   m.attr("VMECPP_ENABLE_ENZYME") = false;
 #endif
 
+#ifdef VMECPP_USE_CUDA
+  m.attr("VMECPP_USE_CUDA") = true;
+#else
+  m.attr("VMECPP_USE_CUDA") = false;
+#endif
+
   // C++ stdout and stderr cannot easily be captured or redirected from Python.
   // This adds a Python context manager that can be used to redirect them like
   // this:
@@ -2361,4 +2373,7 @@ PYBIND11_MODULE(_vmecpp, m) {
         py::arg("group_indices"), py::arg("row_offsets"), py::arg("row_gather"),
         py::arg("row_targets"), py::arg("blocks_flat"), py::arg("exact"),
         py::arg("eps_rel"));
+
+  m.def("_release_cuda_workspace", &vmecpp::ReleaseCudaThreadWorkspace,
+        py::call_guard<py::gil_scoped_release>());
 }  // NOLINT(readability/fn_size)
