@@ -239,6 +239,59 @@ def test_asymmetric_surface_grid_matches_the_point_evaluation(asymmetric) -> Non
         )
 
 
+def test_asymmetric_geometry_derivatives_match_finite_differences(asymmetric) -> None:
+    """Geometry JVP and VJP of ``quasisymmetry_residuals`` against finite
+    differences."""
+    solved, _ = asymmetric
+    rng = np.random.default_rng(7)
+    leaves, treedef = jax.tree_util.tree_flatten(solved)
+    tangent = jax.tree_util.tree_unflatten(
+        treedef,
+        [jnp.asarray(rng.standard_normal(leaf.shape)) for leaf in leaves],
+    )
+
+    def evaluate_residuals(geom):
+        return qs.quasisymmetry_residuals(
+            geom,
+            [0.3, 0.7],
+            helicity_m=1,
+            helicity_n=1,
+            ntheta=12,
+            nphi=12,
+        )
+
+    primal, jvp_tangent = jax.jvp(evaluate_residuals, (solved,), (tangent,))
+    step = 2.0e-6
+
+    def shifted_residuals(scale: float):
+        perturbed = jax.tree_util.tree_map(
+            lambda x, dx: x + (scale * step) * dx, solved, tangent
+        )
+        return evaluate_residuals(perturbed)
+
+    fd_tangent = (
+        8.0 * (shifted_residuals(1.0) - shifted_residuals(-1.0))
+        - (shifted_residuals(2.0) - shifted_residuals(-2.0))
+    ) / (12.0 * step)
+    np.testing.assert_allclose(jvp_tangent, fd_tangent, rtol=1.0e-9, atol=1.0e-9)
+
+    cotangent = jnp.asarray(rng.standard_normal(primal.shape))
+    _, pull = jax.vjp(evaluate_residuals, solved)
+    (vjp_cotangent,) = pull(cotangent)
+    inner_jvp = float(jnp.dot(cotangent, jvp_tangent))
+    inner_vjp = float(
+        sum(
+            jnp.sum(g * dx)
+            for g, dx in zip(
+                jax.tree_util.tree_leaves(vjp_cotangent),
+                jax.tree_util.tree_leaves(tangent),
+                strict=True,
+            )
+        )
+    )
+    np.testing.assert_allclose(inner_vjp, inner_jvp, rtol=1.0e-13, atol=1.0e-13)
+
+
 def _in_shifted_angles(solved, shift_theta: float, shift_zeta: float):
     """The geometry in the angles theta + shift_theta, zeta + shift_zeta."""
     m = np.arange(solved.r_cc.shape[1])[:, None]
