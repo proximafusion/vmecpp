@@ -2731,7 +2731,10 @@ LocalForceComposition IdealMhdModel::makeLocalForceComposition(
   comp.nsMinF1 = r_.nsMinF1;
   comp.nsMinH = r_.nsMinH;
   comp.nsMaxH = r_.nsMaxH;
-  comp.jMaxRZ = std::min(r_.nsMaxF, m_fc_.ns - 1);
+  const bool freeb_active =
+      m_fc_.lfreeb &&
+      m_vacuum_pressure_state_ >= VacuumPressureState::kInitialized;
+  comp.jMaxRZ = std::min(r_.nsMaxF, freeb_active ? m_fc_.ns : m_fc_.ns - 1);
   comp.nsMaxFIncludingLcfs = r_.nsMaxFIncludingLcfs;
   comp.sqrtSF = m_p_.sqrtSF.data();
   comp.sqrtSH = m_p_.sqrtSH.data();
@@ -2743,6 +2746,8 @@ LocalForceComposition IdealMhdModel::makeLocalForceComposition(
   comp.lamscale = constants_.lamscale;
   comp.lthreed = s_.lthreed;
   comp.with_constraint = true;
+  comp.zero_rcon0 = freeb_active && rCon0.cwiseAbs().maxCoeff() == 0.0 &&
+                    zCon0.cwiseAbs().maxCoeff() == 0.0;
   comp.lasym = s_.lasym;
   comp.nsMaxF = r_.nsMaxF;
   comp.nZeta = s_.nZeta;
@@ -2877,19 +2882,6 @@ void IdealMhdModel::scatterForceDensityTangent(const double* dforce, int s0,
   put(19, fzcon_o);
 }
 
-void IdealMhdModel::decomposeForceTangent(FourierForces& m_physical_f,
-                                          FourierForces& m_decomposed,
-                                          bool fix_m1_gauge) {
-  // linear forward transform and preconditioner decomposition, mirroring the
-  // tail of update()
-  forcesToFourier(m_physical_f);
-  m_physical_f.decomposeInto(m_decomposed, m_p_.scalxc);
-  m_decomposed.m1Constraint(1.0 / std::numbers::sqrt2, signOfJacobian);
-  if (fix_m1_gauge) {
-    m_decomposed.zeroZForceForM1();
-  }
-}
-
 void IdealMhdModel::profileJvp(const double* geomP, int geom_stride,
                                const double* presH_dot, const double* chipH_dot,
                                const double* currH_dot,
@@ -2954,6 +2946,126 @@ void IdealMhdModel::exactForceDensityCotangent(const double* geomP,
 }
 
 #endif  // VMECPP_ENABLE_ENZYME
+
+void IdealMhdModel::decomposeForceTangent(FourierForces& m_physical_f,
+                                          FourierForces& m_decomposed,
+                                          bool fix_m1_gauge) {
+  // linear forward transform and preconditioner decomposition, mirroring the
+  // tail of update()
+  forcesToFourier(m_physical_f);
+  m_physical_f.decomposeInto(m_decomposed, m_p_.scalxc);
+  m_decomposed.m1Constraint(1.0 / std::numbers::sqrt2, signOfJacobian);
+  if (fix_m1_gauge) {
+    m_decomposed.zeroZForceForM1();
+  }
+}
+
+absl::Status IdealMhdModel::evaluateVacuumForce(FourierGeometry& m_decomposed_x,
+                                                FourierGeometry& m_physical_x,
+                                                FourierForces& m_physical_f,
+                                                FourierForces& m_decomposed_f,
+                                                bool fix_m1_gauge) {
+  if (!m_fc_.lfreeb ||
+      m_vacuum_pressure_state_ < VacuumPressureState::kInitialized) {
+    return absl::InvalidArgumentError(
+        "evaluateVacuumForce requires an active free-boundary model");
+  }
+  if (r_.nsMinF != 0 || r_.nsMaxF1 != m_fc_.ns || m_fb_vac_ == nullptr ||
+      m_fb_vac_->empty()) {
+    return absl::InvalidArgumentError(
+        "evaluateVacuumForce requires a single-threaded model with a vacuum "
+        "solver");
+  }
+  m_decomposed_x.decomposeInto(m_physical_x, m_p_.scalxc);
+  m_physical_x.m1Constraint(1.0, signOfJacobian);
+  m_physical_x.extrapolateTowardsAxis();
+  geometryFromFourier(m_physical_x);
+
+  const int last_h = r_.nsMaxH - 1 - r_.nsMinH;
+  const int prev_h = r_.nsMaxH - 2 - r_.nsMinH;
+  if (ncurr == 1) {
+    m_h_.cTor = (1.5 * m_p_.currH[last_h] - 0.5 * m_p_.currH[prev_h]) *
+                signOfJacobian * 2.0 * M_PI;
+  } else {
+    m_fc_.restart_reason = RestartReason::NO_RESTART;
+    computeJacobian();
+    if (m_fc_.restart_reason == RestartReason::BAD_JACOBIAN) {
+      return absl::FailedPreconditionError("evaluateVacuumForce: bad Jacobian");
+    }
+    computeMetricElements();
+    computeBContra();
+    computeBCo();
+    double buco_last = 0.0;
+    double buco_prev = 0.0;
+    for (int kl = 0; kl < s_.nZnT; ++kl) {
+      const double w = s_.wInt[kl % s_.nThetaEff];
+      buco_last += bsubu[last_h * s_.nZnT + kl] * w;
+      buco_prev += bsubu[prev_h * s_.nZnT + kl] * w;
+    }
+    m_h_.cTor =
+        (1.5 * buco_last - 0.5 * buco_prev) * signOfJacobian * 2.0 * M_PI;
+  }
+
+  HandOverBoundaryGeometry(
+      m_h_, m_physical_x, s_,
+      /*offset=*/(r_.nsMaxF1 - 1 - r_.nsMinF1) * s_.mnsize);
+  HandOverMagneticAxis(m_h_, r1_e, z1_e, s_);
+
+  const double net_toroidal_current = m_h_.cTor / MU_0;
+  const absl::StatusOr<bool> rc = (*m_fb_vac_)[0]->update(
+      m_h_.rCC_LCFS, m_h_.rSS_LCFS, m_h_.rSC_LCFS, m_h_.rCS_LCFS, m_h_.zSC_LCFS,
+      m_h_.zCS_LCFS, m_h_.zCC_LCFS, m_h_.zSS_LCFS, signOfJacobian, m_h_.rAxis,
+      m_h_.zAxis, &(m_h_.bSubUVac), &(m_h_.bSubVVac), net_toroidal_current,
+      /*ivacskip=*/0, VmecCheckpoint::NONE, /*at_checkpoint_iteration=*/false);
+  if (!rc.ok()) {
+    return rc.status();
+  }
+
+  for (auto* v :
+       {&armn_e, &armn_o, &brmn_e, &brmn_o, &azmn_e, &azmn_o, &bzmn_e, &bzmn_o,
+        &frcon_e, &frcon_o, &fzcon_e, &fzcon_o, &blmn_e, &blmn_o}) {
+    v->setZero();
+  }
+  if (s_.lthreed) {
+    for (auto* v : {&crmn_e, &crmn_o, &czmn_e, &czmn_o, &clmn_e, &clmn_o}) {
+      v->setZero();
+    }
+  }
+  if (s_.lasym) {
+    for (auto* v : {&armn_asym_e, &armn_asym_o, &brmn_asym_e, &brmn_asym_o,
+                    &azmn_asym_e, &azmn_asym_o, &bzmn_asym_e, &bzmn_asym_o,
+                    &frcon_asym_e, &frcon_asym_o, &fzcon_asym_e, &fzcon_asym_o,
+                    &blmn_asym_e, &blmn_asym_o}) {
+      v->setZero();
+    }
+    if (s_.lthreed) {
+      for (auto* v : {&crmn_asym_e, &crmn_asym_o, &czmn_asym_e, &czmn_asym_o,
+                      &clmn_asym_e, &clmn_asym_o}) {
+        v->setZero();
+      }
+    }
+  }
+
+  const int lcfs_f1_base = (r_.nsMaxF1 - 1 - r_.nsMinF1) * s_.nZnT;
+  const int lcfs_f_base = (r_.nsMaxF - 1 - r_.nsMinF) * s_.nZnT;
+  for (int kl = 0; kl < s_.nZnT; ++kl) {
+    const int k = kl / s_.nThetaEff;
+    const int l = kl % s_.nThetaEff;
+    const int idx_lk = l * s_.nZeta + k;
+    const double outside_edge_pressure = m_h_.vacuum_magnetic_pressure[idx_lk];
+    const int idx_f1 = lcfs_f1_base + kl;
+    rBSq[kl] =
+        outside_edge_pressure * (r1_e[idx_f1] + r1_o[idx_f1]) / m_fc_.deltaS;
+    const int idx_f = lcfs_f_base + kl;
+    armn_e[idx_f] = zuFull[idx_f] * rBSq[kl];
+    armn_o[idx_f] = zuFull[idx_f] * rBSq[kl];
+    azmn_e[idx_f] = -ruFull[idx_f] * rBSq[kl];
+    azmn_o[idx_f] = -ruFull[idx_f] * rBSq[kl];
+  }
+
+  decomposeForceTangent(m_physical_f, m_decomposed_f, fix_m1_gauge);
+  return absl::OkStatus();
+}
 
 // The four transform transposes below are also useful as standalone linear
 // operators, so keep them available in non-Enzyme builds for direct adjoint

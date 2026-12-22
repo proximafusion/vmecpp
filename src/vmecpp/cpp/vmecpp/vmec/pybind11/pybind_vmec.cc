@@ -13,6 +13,7 @@
 #include <atomic>
 #include <exception>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -278,23 +279,28 @@ void UnflattenActive(FourierObject &m_x, const vmecpp::Sizes &s,
 // convergence test) is owned by the Python caller. See vmecpp._iteration.
 class VmecModel {
  public:
-  explicit VmecModel(std::unique_ptr<vmecpp::Vmec> vmec)
-      : vmec_(std::move(vmec)) {}
+  explicit VmecModel(
+      std::unique_ptr<vmecpp::Vmec> vmec,
+      std::shared_ptr<PythonMagneticField> python_magnetic_field = nullptr)
+      : vmec_(std::move(vmec)),
+        python_magnetic_field_(std::move(python_magnetic_field)) {}
 
   // Build a single-threaded Vmec, initialized at a single radial resolution
   // (the inner solve VMEC++ performs at one multi-grid step). The Python loop
   // owns the multi-grid sequencing.
-  static std::unique_ptr<VmecModel> Create(
-      const VmecINDATA &indata, int ns,
-      const std::optional<vmecpp::HotRestartState> &initial_state) {
-    auto vmec_or = vmecpp::Vmec::FromIndata(
-        indata, /*magnetic_response_table=*/nullptr, /*max_threads=*/1,
-        vmecpp::OutputMode::kSilent);
-    if (!vmec_or.ok()) {
-      throw std::runtime_error(std::string(vmec_or.status().message()));
-    }
-    auto model = std::make_unique<VmecModel>(std::move(vmec_or.value()));
+  static std::unique_ptr<VmecModel> InitializeModel(
+      std::unique_ptr<vmecpp::Vmec> vmec, int ns,
+      const std::optional<vmecpp::HotRestartState> &initial_state,
+      std::shared_ptr<PythonMagneticField> python_magnetic_field = nullptr) {
+    auto model = std::make_unique<VmecModel>(std::move(vmec),
+                                             std::move(python_magnetic_field));
     vmecpp::Vmec &v = *model->vmec_;
+
+    if (v.indata_.lfreeb && v.mgrid_.IsLoaded() &&
+        v.mgrid_.numPhi != v.s_.nZeta) {
+      throw std::invalid_argument(
+          "MGridProvider numPhi does not match Vmec nZeta");
+    }
 
     // Mirror the per-multi-grid-step setup that Vmec::run performs before
     // SolveEquilibrium (vmec.cc), for a single ns value.
@@ -321,9 +327,156 @@ class VmecModel {
     }
 
     double delt0 = v.indata_.delt;
-    v.InitializeRadial(vmecpp::VmecCheckpoint::NONE, INT_MAX, ns,
-                       /*ns_old=*/0, delt0, initial_state);
+    auto init_status =
+        v.InitializeRadial(vmecpp::VmecCheckpoint::NONE, INT_MAX, ns,
+                           /*ns_old=*/0, delt0, initial_state);
+    if (!init_status.ok()) {
+      throw std::runtime_error(std::string(init_status.status().message()));
+    }
     return model;
+  }
+
+  static std::unique_ptr<VmecModel> Create(
+      const VmecINDATA &indata, int ns,
+      const std::optional<vmecpp::HotRestartState> &initial_state) {
+    auto vmec_or = vmecpp::Vmec::FromIndata(
+        indata, /*magnetic_response_table=*/nullptr, /*max_threads=*/1,
+        vmecpp::OutputMode::kSilent);
+    if (!vmec_or.ok()) {
+      throw std::runtime_error(std::string(vmec_or.status().message()));
+    }
+    return InitializeModel(std::move(vmec_or.value()), ns, initial_state);
+  }
+
+  static std::unique_ptr<VmecModel> CreateWithResponseTable(
+      const VmecINDATA &indata, int ns,
+      const makegrid::MagneticFieldResponseTable &magnetic_response_table,
+      const std::optional<vmecpp::HotRestartState> &initial_state) {
+    auto vmec_or = vmecpp::Vmec::FromIndata(indata, &magnetic_response_table,
+                                            /*max_threads=*/1,
+                                            vmecpp::OutputMode::kSilent);
+    if (!vmec_or.ok()) {
+      throw std::runtime_error(std::string(vmec_or.status().message()));
+    }
+    return InitializeModel(std::move(vmec_or.value()), ns, initial_state);
+  }
+
+  static std::unique_ptr<VmecModel> CreateWithMagneticField(
+      const VmecINDATA &indata, int ns, const py::function &magnetic_field,
+      const std::optional<vmecpp::HotRestartState> &initial_state) {
+    auto field = std::make_shared<PythonMagneticField>(
+        PythonMagneticField{magnetic_field, std::nullopt});
+    auto vmec_fn = [field](const Eigen::VectorXd &r, const Eigen::VectorXd &phi,
+                           const Eigen::VectorXd &z, Eigen::VectorXd &m_b_r,
+                           Eigen::VectorXd &m_b_phi,
+                           Eigen::VectorXd &m_b_z) -> absl::Status {
+      return field->Function()(r, phi, z, m_b_r, m_b_phi, m_b_z);
+    };
+    absl::StatusOr<std::unique_ptr<vmecpp::Vmec>> vmec_or;
+    {
+      py::gil_scoped_release release;
+      vmec_or = vmecpp::Vmec::FromIndata(indata, std::move(vmec_fn),
+                                         /*max_threads=*/1,
+                                         vmecpp::OutputMode::kSilent);
+    }
+    if (!vmec_or.ok()) {
+      throw std::runtime_error(std::string(vmec_or.status().message()));
+    }
+    std::unique_ptr<VmecModel> model;
+    {
+      py::gil_scoped_release release;
+      model = InitializeModel(std::move(vmec_or.value()), ns, initial_state,
+                              std::move(field));
+    }
+    return model;
+  }
+
+  void ClearMagneticFieldError() const {
+    if (python_magnetic_field_) {
+      python_magnetic_field_->error.reset();
+    }
+  }
+
+  void RethrowMagneticFieldError() const {
+    if (python_magnetic_field_) {
+      python_magnetic_field_->Rethrow();
+    }
+  }
+
+  // Place a free-boundary model in the converged vacuum regime (vacuum
+  // pressure settled, spectral condensation references rCon0/zCon0 zeroed) so
+  // Evaluate() and exact force-Jacobian products act on the discrete
+  // free-boundary force equations VMEC++ converges to.
+  void ActivateFreeBoundary() {
+    if (!vmec_->indata_.lfreeb) {
+      throw std::runtime_error(
+          "VmecModel.activate_free_boundary requires lfreeb=True");
+    }
+    vmec_->set_vacuum_pressure_state(vmecpp::VacuumPressureState::kSettled);
+    vmec_->m_[0]->rCon0.setZero();
+    vmec_->m_[0]->zCon0.setZero();
+    exact_primal_valid_ = false;
+  }
+
+  // Update the coil-current superposition in place on a response-table
+  // free-boundary model without rebuilding the Vmec or NESTOR state.
+  void SetMagneticFieldResponse(
+      const makegrid::MagneticFieldResponseTable &magnetic_response_table,
+      const Eigen::VectorXd &extcur) {
+    if (!vmec_->indata_.lfreeb) {
+      throw std::runtime_error(
+          "VmecModel.set_magnetic_field_response requires lfreeb=True");
+    }
+    const absl::Status status =
+        vmec_->mgrid_.LoadFields(magnetic_response_table, extcur);
+    if (!status.ok()) {
+      throw std::runtime_error(std::string(status.message()));
+    }
+    vmec_->indata_.extcur = extcur;
+    vmec_->magnetic_field_ =
+        std::bind_front(&vmecpp::MGridProvider::interpolate, &vmec_->mgrid_);
+    python_magnetic_field_.reset();
+  }
+
+  // Update the external magnetic-field callable in place on a free-boundary
+  // model without rebuilding the Vmec or NESTOR state.
+  void SetMagneticField(const py::function &magnetic_field) {
+    if (!vmec_->indata_.lfreeb) {
+      throw std::runtime_error(
+          "VmecModel.set_magnetic_field requires lfreeb=True");
+    }
+    auto field = std::make_shared<PythonMagneticField>(
+        PythonMagneticField{magnetic_field, std::nullopt});
+    vmec_->magnetic_field_ =
+        [field](const Eigen::VectorXd &r, const Eigen::VectorXd &phi,
+                const Eigen::VectorXd &z, Eigen::VectorXd &m_b_r,
+                Eigen::VectorXd &m_b_phi,
+                Eigen::VectorXd &m_b_z) -> absl::Status {
+      return field->Function()(r, phi, z, m_b_r, m_b_phi, m_b_z);
+    };
+    python_magnetic_field_ = std::move(field);
+  }
+
+  // Decomposed vacuum boundary force vector from NESTOR alone at the current
+  // state.
+  Eigen::VectorXd EvaluateVacuumForce(bool always_fix_m1_gauge = true) {
+    std::string error_message;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(1)
+#endif
+    {
+      const absl::Status s = vmec_->m_[0]->evaluateVacuumForce(
+          *vmec_->decomposed_x_[0], *vmec_->physical_x_[0],
+          *vmec_->physical_f_[0], *vmec_->decomposed_f_[0],
+          always_fix_m1_gauge);
+      if (!s.ok()) {
+        error_message = std::string(s.message());
+      }
+    }
+    if (!error_message.empty()) {
+      throw std::runtime_error(error_message);
+    }
+    return FlattenActive(*vmec_->decomposed_f_[0], vmec_->s_);
   }
 
   // Forward model: evaluate the MHD forces for the current geometry at the
@@ -571,11 +724,6 @@ class VmecModel {
   // cotangent here via chip_state_vjp.
   Eigen::VectorXd GeometryStateVjp(const Eigen::VectorXd &coefficient_bar,
                                    const Eigen::VectorXd &poloidal_flux_bar) {
-    if (vmec_->indata_.lfreeb) {
-      throw std::runtime_error(
-          "VmecModel.geometry_state_vjp currently supports fixed-boundary "
-          "models only");
-    }
     if (vmec_->indata_.lasym) {
       throw std::runtime_error(
           "VmecModel.geometry_state_vjp currently supports stellarator-"
@@ -689,10 +837,10 @@ class VmecModel {
   // ncurr=0; with ncurr=1 it comes from chip_state_jvp.
   std::tuple<Eigen::VectorXd, Eigen::VectorXd> GeometryStateJvp(
       const Eigen::VectorXd &state_dot) {
-    if (vmec_->indata_.lfreeb || vmec_->indata_.lasym) {
+    if (vmec_->indata_.lasym) {
       throw std::runtime_error(
-          "VmecModel.geometry_state_jvp currently supports fixed-boundary, "
-          "stellarator-symmetric models only");
+          "VmecModel.geometry_state_jvp currently supports stellarator-"
+          "symmetric models only");
     }
     vmecpp::FourierGeometry x(&vmec_->s_, vmec_->r_[0].get(), vmec_->fc_.ns);
     x.setZero();
@@ -1138,6 +1286,7 @@ class VmecModel {
   }
 
   std::unique_ptr<vmecpp::Vmec> vmec_;
+  std::shared_ptr<PythonMagneticField> python_magnetic_field_;
 
   // Cached primal geometry for the exact force-Jacobian transpose: it depends
   // only on the state, so it is reused across Krylov matvecs and invalidated by
@@ -1245,6 +1394,99 @@ void AssembleBlockTridiagonalOnModels(
       }
     }
   });
+}
+
+Eigen::MatrixXd ForceProductsOnModels(
+    const std::vector<VmecModel *> &models,
+    const Eigen::Ref<const Eigen::MatrixXd> &vectors, bool exact,
+    double eps_rel) {
+  if (models.empty()) {
+    throw std::runtime_error("force_products_on_models requires a model");
+  }
+  const int num_cols = static_cast<int>(vectors.cols());
+  Eigen::MatrixXd products(vectors.rows(), vectors.cols());
+  RunOnWorkers(
+      static_cast<int>(models.size()), num_cols, [&](int worker_id, int col) {
+        products.col(col) =
+            models[worker_id]->ForceProduct(vectors.col(col), exact, eps_rel);
+      });
+  return products;
+}
+
+void EvaluateOnModels(const std::vector<VmecModel *> &models,
+                      const Eigen::VectorXd &state, bool precondition) {
+  const int num_models = static_cast<int>(models.size());
+  RunOnWorkers(num_models, num_models, [&](int /*worker_id*/, int index) {
+    models[index]->SetState(state);
+    models[index]->Evaluate(/*iter1=*/2, /*iter2=*/2, precondition);
+  });
+}
+
+Eigen::MatrixXd VacuumForcesOnModels(
+    const std::vector<VmecModel *> &models,
+    const Eigen::Ref<const Eigen::MatrixXd> &states, bool always_fix_m1_gauge) {
+  if (models.empty()) {
+    throw std::runtime_error("vacuum_forces_on_models requires a model");
+  }
+  for (VmecModel *model : models) {
+    model->ClearMagneticFieldError();
+  }
+  const int num_cols = static_cast<int>(states.cols());
+  Eigen::MatrixXd forces(states.rows(), states.cols());
+  std::exception_ptr worker_error = nullptr;
+  {
+    py::gil_scoped_release release;
+    try {
+      RunOnWorkers(static_cast<int>(models.size()), num_cols,
+                   [&](int worker_id, int col) {
+                     models[worker_id]->SetState(states.col(col));
+                     forces.col(col) = models[worker_id]->EvaluateVacuumForce(
+                         always_fix_m1_gauge);
+                   });
+    } catch (...) {
+      worker_error = std::current_exception();
+    }
+  }
+  for (VmecModel *model : models) {
+    model->RethrowMagneticFieldError();
+  }
+  if (worker_error) {
+    std::rethrow_exception(worker_error);
+  }
+  return forces;
+}
+
+Eigen::MatrixXd VacuumForcesForModels(
+    const std::vector<VmecModel *> &models,
+    const Eigen::Ref<const Eigen::VectorXd> &state, bool always_fix_m1_gauge) {
+  if (models.empty()) {
+    throw std::runtime_error("vacuum_forces_for_models requires a model");
+  }
+  for (VmecModel *model : models) {
+    model->ClearMagneticFieldError();
+  }
+  const int num_models = static_cast<int>(models.size());
+  Eigen::MatrixXd forces(state.size(), num_models);
+  std::exception_ptr worker_error = nullptr;
+  {
+    py::gil_scoped_release release;
+    try {
+      RunOnWorkers(num_models, num_models, [&](int /*worker_id*/, int index) {
+        models[index]->SetState(state);
+        forces.col(index) =
+            models[index]->EvaluateVacuumForce(always_fix_m1_gauge);
+      });
+    } catch (...) {
+      worker_error = std::current_exception();
+    }
+  }
+  for (VmecModel *model : models) {
+    model->RethrowMagneticFieldError();
+  }
+  if (worker_error) {
+    std::rethrow_exception(worker_error);
+  }
+  return forces;
 }
 
 class BlockTridiagonalFactors {
@@ -2249,10 +2491,62 @@ PYBIND11_MODULE(_vmecpp, m) {
       .def_static("create", &VmecModel::Create, py::arg("indata"),
                   py::arg("ns"), py::arg("initial_state") = std::nullopt,
                   py::call_guard<py::gil_scoped_release>())
-      .def("evaluate", &VmecModel::Evaluate, py::arg("iter1"), py::arg("iter2"),
-           py::arg("precondition") = true,
-           py::arg("always_fix_m1_gauge") = true,
+      .def_static("create", &VmecModel::CreateWithResponseTable,
+                  py::arg("indata"), py::arg("ns"),
+                  py::arg("magnetic_response_table"),
+                  py::arg("initial_state") = std::nullopt,
+                  py::call_guard<py::gil_scoped_release>())
+      .def_static("create", &VmecModel::CreateWithMagneticField,
+                  py::arg("indata"), py::arg("ns"), py::arg("magnetic_field"),
+                  py::arg("initial_state") = std::nullopt)
+      .def("activate_free_boundary", &VmecModel::ActivateFreeBoundary)
+      .def("set_magnetic_field_response", &VmecModel::SetMagneticFieldResponse,
+           py::arg("magnetic_response_table"), py::arg("extcur"),
            py::call_guard<py::gil_scoped_release>())
+      .def("set_magnetic_field", &VmecModel::SetMagneticField,
+           py::arg("magnetic_field"))
+      .def(
+          "evaluate",
+          [](VmecModel &self, int iter1, int iter2, bool precondition,
+             bool always_fix_m1_gauge) {
+            self.ClearMagneticFieldError();
+            std::exception_ptr error = nullptr;
+            {
+              py::gil_scoped_release release;
+              try {
+                self.Evaluate(iter1, iter2, precondition, always_fix_m1_gauge);
+              } catch (...) {
+                error = std::current_exception();
+              }
+            }
+            self.RethrowMagneticFieldError();
+            if (error) {
+              std::rethrow_exception(error);
+            }
+          },
+          py::arg("iter1"), py::arg("iter2"), py::arg("precondition") = true,
+          py::arg("always_fix_m1_gauge") = true)
+      .def(
+          "evaluate_vacuum_force",
+          [](VmecModel &self, bool always_fix_m1_gauge) {
+            self.ClearMagneticFieldError();
+            Eigen::VectorXd out;
+            std::exception_ptr error = nullptr;
+            {
+              py::gil_scoped_release release;
+              try {
+                out = self.EvaluateVacuumForce(always_fix_m1_gauge);
+              } catch (...) {
+                error = std::current_exception();
+              }
+            }
+            self.RethrowMagneticFieldError();
+            if (error) {
+              std::rethrow_exception(error);
+            }
+            return out;
+          },
+          py::arg("always_fix_m1_gauge") = true)
       .def_property_readonly("need_restart", &VmecModel::need_restart)
       .def_property_readonly("have_to_flip_theta",
                              &VmecModel::have_to_flip_theta)
@@ -2268,7 +2562,23 @@ PYBIND11_MODULE(_vmecpp, m) {
       .def("reinitialize", &VmecModel::Reinitialize)
       .def("refine_to", &VmecModel::RefineTo, py::arg("new_ns"),
            py::arg("interpolation") = py::none())
-      .def("solve", &VmecModel::Solve, py::call_guard<py::gil_scoped_release>())
+      .def("solve",
+           [](VmecModel &self) {
+             self.ClearMagneticFieldError();
+             std::exception_ptr error = nullptr;
+             {
+               py::gil_scoped_release release;
+               try {
+                 self.Solve();
+               } catch (...) {
+                 error = std::current_exception();
+               }
+             }
+             self.RethrowMagneticFieldError();
+             if (error) {
+               std::rethrow_exception(error);
+             }
+           })
       .def_property_readonly(
           "always_fix_m1_gauge", &VmecModel::always_fix_m1_gauge,
           "indata.always_fix_m1_gauge: zero the m=1 gauge force from the first "
@@ -2361,4 +2671,18 @@ PYBIND11_MODULE(_vmecpp, m) {
         py::arg("group_indices"), py::arg("row_offsets"), py::arg("row_gather"),
         py::arg("row_targets"), py::arg("blocks_flat"), py::arg("exact"),
         py::arg("eps_rel"));
+
+  m.def("force_products_on_models", &ForceProductsOnModels, py::arg("models"),
+        py::arg("vectors"), py::arg("exact"), py::arg("eps_rel"),
+        py::call_guard<py::gil_scoped_release>());
+
+  m.def("evaluate_on_models", &EvaluateOnModels, py::arg("models"),
+        py::arg("state"), py::arg("precondition"),
+        py::call_guard<py::gil_scoped_release>());
+
+  m.def("vacuum_forces_on_models", &VacuumForcesOnModels, py::arg("models"),
+        py::arg("states"), py::arg("always_fix_m1_gauge") = true);
+
+  m.def("vacuum_forces_for_models", &VacuumForcesForModels, py::arg("models"),
+        py::arg("state"), py::arg("always_fix_m1_gauge") = true);
 }  // NOLINT(readability/fn_size)

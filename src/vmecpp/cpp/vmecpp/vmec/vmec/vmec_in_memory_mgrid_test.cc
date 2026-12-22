@@ -4,6 +4,10 @@
 // SPDX-License-Identifier: MIT
 #include <netcdf.h>
 
+#include <algorithm>
+#include <array>
+#include <climits>
+#include <cmath>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -590,4 +594,136 @@ TEST(TestVmec, EdgePressureIsBalancedByTheMagneticPressureJump) {
   EXPECT_NEAR(magnetic_pressure_jump, mu0_edge_pressure,
               0.05 * mu0_edge_pressure);
   EXPECT_LT(std::abs(total_pressure_jump), 0.02 * mu0_edge_pressure);
+}
+
+// evaluateVacuumForce computes the LCFS NESTOR contribution alone, matching
+// update()'s rBSq on both ncurr=1 (cth_like) and ncurr=0 (solovev) and leaving
+// interior and lambda forces identically zero.
+TEST(TestVmec, EvaluateVacuumForceMatchesUpdateBoundaryTerm) {
+  struct Case {
+    const char* indata_file;
+    const char* coils_file;
+    const char* makegrid_file;
+    int ns;
+  };
+  const std::array<Case, 2> cases = {{
+      {"vmecpp/test_data/cth_like_free_bdy.json",
+       "vmecpp/test_data/coils.cth_like",
+       "vmecpp/test_data/makegrid_parameters_cth_like.json", 15},
+      {"vmecpp/test_data/solovev_free_bdy.json",
+       "vmecpp/test_data/coils.solovev",
+       "vmecpp/test_data/makegrid_parameters_solovev.json", 15},
+  }};
+
+  for (const Case& c : cases) {
+    const absl::StatusOr<std::string> indata_json = ReadFile(c.indata_file);
+    ASSERT_TRUE(indata_json.ok()) << c.indata_file;
+    absl::StatusOr<VmecINDATA> maybe_indata =
+        VmecINDATA::FromJson(*indata_json);
+    ASSERT_TRUE(maybe_indata.ok());
+    VmecINDATA indata = maybe_indata.value();
+    indata.ns_array = Eigen::VectorXi::Constant(1, c.ns);
+    indata.always_fix_m1_gauge = true;
+
+    const auto maybe_config =
+        ImportMagneticConfigurationFromCoilsFile(c.coils_file);
+    ASSERT_TRUE(maybe_config.ok()) << maybe_config.status();
+    const auto maybe_params = ImportMakegridParametersFromFile(c.makegrid_file);
+    ASSERT_TRUE(maybe_params.ok()) << maybe_params.status();
+    const auto maybe_table = makegrid::ComputeMagneticFieldResponseTable(
+        *maybe_params, *maybe_config);
+    ASSERT_TRUE(maybe_table.ok()) << maybe_table.status();
+
+    auto maybe_vmec = Vmec::FromIndata(indata, &*maybe_table, /*max_threads=*/1,
+                                       vmecpp::OutputMode::kSilent);
+    ASSERT_TRUE(maybe_vmec.ok()) << maybe_vmec.status();
+    Vmec& v = **maybe_vmec;
+    v.fc_.ns_old = 0;
+    v.fc_.delt0r = v.indata_.delt;
+    v.fc_.ns_min = 3;
+    v.fc_.nsval = c.ns;
+    double delt0 = v.indata_.delt;
+    ASSERT_TRUE(v.InitializeRadial(VmecCheckpoint::NONE, INT_MAX, c.ns,
+                                   /*ns_old=*/0, delt0)
+                    .ok());
+
+    // Rejected while vacuum pressure is still kOff.
+    EXPECT_EQ(
+        v.m_[0]
+            ->evaluateVacuumForce(*v.decomposed_x_[0], *v.physical_x_[0],
+                                  *v.physical_f_[0], *v.decomposed_f_[0], true)
+            .code(),
+        absl::StatusCode::kInvalidArgument);
+
+    v.set_vacuum_pressure_state(vmecpp::VacuumPressureState::kSettled);
+    v.m_[0]->rCon0.setZero();
+    v.m_[0]->zCon0.setZero();
+
+    bool need_restart = false;
+    int last_precond = 0;
+    int last_nestor = 0;
+    absl::Status update_status;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(1)
+#endif
+    {
+      auto s = v.m_[0]->update(
+          *v.decomposed_x_[0], *v.physical_x_[0], *v.decomposed_f_[0],
+          *v.physical_f_[0], need_restart, last_precond, last_nestor, v.fc_,
+          /*iter1=*/2, /*iter2=*/2, VmecCheckpoint::INVARIANT_RESIDUALS,
+          /*iterations_before_checkpointing=*/0, /*verbose=*/false,
+          /*always_fix_m1_gauge=*/true);
+      if (!s.ok()) {
+        update_status = s.status();
+      }
+    }
+    ASSERT_TRUE(update_status.ok()) << update_status;
+    const Eigen::VectorXd rbsq_update = v.m_[0]->rBSq;
+
+    absl::Status vac_status;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(1)
+#endif
+    {
+      vac_status = v.m_[0]->evaluateVacuumForce(
+          *v.decomposed_x_[0], *v.physical_x_[0], *v.physical_f_[0],
+          *v.decomposed_f_[0], /*fix_m1_gauge=*/true);
+    }
+    ASSERT_TRUE(vac_status.ok()) << vac_status;
+
+    ASSERT_EQ(v.m_[0]->rBSq.size(), rbsq_update.size());
+    for (int kl = 0; kl < rbsq_update.size(); ++kl) {
+      EXPECT_NEAR(v.m_[0]->rBSq[kl], rbsq_update[kl],
+                  1.0e-12 * (1.0 + std::abs(rbsq_update[kl])));
+    }
+
+    const vmecpp::FourierForces& f = *v.decomposed_f_[0];
+    const int mnsize = v.s_.mnsize;
+    for (int j = 0; j < c.ns - 1; ++j) {
+      for (int mn = 0; mn < mnsize; ++mn) {
+        const int idx = j * mnsize + mn;
+        EXPECT_EQ(f.frcc[idx], 0.0);
+        EXPECT_EQ(f.fzsc[idx], 0.0);
+        if (v.s_.lthreed) {
+          EXPECT_EQ(f.frss[idx], 0.0);
+          EXPECT_EQ(f.fzcs[idx], 0.0);
+        }
+      }
+    }
+    for (double val : f.flsc) {
+      EXPECT_EQ(val, 0.0);
+    }
+    if (v.s_.lthreed) {
+      for (double val : f.flcs) {
+        EXPECT_EQ(val, 0.0);
+      }
+    }
+    double max_lcfs = 0.0;
+    for (int mn = 0; mn < mnsize; ++mn) {
+      const int idx = (c.ns - 1) * mnsize + mn;
+      max_lcfs = std::max(max_lcfs, std::abs(f.frcc[idx]));
+      max_lcfs = std::max(max_lcfs, std::abs(f.fzsc[idx]));
+    }
+    EXPECT_GT(max_lcfs, 1.0e-2);
+  }
 }
