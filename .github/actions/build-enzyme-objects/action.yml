@@ -37,17 +37,39 @@ runs:
           cmake gfortran ninja-build python3-dev zlib1g-dev \
           libnetcdf-dev libhdf5-dev liblapack-dev
 
-    - name: Install Clang/LLVM and build dependencies on macOS
-      if: runner.os == 'macOS'
+    - name: Install Clang/LLVM and build dependencies on macOS (ARM64)
+      if: runner.os == 'macOS' && runner.arch == 'ARM64'
       shell: bash
       run: brew install llvm@${{ inputs.llvm-version }} libomp gcc cmake ninja
+
+    - name: Install Clang/LLVM and build dependencies on macOS (x86_64)
+      if: runner.os == 'macOS' && runner.arch == 'X64'
+      shell: bash
+      run: |
+        # Homebrew provides no bottles for Intel macOS; install prebuilt osx-64 packages from conda-forge.
+        brew_prefix="$(brew --prefix)"
+        mkdir -p "${brew_prefix}/bin" "${brew_prefix}/opt"
+        curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest \
+          | tar -xvjf - -C "${brew_prefix}/bin" --strip-components=1 bin/micromamba
+        prefix="${HOME}/conda-tools"
+        micromamba create --yes --quiet --prefix "${prefix}" --channel conda-forge \
+          "clangdev=${{ inputs.llvm-version }}.*" \
+          "clangxx=${{ inputs.llvm-version }}.*" \
+          "llvm-openmp=${{ inputs.llvm-version }}.*" \
+          ccache
+        ln -sfn "${prefix}" "${brew_prefix}/opt/libomp"
+        ln -sfn "${prefix}/bin/ccache" "${brew_prefix}/bin/ccache"
+        chmod u+w "${prefix}/lib/libomp.dylib"
+        install_name_tool -id "${brew_prefix}/opt/libomp/lib/libomp.dylib" \
+          "${prefix}/lib/libomp.dylib"
+        codesign --force --sign - "${prefix}/lib/libomp.dylib"
 
     - name: Cache the ClangEnzyme plugin
       id: cache
       uses: actions/cache@v4
       with:
         path: enzyme-build
-        key: enzyme-${{ inputs.enzyme-ref }}-llvm${{ inputs.llvm-version }}-${{ runner.os }}-${{ runner.arch }}
+        key: enzyme-${{ inputs.enzyme-ref }}-llvm${{ inputs.llvm-version }}-${{ runner.os }}-${{ runner.arch }}${{ runner.os == 'macOS' && runner.arch == 'X64' && '-conda' || '' }}
 
     - name: Set Clang/LLVM paths on Linux
       if: runner.os == 'Linux'
@@ -58,8 +80,8 @@ runs:
         echo "LLVM_DIR=$(llvm-config-${{ inputs.llvm-version }} --cmakedir)" >> "$GITHUB_ENV"
         echo "CLANG_DIR=$(llvm-config-${{ inputs.llvm-version }} --prefix)/lib/cmake/clang" >> "$GITHUB_ENV"
 
-    - name: Set Clang/LLVM paths on macOS
-      if: runner.os == 'macOS'
+    - name: Set Clang/LLVM paths on macOS (ARM64)
+      if: runner.os == 'macOS' && runner.arch == 'ARM64'
       shell: bash
       run: |
         llvm_prefix="$(brew --prefix llvm@${{ inputs.llvm-version }})"
@@ -69,15 +91,40 @@ runs:
         echo "CLANG_DIR=${llvm_prefix}/lib/cmake/clang" >> "$GITHUB_ENV"
         echo "OpenMP_ROOT=$(brew --prefix)/opt/libomp" >> "$GITHUB_ENV"
 
+    - name: Set Clang/LLVM paths on macOS (x86_64)
+      if: runner.os == 'macOS' && runner.arch == 'X64'
+      shell: bash
+      run: |
+        prefix="${HOME}/conda-tools"
+        echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+        echo "ENZYME_CC=${prefix}/bin/clang" >> "$GITHUB_ENV"
+        echo "ENZYME_CXX=${prefix}/bin/clang++" >> "$GITHUB_ENV"
+        echo "LLVM_DIR=${prefix}/lib/cmake/llvm" >> "$GITHUB_ENV"
+        echo "CLANG_DIR=${prefix}/lib/cmake/clang" >> "$GITHUB_ENV"
+        echo "ENZYME_PREFIX_PATH=${prefix}" >> "$GITHUB_ENV"
+        echo "OpenMP_ROOT=$(brew --prefix)/opt/libomp" >> "$GITHUB_ENV"
+
     - name: Build the pinned ClangEnzyme plugin
       shell: bash
       run: |
         git clone --depth 1 --branch "${{ inputs.enzyme-ref }}" \
           https://github.com/EnzymeAD/Enzyme.git enzyme-src
-        cmake -G Ninja -S enzyme-src/enzyme -B enzyme-build \
-          -DCMAKE_BUILD_TYPE=Release \
-          -DLLVM_DIR="${LLVM_DIR}" \
-          -DClang_DIR="${CLANG_DIR}"
+        cmake_args=(
+          -G Ninja
+          -S enzyme-src/enzyme
+          -B enzyme-build
+          -DCMAKE_BUILD_TYPE=Release
+          "-DLLVM_DIR=${LLVM_DIR}"
+          "-DClang_DIR=${CLANG_DIR}"
+        )
+        if [ -n "${ENZYME_PREFIX_PATH:-}" ]; then
+          cmake_args+=(
+            "-DCMAKE_C_COMPILER=${ENZYME_CC}"
+            "-DCMAKE_CXX_COMPILER=${ENZYME_CXX}"
+            "-DCMAKE_PREFIX_PATH=${ENZYME_PREFIX_PATH}"
+          )
+        fi
+        cmake "${cmake_args[@]}"
         ninja -C enzyme-build "ClangEnzyme-${{ inputs.llvm-version }}"
       if: steps.cache.outputs.cache-hit != 'true'
 
