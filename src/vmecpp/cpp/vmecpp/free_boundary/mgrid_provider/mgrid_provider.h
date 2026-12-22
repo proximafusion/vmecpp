@@ -20,8 +20,13 @@ class MGridProvider {
  public:
   MGridProvider();
 
+  // Load an mgrid NetCDF file and accumulate coil contributions weighted by
+  // `coil_currents`. When `target_nzeta > 0`, requires `kp % target_nzeta == 0`
+  // and keeps only the strided planes `0, stride, 2*stride, ...`
+  // (`stride = kp / target_nzeta`), setting `numPhi = target_nzeta`.
   absl::Status LoadFile(const std::filesystem::path& filename,
-                        const Eigen::VectorXd& coil_currents);
+                        const Eigen::VectorXd& coil_currents,
+                        int target_nzeta = 0);
 
   // May return an error status, when the response table resolution doesn't
   // match coil_currents.size()
@@ -74,19 +79,24 @@ class MGridProvider {
   // Size the accumulation arrays to the current grid and clear them.
   void ResetAccumulatedField();
 
-  // Add one circuit's contribution, weighted by its current.
+  // Add one in-memory response table's contribution, weighted by its current.
   // `contribution_at(linear_index)` returns that circuit's {b_r, b_p, b_z} at
-  // one grid point. LoadFile and LoadFields differ only in where the
-  // contribution comes from, so the weighting lives here once.
+  // one grid point.
   template <typename ContributionAt>
   void AccumulateCircuit(double coil_current, ContributionAt contribution_at) {
     const int num_grid_points = numPhi * numZ * numR;
     for (int linear_index = 0; linear_index < num_grid_points; ++linear_index) {
       const auto [b_r, b_p, b_z] = contribution_at(linear_index);
-      bR[linear_index] += b_r * coil_current;
-      bP[linear_index] += b_p * coil_current;
-      bZ[linear_index] += b_z * coil_current;
+      AccumulateWeighted(bR[linear_index], b_r, coil_current);
+      AccumulateWeighted(bP[linear_index], b_p, coil_current);
+      AccumulateWeighted(bZ[linear_index], b_z, coil_current);
     }  // linear_index
+  }
+
+  // Add `value * coil_current` to `m_destination`.
+  static void AccumulateWeighted(double& m_destination, double value,
+                                 double coil_current) {
+    m_destination += value * coil_current;
   }
 
   bool has_mgrid_loaded_;
