@@ -25,10 +25,10 @@ void ExactForceDensityVjp(const double* geom, double* geom_bar, double* work,
 // half-grid profiles c->presH, c->chipH and c->currH at fixed geometry: given
 // a force-density cotangent in force_bar, accumulates the profile cotangents
 // into presH_bar, chipH_bar and currH_bar (index jH-nsMinH, zeroed by the
-// caller). work/work_bar/force are caller-owned scratch as in
+// caller). geom_bar, work/work_bar/force are caller-owned scratch as in
 // ExactForceDensityVjp.
-void ExactForceDensityProfileVjp(const double* geom, double* work,
-                                 double* work_bar, double* force,
+void ExactForceDensityProfileVjp(const double* geom, double* geom_bar,
+                                 double* work, double* work_bar, double* force,
                                  double* force_bar,
                                  const LocalForceComposition* c,
                                  double* presH_bar, double* chipH_bar,

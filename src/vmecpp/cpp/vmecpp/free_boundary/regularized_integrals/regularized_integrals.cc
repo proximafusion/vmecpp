@@ -67,6 +67,22 @@ double Dot(const Vector2& a, const Vector2& b) {
   return a[0] * b[0] + a[1] * b[1];
 }
 
+// Lagrange-Gauss reduction of a lattice basis: m_f1 becomes a shortest lattice
+// vector and m_f2 a shortest one that is independent of it.
+void ReduceBasis(Vector2& m_f1, Vector2& m_f2) {
+  for (int iteration = 0; iteration < 100; ++iteration) {
+    if (Dot(m_f1, m_f1) > Dot(m_f2, m_f2)) {
+      std::swap(m_f1, m_f2);
+      continue;
+    }
+    const double mu = std::round(Dot(m_f1, m_f2) / Dot(m_f1, m_f1));
+    if (mu == 0.0) {
+      break;
+    }
+    m_f2 = {m_f2[0] - mu * m_f1[0], m_f2[1] - mu * m_f1[1]};
+  }
+}
+
 // A Z_k for k = 2 q, q = 0, ..., 4: the regularized sum of
 // A |x|^{1-k} (x_1 + i x_2)^k over the lattice spanned by e1 and e2, of cell
 // area A, less its integral. Z_k is the Epstein zeta function with the
@@ -81,18 +97,7 @@ std::array<std::complex<double>, kHarmonics> HarmonicLatticeSums(
   const double scale = std::sqrt(std::abs(e1[0] * e2[1] - e1[1] * e2[0]));
   Vector2 f1 = {e1[0] / scale, e1[1] / scale};
   Vector2 f2 = {e2[0] / scale, e2[1] / scale};
-  // Lagrange-Gauss reduction of the basis
-  for (int iteration = 0; iteration < 100; ++iteration) {
-    if (Dot(f1, f1) > Dot(f2, f2)) {
-      std::swap(f1, f2);
-      continue;
-    }
-    const double mu = std::round(Dot(f1, f2) / Dot(f1, f1));
-    if (mu == 0.0) {
-      break;
-    }
-    f2 = {f2[0] - mu * f1[0], f2[1] - mu * f1[1]};
-  }
+  ReduceBasis(f1, f2);
   const double det = f1[0] * f2[1] - f1[1] * f2[0];
   const std::array<Vector2, 2> dual = {Vector2{f2[1] / det, -f2[0] / det},
                                        Vector2{-f1[1] / det, f1[0] / det}};
@@ -218,7 +223,10 @@ SingularDefects ComputeSingularDefects(const TaylorPolynomial& r,
                                        const TaylorPolynomial& z,
                                        const SourcePoint& source,
                                        double poloidal_step,
-                                       double toroidal_step) {
+                                       double toroidal_step, double fade) {
+  if (fade == 0.0) {
+    return {};
+  }
   static constexpr std::array<double, kPowers> kFactorial = {1.0, 1.0, 2.0, 6.0,
                                                              24.0};
   // the six functions are trigonometric polynomials of degree 8 with period
@@ -316,7 +324,7 @@ SingularDefects ComputeSingularDefects(const TaylorPolynomial& r,
     for (int k = 1; k < kHarmonics; ++k) {
       sum += 2.0 * (harmonics[q][k] * sums[k]).real();
     }
-    const double defect = -sum / (ca * cc);
+    const double defect = -fade * sum / (ca * cc);
     if (q < 3) {
       defects.single_layer[q] = defect;
     } else {
@@ -324,6 +332,31 @@ SingularDefects ComputeSingularDefects(const TaylorPolynomial& r,
     }
   }
   return defects;
+}
+
+// The longer vector of the reduced grid lattice, in the metric of the
+// surface at a source point, times the largest normal curvature there: the
+// expansion behind ComputeSingularDefects is in this ratio.
+double DefectSpan(double guu, double guv, double gvv, double auu, double auv,
+                  double avv, double normal_length, double poloidal_step,
+                  double toroidal_step) {
+  const double ca = std::sqrt(guu);
+  const double cb = 0.5 * guv / ca;
+  const double cc = std::sqrt(gvv - cb * cb);
+  Vector2 shorter = {ca * poloidal_step, 0.0};
+  Vector2 longer = {cb * toroidal_step, cc * toroidal_step};
+  ReduceBasis(shorter, longer);
+  // second fundamental form in the coordinates (ca s + cb t, cc t), in which
+  // the metric is the identity, times half the normal length
+  const double b11 = auu / (ca * ca);
+  const double b12 = (0.5 * auv - auu * cb / ca) / (ca * cc);
+  const double b22 =
+      (avv - auv * cb / ca + auu * cb * cb / (ca * ca)) / (cc * cc);
+  const double curvature =
+      (std::abs(b11 + b22) +
+       std::sqrt((b11 - b22) * (b11 - b22) + 4.0 * b12 * b12)) /
+      normal_length;
+  return std::sqrt(Dot(longer, longer)) * curvature;
 }
 
 // The Taylor polynomial of a column of SurfaceGeometry::rtay or ztay.
@@ -416,11 +449,39 @@ void RegularizedIntegrals::computeConstants() {
   }
 }
 
-void RegularizedIntegrals::update(const Eigen::VectorXd& bDotN) {
+double RegularizedIntegrals::LocalDefectSpan() const {
+  const double poloidal_step = 2.0 * M_PI / s_.nThetaEven;
+  const double toroidal_step =
+      s_.nZeta == 1 ? 2.0 * M_PI / nvper_ : 2.0 * M_PI / s_.nZeta;
+  double span = 0.0;
+  for (int kl = 0; kl < tp_.ztMax - tp_.ztMin; ++kl) {
+    const double normal_length =
+        std::sqrt(sg_.snr[kl] * sg_.snr[kl] + sg_.snv[kl] * sg_.snv[kl] +
+                  sg_.snz[kl] * sg_.snz[kl]);
+    span =
+        std::max(span, DefectSpan(sg_.guu[kl], sg_.guv[kl], sg_.gvv[kl],
+                                  sg_.auu[kl], sg_.auv[kl], sg_.avv[kl],
+                                  normal_length, poloidal_step, toroidal_step));
+  }
+  return span;
+}
+
+double DefectFade(double span) {
+  // applied in full up to kSpanFull and dropped from kSpanNone on, as
+  // PARVMEC's defect_fade
+  static constexpr double kSpanFull = 0.5;
+  static constexpr double kSpanNone = 2.0;
+  const double x =
+      std::clamp((kSpanNone - span) / (kSpanNone - kSpanFull), 0.0, 1.0);
+  return x * x * (3.0 - 2.0 * x);
+}
+
+void RegularizedIntegrals::update(const Eigen::VectorXd& bDotN,
+                                  double defect_fade) {
   if (s_.nZeta == 1) {
     // Axisymmetric plasma: the surface grid has a single toroidal plane, so the
     // toroidal integral is performed over nvper_ toroidal images instead.
-    updateAxisymmetric(bDotN);
+    updateAxisymmetric(bDotN, defect_fade);
     return;
   }
 
@@ -612,7 +673,7 @@ void RegularizedIntegrals::update(const Eigen::VectorXd& bDotN) {
       const SingularDefects defects =
           ComputeSingularDefects(TaylorPolynomialAt(sg_.rtay, klpRel),
                                  TaylorPolynomialAt(sg_.ztay, klpRel), source,
-                                 poloidal_step, toroidal_step);
+                                 poloidal_step, toroidal_step, defect_fade);
       const std::array<double, 5> single_layer =
           StencilWeights(defects.single_layer, poloidal_step, toroidal_step);
       const std::array<double, 5> double_layer =
@@ -660,7 +721,8 @@ void RegularizedIntegrals::update(const Eigen::VectorXd& bDotN) {
   }  // klp
 }
 
-void RegularizedIntegrals::updateAxisymmetric(const Eigen::VectorXd& bDotN) {
+void RegularizedIntegrals::updateAxisymmetric(const Eigen::VectorXd& bDotN,
+                                              double defect_fade) {
   // Axisymmetric (nZeta == 1) Green's-function regularization. The single
   // toroidal plane of the surface grid does not resolve the toroidal angle, so
   // the toroidal integral of the regularized Green's function is performed by
@@ -782,7 +844,7 @@ void RegularizedIntegrals::updateAxisymmetric(const Eigen::VectorXd& bDotN) {
       const SingularDefects defects =
           ComputeSingularDefects(TaylorPolynomialAt(sg_.rtay, klpRel),
                                  TaylorPolynomialAt(sg_.ztay, klpRel), source,
-                                 poloidal_step, toroidal_measure);
+                                 poloidal_step, toroidal_measure, defect_fade);
       const std::array<double, 5> single_layer =
           StencilWeights(defects.single_layer, poloidal_step, toroidal_measure);
       const std::array<double, 5> double_layer =
