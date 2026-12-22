@@ -63,6 +63,15 @@ runs:
         install_name_tool -id "${brew_prefix}/opt/libomp/lib/libomp.dylib" \
           "${prefix}/lib/libomp.dylib"
         codesign --force --sign - "${prefix}/lib/libomp.dylib"
+        if ! command -v gfortran >/dev/null && command -v gfortran-14 >/dev/null; then
+          ln -sfn "$(command -v gfortran-14)" "${brew_prefix}/bin/gfortran"
+        fi
+        if [ ! -e "${brew_prefix}/opt/gcc" ] && [ -d "${brew_prefix}/opt/gcc@14" ]; then
+          ln -sfn "${brew_prefix}/opt/gcc@14" "${brew_prefix}/opt/gcc"
+        fi
+        if [ -d "${brew_prefix}/opt/gcc/lib/gcc/14" ] && [ ! -e "${brew_prefix}/opt/gcc/lib/gcc/current" ]; then
+          ln -sfn 14 "${brew_prefix}/opt/gcc/lib/gcc/current"
+        fi
 
     - name: Cache the ClangEnzyme plugin
       id: cache
@@ -99,6 +108,7 @@ runs:
         echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
         echo "ENZYME_CC=${prefix}/bin/clang" >> "$GITHUB_ENV"
         echo "ENZYME_CXX=${prefix}/bin/clang++" >> "$GITHUB_ENV"
+        echo "FC=$(command -v gfortran-14 || command -v gfortran)" >> "$GITHUB_ENV"
         echo "LLVM_DIR=${prefix}/lib/cmake/llvm" >> "$GITHUB_ENV"
         echo "CLANG_DIR=${prefix}/lib/cmake/clang" >> "$GITHUB_ENV"
         echo "ENZYME_PREFIX_PATH=${prefix}" >> "$GITHUB_ENV"
