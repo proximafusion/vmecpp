@@ -74,6 +74,8 @@ struct LocalForceComposition {
   bool lasym = false;
   int ns = 0;
   int nsMaxF = 0;  // constraint RZ range upper bound
+  int rcon_offset = 0;
+  int lcfs_offset = -1;
   int nZeta = 0, nThetaEven = 0, nThetaReduced = 0, mpol = 0, ntor = 0,
       nnyq2 = 0;
   double tcon_multiplier = 0.0;
@@ -313,10 +315,10 @@ inline void ComputeLocalForceDensityWithProfiles(const double* geom,
   if (c->with_constraint) {
     // geometry blocks 16-19 carry the constraint coordinates and full-grid
     // derivatives; force blocks 16-19 receive the constraint outputs.
-    const double* rCon = geom + 16 * gS;
-    const double* zCon = geom + 17 * gS;
-    const double* ruFull = geom + 18 * gS;
-    const double* zuFull = geom + 19 * gS;
+    const double* rCon = geom + 16 * gS + c->rcon_offset;
+    const double* zCon = geom + 17 * gS + c->rcon_offset;
+    const double* ruFull = geom + 18 * gS + c->rcon_offset;
+    const double* zuFull = geom + 19 * gS + c->rcon_offset;
     double* gConEff = s;
     s += (c->nsMaxFIncludingLcfs - c->nsMinF) * nZnT;
     double* gCon = s;
@@ -393,14 +395,21 @@ inline void ComputeLocalForceDensityWithProfiles(const double* geom,
       // The boundary surface carries half the weight of an interior one.
       tcon[c->ns - 1 - c->nsMinF] = 0.5 * tcon[c->ns - 2 - c->nsMinF];
     }
-    const int lcfs = (c->nsMaxFIncludingLcfs - 1 - c->nsMinF) * nZnT;
+    const double* rCon_lcfs =
+        c->lcfs_offset >= 0
+            ? geom + 16 * gS + c->lcfs_offset
+            : rCon + (c->nsMaxFIncludingLcfs - 1 - c->nsMinF) * nZnT;
+    const double* zCon_lcfs =
+        c->lcfs_offset >= 0
+            ? geom + 17 * gS + c->lcfs_offset
+            : zCon + (c->nsMaxFIncludingLcfs - 1 - c->nsMinF) * nZnT;
     for (int jF = (c->nsMinF > 1 ? c->nsMinF : 1); jF < c->nsMaxFIncludingLcfs;
          ++jF) {
       const double sf = c->sqrtSF[jF - c->nsMinF1] * c->sqrtSF[jF - c->nsMinF1];
       for (int kl = 0; kl < nZnT; ++kl) {
         const int idx = (jF - c->nsMinF) * nZnT + kl;
-        rCon0[idx] = rCon[lcfs + kl] * sf;
-        zCon0[idx] = zCon[lcfs + kl] * sf;
+        rCon0[idx] = rCon_lcfs[kl] * sf;
+        zCon0[idx] = zCon_lcfs[kl] * sf;
       }
     }
     ComputeEffectiveConstraintForce(rCon, rCon0, zCon, zCon0, ruFull, zuFull,
