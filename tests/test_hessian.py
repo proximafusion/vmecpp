@@ -8,8 +8,8 @@ The Hessian-vector product is a central directional derivative of the analytic
 force (the gradient of VMEC's augmented functional), computed inside VMEC++:
 H v = (F(x + eps v) - F(x - eps v)) / (2 eps). It must be linear in v and agree
 with an independent finite difference of the force, and it restores the state.
-The exact product of an Enzyme build repeats to the last bit, and its product of
-a sparse direction matches the full transform.
+The exact product of an Enzyme build repeats to the last bit. Its product of a
+sparse direction matches the full transform.
 """
 
 from pathlib import Path
@@ -98,9 +98,8 @@ def test_a_repeated_exact_hvp_is_bitwise_equal():
     reason="the exact product needs an Enzyme-enabled build",
 )
 def test_an_exact_hvp_of_a_sparse_direction_matches_the_full_transform():
-    """The product of two modes on every third surface, which sums the geometry over its
-    coefficients, against a difference of products of dense directions, which transform
-    it whole."""
+    """The sparse product of two modes on every third surface against a difference of
+    dense products."""
     m = _vmecpp.VmecModel.create(_vmecpp.VmecINDATA.from_file(str(CTH_LIKE)), 11)
     m.evaluate(2, 2, True)
     size = np.asarray(m.get_state()).size

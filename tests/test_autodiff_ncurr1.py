@@ -302,3 +302,25 @@ def test_quasisymmetry_gradient_through_a_prescribed_current_solve() -> None:
             f"mode {(row, m, n)}: richardson={richardson}, exact={exact}, "
             f"relerr={relative_error}, fd_floor={fd_floor}"
         )
+
+
+def test_geometry_state_jvp_is_the_transpose_of_geometry_state_vjp() -> None:
+    """Coefficients and the poloidal flux, whose ncurr=1 tangent is chip_state_jvp."""
+    indata = _ncurr1_input()
+    _requires_exact_derivatives(indata)
+    model = _solved_model(indata)
+    model.evaluate(2, 2, True)
+    rng = np.random.default_rng(3)
+    state_dot = rng.standard_normal(np.asarray(model.get_state()).size)
+    coefficient_bar = rng.standard_normal(12 * model.ns * model.mpol * (model.ntor + 1))
+    poloidal_flux_bar = rng.standard_normal(model.ns)
+    coefficient_dot, poloidal_flux_dot = model.geometry_state_jvp(state_dot)
+    state_bar = np.asarray(model.geometry_state_vjp(coefficient_bar, poloidal_flux_bar))
+
+    assert np.abs(poloidal_flux_dot).max() > 0.0
+    np.testing.assert_allclose(
+        np.asarray(coefficient_dot) @ coefficient_bar
+        + np.asarray(poloidal_flux_dot) @ poloidal_flux_bar,
+        state_dot @ state_bar,
+        rtol=1.0e-12,
+    )

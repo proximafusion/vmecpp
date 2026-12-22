@@ -40,7 +40,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: enzyme-build
-          key: enzyme-${{ env.ENZYME_REF }}-llvm${{ env.LLVM_VERSION }}
+          # This key is no prefix of the keys of .github/actions/build-enzyme-objects.
+          key: enzyme-smoke-${{ env.ENZYME_REF }}-llvm${{ env.LLVM_VERSION }}
 
       - name: Build the ClangEnzyme plugin (pinned ${{ env.ENZYME_REF }})
         if: steps.enzyme-cache.outputs.cache-hit != 'true'
@@ -96,8 +97,8 @@ jobs:
             -DVMECPP_ENABLE_ENZYME=ON
             -DVMECPP_ENZYME_PLUGIN=${{ env.ENZYME_PLUGIN }}
         run: |
-          uv sync --reinstall-package vmecpp
-          uv run --with pytest pytest -q \
+          uv sync --extra test --reinstall-package vmecpp
+          uv run --no-sync pytest -q \
             tests/test_hessian.py \
             tests/test_external_optimizers.py \
             tests/test_joint_optimization.py \
@@ -109,7 +110,7 @@ jobs:
 
       - name: Run exact-HVP benchmark
         run: |
-          uv run python benchmarks/benchmark_exact_hvp.py | tee exact_hvp_benchmark.txt
+          uv run --no-sync python benchmarks/benchmark_exact_hvp.py | tee exact_hvp_benchmark.txt
           {
             echo "### Exact-HVP benchmark"
             echo '```text'

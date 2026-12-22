@@ -311,7 +311,8 @@ TEST_P(TwoRingTest, VacuumFieldVanishesOnTorus) {
 // the axisymmetric grid, whose toroidal integral is a sum over images, three-
 // dimensional grids with even and odd nzeta, and the full poloidal grid of
 // lasym; then the same on finer grids, where the error that remains is the
-// third-order defect of the sums at the source point
+// third-order defect of the sums at the source point; last a toroidal step
+// longer than the minor radius, where the defects are faded out
 INSTANTIATE_TEST_SUITE_P(
     TestNestor, TwoRingTest,
     ::testing::Values(TwoRingGrid{false, 1, 0, 1, 22, 5.0e-4},
@@ -321,6 +322,7 @@ INSTANTIATE_TEST_SUITE_P(
                       TwoRingGrid{false, 1, 0, 1, 32, 6.0e-5},
                       TwoRingGrid{false, 2, 4, 32, 44, 3.0e-5},
                       TwoRingGrid{false, 2, 4, 31, 44, 3.0e-5},
-                      TwoRingGrid{true, 2, 4, 32, 44, 3.0e-5}));
+                      TwoRingGrid{true, 2, 4, 32, 44, 3.0e-5},
+                      TwoRingGrid{false, 1, 2, 8, 22, 1.0e-2}));
 
 }  // namespace vmecpp

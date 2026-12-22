@@ -9,10 +9,20 @@ from typing import Optional, cast
 
 import jaxtyping as jt
 import numpy as np
-from simsopt._core.optimizable import Optimizable
-from simsopt._core.util import ObjectiveFailure
-from simsopt.geo.surfacerzfourier import SurfaceRZFourier
-from simsopt.util.mpi import MpiPartition
+
+try:
+    from simsopt._core.optimizable import Optimizable
+    from simsopt._core.util import ObjectiveFailure
+    from simsopt.geo.surfacerzfourier import SurfaceRZFourier
+    from simsopt.util.mpi import MpiPartition
+except ModuleNotFoundError as exc:
+    if (exc.name or "").split(".")[0] == "simsopt":
+        msg = (
+            "vmecpp.simsopt_compat requires simsopt; "
+            'install it with `pip install "vmecpp[simsopt]"`.'
+        )
+        raise ModuleNotFoundError(msg, name=exc.name) from exc
+    raise
 
 import vmecpp
 from vmecpp import (  # noqa: F401

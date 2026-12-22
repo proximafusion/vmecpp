@@ -2775,12 +2775,27 @@ void IdealMhdModel::applyExactForceJacobian(const double* geomP,
                                             FourierForces& m_physical_f,
                                             FourierForces& m_decomposed_hv,
                                             bool fix_m1_gauge) {
-  LocalForceComposition comp = makeLocalForceComposition(geom_stride);
-  const int nForce = comp.force_stride;
+  constexpr int kExactForceTile = 13;
+  const LocalForceComposition full = makeLocalForceComposition(geom_stride);
+  const int nZnT = full.nZnT;
+  const bool tiled = r_.nsMinF == 0 && r_.nsMinF1 == 0 &&
+                     r_.nsMaxFIncludingLcfs == m_fc_.ns &&
+                     m_fc_.ns > kExactForceTile;
+  LocalForceComposition sizing = full;
+  if (tiled) {
+    const int max_surfaces = kExactForceTile + 1;
+    sizing.nsMinF = 0;
+    sizing.nsMinH = 0;
+    sizing.nsMaxH = std::min(m_fc_.ns - 1, max_surfaces);
+    sizing.nsMaxF = std::min(r_.nsMaxF, max_surfaces);
+    sizing.nsMaxFIncludingLcfs = max_surfaces;
+    sizing.force_stride = max_surfaces * nZnT;
+  }
 
-  const std::size_t nWork = static_cast<std::size_t>(LocalForceWorkSize(comp));
+  const std::size_t nWork =
+      static_cast<std::size_t>(LocalForceWorkSize(sizing));
   const std::size_t nForceTotal =
-      static_cast<std::size_t>(kLocalForceBlocks) * nForce;
+      static_cast<std::size_t>(kLocalForceBlocks) * sizing.force_stride;
   if (exact_work_.size() != nWork || exact_force_.size() != nForceTotal) {
     exact_work_.assign(nWork, 0.0);
     exact_dwork_.assign(nWork, 0.0);
@@ -2788,15 +2803,54 @@ void IdealMhdModel::applyExactForceJacobian(const double* geomP,
     exact_dforce_.assign(nForceTotal, 0.0);
   }
 
-  // single nonlinear forward pass: J_g . (T v)
-  ExactForceDensityJvp(geomP, dgeom, exact_work_.data(), exact_dwork_.data(),
-                       exact_force_.data(), exact_dforce_.data(), &comp);
+  if (!tiled) {
+    ExactForceDensityJvp(geomP, dgeom, exact_work_.data(), exact_dwork_.data(),
+                         exact_force_.data(), exact_dforce_.data(), &full);
+    scatterForceDensityTangent(exact_dforce_.data(), 0,
+                               full.nsMaxFIncludingLcfs - full.nsMinF,
+                               full.force_stride);
+  } else {
+    for (int s0 = 0; s0 < m_fc_.ns; s0 += kExactForceTile) {
+      int s1 = std::min(m_fc_.ns, s0 + kExactForceTile);
+      if (m_fc_.ns - s1 == 1) {
+        s1 = m_fc_.ns;
+      }
+      LocalForceComposition sub = full;
+      sub.nsMinF = s0;
+      sub.nsMinH = std::max(0, s0 - 1);
+      sub.nsMaxH = std::min(m_fc_.ns - 1, s1);
+      sub.jMaxRZ = std::min(full.jMaxRZ, s1);
+      sub.nsMaxF = std::min(r_.nsMaxF, s1);
+      sub.nsMaxFIncludingLcfs = s1;
+      sub.force_stride = (s1 - s0) * nZnT;
+      sub.rcon_offset = s0 * nZnT;
+      sub.lcfs_offset = (m_fc_.ns - 1) * nZnT;
+      sub.sqrtSH = m_p_.sqrtSH.data() + sub.nsMinH;
+      sub.chipH = m_p_.chipH.data() + sub.nsMinH;
+      sub.presH = m_p_.presH.data() + sub.nsMinH;
+      sub.currH = m_p_.currH.data() + sub.nsMinH;
+      ExactForceDensityJvp(geomP, dgeom, exact_work_.data(),
+                           exact_dwork_.data(), exact_force_.data(),
+                           exact_dforce_.data(), &sub);
+      scatterForceDensityTangent(exact_dforce_.data(), s0, s1,
+                                 sub.force_stride);
+      if (s1 == m_fc_.ns) {
+        break;
+      }
+    }
+  }
 
-  // scatter the force-density tangent into the real-space force members
+  decomposeForceTangent(m_physical_f, m_decomposed_hv, fix_m1_gauge);
+}
+
+void IdealMhdModel::scatterForceDensityTangent(const double* dforce, int s0,
+                                               int s1, int nForce) {
+  const int nZnT = s_.nZnT;
   auto put = [&](int block, Eigen::VectorXd& dst) {
-    const int n = static_cast<int>(dst.size());
-    for (int i = 0; i < n; ++i) {
-      dst[i] = exact_dforce_[block * nForce + i];
+    const int start = s0 * nZnT;
+    const int end = std::min(static_cast<int>(dst.size()), s1 * nZnT);
+    for (int i = start; i < end; ++i) {
+      dst[i] = dforce[block * nForce + (i - start)];
     }
   };
   put(0, armn_e);
@@ -2821,14 +2875,47 @@ void IdealMhdModel::applyExactForceJacobian(const double* geomP,
   put(17, frcon_o);
   put(18, fzcon_e);
   put(19, fzcon_o);
+}
 
+void IdealMhdModel::decomposeForceTangent(FourierForces& m_physical_f,
+                                          FourierForces& m_decomposed,
+                                          bool fix_m1_gauge) {
   // linear forward transform and preconditioner decomposition, mirroring the
   // tail of update()
   forcesToFourier(m_physical_f);
-  m_physical_f.decomposeInto(m_decomposed_hv, m_p_.scalxc);
-  m_decomposed_hv.m1Constraint(1.0 / std::numbers::sqrt2, signOfJacobian);
+  m_physical_f.decomposeInto(m_decomposed, m_p_.scalxc);
+  m_decomposed.m1Constraint(1.0 / std::numbers::sqrt2, signOfJacobian);
   if (fix_m1_gauge) {
-    m_decomposed_hv.zeroZForceForM1();
+    m_decomposed.zeroZForceForM1();
+  }
+}
+
+void IdealMhdModel::profileJvp(const double* geomP, int geom_stride,
+                               const double* presH_dot, const double* chipH_dot,
+                               const double* currH_dot,
+                               FourierForces& m_physical_f,
+                               FourierForces& m_decomposed_out,
+                               double* m_chip_dot) {
+  LocalForceComposition comp = makeLocalForceComposition(geom_stride);
+  const int nForce = comp.force_stride;
+  const int nH = r_.nsMaxH - r_.nsMinH;
+  const int nWork = LocalForceWorkSize(comp);
+  std::vector<double> work(nWork, 0.0);
+  std::vector<double> dwork(nWork, 0.0);
+  std::vector<double> force(kLocalForceBlocks * nForce, 0.0);
+  std::vector<double> dforce(kLocalForceBlocks * nForce, 0.0);
+  // A constant geometry reads uninitialized shadow memory; a zero geometry
+  // tangent does not.
+  const std::vector<double> dgeom(20 * static_cast<std::size_t>(geom_stride),
+                                  0.0);
+  ExactForceDensityProfileJvp(geomP, dgeom.data(), work.data(), dwork.data(),
+                              force.data(), dforce.data(), &comp, presH_dot,
+                              chipH_dot, currH_dot);
+  scatterForceDensityTangent(dforce.data(), 0,
+                             comp.nsMaxFIncludingLcfs - comp.nsMinF, nForce);
+  decomposeForceTangent(m_physical_f, m_decomposed_out, /*fix_m1_gauge=*/true);
+  for (int jH = 0; jH < nH; ++jH) {
+    m_chip_dot[jH] = ncurr == 1 ? dforce[20 * nForce + jH] : chipH_dot[jH];
   }
 }
 
@@ -3398,9 +3485,12 @@ void IdealMhdModel::profileVjp(const double* geomP, int geom_stride,
   std::vector<double> work(nWork, 0.0);
   std::vector<double> work_bar(nWork, 0.0);
   std::vector<double> force(kLocalForceBlocks * nForce, 0.0);
-  ExactForceDensityProfileVjp(geomP, work.data(), work_bar.data(), force.data(),
-                              force_bar.data(), &comp, m_presH_bar, m_chipH_bar,
-                              m_currH_bar);
+  // A constant geometry reads uninitialized shadow memory; a discarded
+  // geometry cotangent does not.
+  std::vector<double> geom_bar(20 * static_cast<std::size_t>(geom_stride), 0.0);
+  ExactForceDensityProfileVjp(geomP, geom_bar.data(), work.data(),
+                              work_bar.data(), force.data(), force_bar.data(),
+                              &comp, m_presH_bar, m_chipH_bar, m_currH_bar);
   if (ncurr != 1) {
     for (int jH = 0; jH < nH; ++jH) {
       m_chipH_bar[jH] += chip_bar[jH];

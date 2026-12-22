@@ -15,12 +15,21 @@
 
 namespace vmecpp {
 
+// 1 for a span up to 0.5, 0 from 2 on, a smooth step between.
+double DefectFade(double span);
+
 class RegularizedIntegrals {
  public:
   RegularizedIntegrals(const Sizes* s, const TangentialPartitioning* tp,
                        const SurfaceGeometry* sg);
 
-  void update(const Eigen::VectorXd& bDotN);
+  // defect_fade multiplies the source-point corrections of the trapezoidal
+  // sums (DefectFade of the largest LocalDefectSpan over the surface).
+  void update(const Eigen::VectorXd& bDotN, double defect_fade = 1.0);
+
+  // Largest ratio of grid step to radius of curvature over the source points
+  // of this thread.
+  double LocalDefectSpan() const;
 
   Eigen::VectorXd gsave;
   Eigen::VectorXd dsave;
@@ -53,7 +62,7 @@ class RegularizedIntegrals {
   // Axisymmetric (nZeta == 1) specialization of update(): performs the toroidal
   // integral by summing over nvper_ toroidal images of the evaluation point,
   // since the single-plane surface grid does not resolve the toroidal angle.
-  void updateAxisymmetric(const Eigen::VectorXd& bDotN);
+  void updateAxisymmetric(const Eigen::VectorXd& bDotN, double defect_fade);
 };
 
 }  // namespace vmecpp
