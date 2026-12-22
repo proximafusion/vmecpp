@@ -1,0 +1,29 @@
+name: Check README table of contents
+
+on:
+  pull_request:
+    paths:
+      - README.md
+      - pyproject.toml
+      - .github/workflows/readme_toc.yml
+  push:
+    branches:
+      - main
+    paths:
+      - README.md
+      - pyproject.toml
+      - .github/workflows/readme_toc.yml
+
+jobs:
+  check-toc:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Runs rule MD073 as configured in [tool.rumdl] in pyproject.toml.
+      # Fix locally with `pip install rumdl && rumdl check --fix README.md`.
+      - uses: rvben/rumdl@v0
+        with:
+          version: "0.3.10"
+          path: README.md

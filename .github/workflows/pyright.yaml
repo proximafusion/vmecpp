@@ -2,6 +2,7 @@ name: Python Type Checking
 
 on:
   pull_request:
+  merge_group:
   push:
     branches:
       - main
@@ -33,7 +34,7 @@ jobs:
       # without installing and building the entire vmecpp project
       - run: |
           uv venv .venv
-          uv pip install .
+          uv pip install ".[simsopt]"
 
       - run: echo "$PWD/.venv/bin" >> $GITHUB_PATH
       - uses: jakebailey/pyright-action@v2
