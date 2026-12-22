@@ -1382,16 +1382,29 @@ struct WOutFileContents {
 // that would normally end up in the various output file(s).
 struct OutputQuantities {
   VmecInternalResults vmec_internal_results;
+  // Consumed by ComputeBSubSOnHalfGrid and reset right after it on a full run
+  // (checkpoint == VmecCheckpoint::NONE); kept when returning early at a
+  // checkpoint.
   RemainingMetric remaining_metric;
+  // Consumed by ComputeThreed1FreeBoundary and reset by ReleaseIntermediates at
+  // the end of a full run (checkpoint == VmecCheckpoint::NONE); kept when
+  // returning early at a checkpoint.
   CylindricalComponentsOfB b_cylindrical;
   BSubSHalf bsubs_half;
   BSubSFull bsubs_full;
   CovariantBDerivatives covariant_b_derivatives;
   JxBOutFileContents jxbout;
+  // Consumed by ComputeMercierStability and reset right after it on a full run
+  // (checkpoint == VmecCheckpoint::NONE); kept when returning early at a
+  // checkpoint.
   MercierStabilityIntermediateQuantities mercier_intermediate;
   MercierFileContents mercier;
+  // The arrays are released after ComputeWOutFileContents on a full run.
+  // Keep beta_axis for serialization.
   Threed1FirstTableIntermediate threed1_first_table_intermediate;
   Threed1FirstTable threed1_first_table;
+  // The arrays are released after ComputeThreed1ShafranovIntegrals on a
+  // full run. Keep the scalar diagnostics for serialization.
   Threed1GeometricAndMagneticQuantitiesIntermediate
       threed1_geometric_magnetic_intermediate;
   Threed1GeometricAndMagneticQuantities threed1_geometric_magnetic;
@@ -1405,6 +1418,11 @@ struct OutputQuantities {
 
   bool operator==(const OutputQuantities&) const = default;
   bool operator!=(const OutputQuantities& o) const { return !(*this == o); }
+
+  // Release the cylindrical and first-table arrays after their last use.
+  // On a full run Save writes empty arrays and preserves computed scalars.
+  // Checkpoints retain all intermediate arrays computed so far.
+  void ReleaseIntermediates();
 
   // Write the output quantities to the HDF5 file at the specified path.
   // If a file already exists, it is overwritten. A file HDF5 cannot create or
