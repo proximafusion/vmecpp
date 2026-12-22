@@ -98,64 +98,121 @@ def _surface_fields(geometry: Geometry, s, theta, zeta):
     toroidal = _radial_jet(geometry.toroidal_flux, s)[1]
     poloidal = _radial_jet(geometry.poloidal_flux, s)[1]
 
-    def frame(shift_theta, shift_zeta):
-        m_theta = jnp.outer(theta + shift_theta, m)
-        n_zeta = jnp.outer(zeta + shift_zeta, n)
-        cos_m, sin_m = jnp.cos(m_theta), jnp.sin(m_theta)
-        cos_n, sin_n = jnp.cos(n_zeta), jnp.sin(n_zeta)
-        d_cos_m, d_sin_m = -m * sin_m, m * cos_m
-        d_cos_n, d_sin_n = -n * sin_n, n * cos_n
+    m_theta = jnp.outer(theta, m)
+    n_zeta = jnp.outer(zeta, n)
+    cos_m, sin_m = jnp.cos(m_theta), jnp.sin(m_theta)
+    cos_n, sin_n = jnp.cos(n_zeta), jnp.sin(n_zeta)
+    d_cos_m, d_sin_m = -m * sin_m, m * cos_m
+    d_cos_n, d_sin_n = -n * sin_n, n * cos_n
+    m2 = m * m
+    n2 = n * n
+    d2_cos_m, d2_sin_m = -m2 * cos_m, -m2 * sin_m
+    d2_cos_n, d2_sin_n = -n2 * cos_n, -n2 * sin_n
 
-        def grid(values, pol_c, pol_s, tor_c, tor_s):
-            cc, ss, sc, cs = values
-            return (
-                pol_c @ cc @ tor_c.T
-                + pol_s @ ss @ tor_s.T
-                + pol_s @ sc @ tor_c.T
-                + pol_c @ cs @ tor_s.T
+    def grid(values, pol_c, pol_s, tor_c, tor_s):
+        cc, ss, sc, cs = values
+        return (
+            pol_c @ cc @ tor_c.T
+            + pol_s @ ss @ tor_s.T
+            + pol_s @ sc @ tor_c.T
+            + pol_c @ cs @ tor_s.T
+        )
+
+    plain = (cos_m, sin_m, cos_n, sin_n)
+    along_theta = (d_cos_m, d_sin_m, cos_n, sin_n)
+    along_zeta = (cos_m, sin_m, d_cos_n, d_sin_n)
+    along_theta2 = (d2_cos_m, d2_sin_m, cos_n, sin_n)
+    along_theta_zeta = (d_cos_m, d_sin_m, d_cos_n, d_sin_n)
+    along_zeta2 = (cos_m, sin_m, d2_cos_n, d2_sin_n)
+
+    r = grid(r_series[0], *plain)
+    r_s = grid(r_series[1], *plain)
+    r_theta = grid(r_series[0], *along_theta)
+    r_zeta = grid(r_series[0], *along_zeta)
+    z_s = grid(z_series[1], *plain)
+    z_theta = grid(z_series[0], *along_theta)
+    z_zeta = grid(z_series[0], *along_zeta)
+    lambda_theta = grid(lambda_value, *along_theta)
+    lambda_zeta = grid(lambda_value, *along_zeta)
+
+    r_s_theta = grid(r_series[1], *along_theta)
+    r_s_zeta = grid(r_series[1], *along_zeta)
+    r_theta2 = grid(r_series[0], *along_theta2)
+    r_theta_zeta = grid(r_series[0], *along_theta_zeta)
+    r_zeta2 = grid(r_series[0], *along_zeta2)
+    z_s_theta = grid(z_series[1], *along_theta)
+    z_s_zeta = grid(z_series[1], *along_zeta)
+    z_theta2 = grid(z_series[0], *along_theta2)
+    z_theta_zeta = grid(z_series[0], *along_theta_zeta)
+    z_zeta2 = grid(z_series[0], *along_zeta2)
+    lambda_theta2 = grid(lambda_value, *along_theta2)
+    lambda_theta_zeta = grid(lambda_value, *along_theta_zeta)
+    lambda_zeta2 = grid(lambda_value, *along_zeta2)
+
+    cross = r_theta * z_s - r_s * z_theta
+    sqrt_g = r * cross
+    scale = 2.0 * jnp.pi * _JACOBIAN_MAGNITUDE(sqrt_g)
+    b_sup_theta = (poloidal - toroidal * lambda_zeta) / scale
+    b_sup_zeta = toroidal * (1.0 + lambda_theta) / scale
+    g_theta_theta = r_theta**2 + z_theta**2
+    g_theta_zeta = r_theta * r_zeta + z_theta * z_zeta
+    g_zeta_zeta = r_zeta**2 + r**2 + z_zeta**2
+    b_sub_theta = b_sup_theta * g_theta_theta + b_sup_zeta * g_theta_zeta
+    b_sub_zeta = b_sup_theta * g_theta_zeta + b_sup_zeta * g_zeta_zeta
+    mod_b = jnp.sqrt(b_sup_theta * b_sub_theta + b_sup_zeta * b_sub_zeta)
+
+    def d_mod_b(dr, dr_s, dr_u, dr_v, dz_s, dz_u, dz_v, dl_u, dl_v):
+        d_sqrt_g = dr * cross + r * (
+            dr_u * z_s + r_theta * dz_s - dr_s * z_theta - r_s * dz_u
+        )
+        d_scale_ratio = d_sqrt_g / sqrt_g
+        d_b_sup_u = (-toroidal * dl_v) / scale - b_sup_theta * d_scale_ratio
+        d_b_sup_v = (toroidal * dl_u) / scale - b_sup_zeta * d_scale_ratio
+        d_g_uu = 2.0 * (r_theta * dr_u + z_theta * dz_u)
+        d_g_uv = dr_u * r_zeta + r_theta * dr_v + dz_u * z_zeta + z_theta * dz_v
+        d_g_vv = 2.0 * (r_zeta * dr_v + r * dr + z_zeta * dz_v)
+        return (
+            d_b_sup_u * b_sub_theta
+            + d_b_sup_v * b_sub_zeta
+            + 0.5
+            * (
+                b_sup_theta**2 * d_g_uu
+                + 2.0 * b_sup_theta * b_sup_zeta * d_g_uv
+                + b_sup_zeta**2 * d_g_vv
             )
+        ) / mod_b
 
-        plain = (cos_m, sin_m, cos_n, sin_n)
-        along_theta = (d_cos_m, d_sin_m, cos_n, sin_n)
-        along_zeta = (cos_m, sin_m, d_cos_n, d_sin_n)
-        r = grid(r_series[0], *plain)
-        r_s = grid(r_series[1], *plain)
-        r_theta = grid(r_series[0], *along_theta)
-        r_zeta = grid(r_series[0], *along_zeta)
-        z_s = grid(z_series[1], *plain)
-        z_theta = grid(z_series[0], *along_theta)
-        z_zeta = grid(z_series[0], *along_zeta)
-        lambda_theta = grid(lambda_value, *along_theta)
-        lambda_zeta = grid(lambda_value, *along_zeta)
-
-        sqrt_g = r * (r_theta * z_s - r_s * z_theta)
-        scale = 2.0 * jnp.pi * _JACOBIAN_MAGNITUDE(sqrt_g)
-        b_sup_theta = (poloidal - toroidal * lambda_zeta) / scale
-        b_sup_zeta = toroidal * (1.0 + lambda_theta) / scale
-        g_theta_theta = r_theta**2 + z_theta**2
-        g_theta_zeta = r_theta * r_zeta + z_theta * z_zeta
-        g_zeta_zeta = r_zeta**2 + r**2 + z_zeta**2
-        b_sub_theta = b_sup_theta * g_theta_theta + b_sup_zeta * g_theta_zeta
-        b_sub_zeta = b_sup_theta * g_theta_zeta + b_sup_zeta * g_zeta_zeta
-        mod_b = jnp.sqrt(b_sup_theta * b_sub_theta + b_sup_zeta * b_sub_zeta)
-        return mod_b, {
-            "sqrt_g": sqrt_g,
-            "b_sup_theta": b_sup_theta,
-            "b_sup_zeta": b_sup_zeta,
-            "b_sub_theta": b_sub_theta,
-            "b_sub_zeta": b_sub_zeta,
-            "mod_b": mod_b,
-            "iota": poloidal / toroidal,
-        }
-
-    fields = frame(0.0, 0.0)[1]
-    fields["d_mod_b_d_theta"] = jax.jvp(
-        lambda shift: frame(shift, 0.0)[0], (0.0,), (1.0,)
-    )[1]
-    fields["d_mod_b_d_zeta"] = jax.jvp(
-        lambda shift: frame(0.0, shift)[0], (0.0,), (1.0,)
-    )[1]
-    return fields
+    return {
+        "sqrt_g": sqrt_g,
+        "b_sup_theta": b_sup_theta,
+        "b_sup_zeta": b_sup_zeta,
+        "b_sub_theta": b_sub_theta,
+        "b_sub_zeta": b_sub_zeta,
+        "mod_b": mod_b,
+        "iota": poloidal / toroidal,
+        "d_mod_b_d_theta": d_mod_b(
+            r_theta,
+            r_s_theta,
+            r_theta2,
+            r_theta_zeta,
+            z_s_theta,
+            z_theta2,
+            z_theta_zeta,
+            lambda_theta2,
+            lambda_theta_zeta,
+        ),
+        "d_mod_b_d_zeta": d_mod_b(
+            r_zeta,
+            r_s_zeta,
+            r_theta_zeta,
+            r_zeta2,
+            z_s_zeta,
+            z_theta_zeta,
+            z_zeta2,
+            lambda_theta_zeta,
+            lambda_zeta2,
+        ),
+    }
 
 
 def quasisymmetry_residuals(

@@ -2941,6 +2941,7 @@ def _run_traced(
     max_threads: int | None,
     verbose: bool | int | OutputMode,
     restart_from: VmecOutput | VmecWOut | None,
+    raise_on_failure: bool,
 ) -> VmecOutput:
     """Run() for a boundary ``rbc, zbs`` that JAX differentiates or traces.
 
@@ -2982,7 +2983,7 @@ def _run_traced(
     shape = np.shape(vmec_input.rbc)
     profiles = {
         name: getattr(vmec_input, name)
-        for name in autodiff_wout.PROFILE_PARAMETERS
+        for name in (*autodiff_wout.PROFILE_PARAMETERS, "phiedge")
         if isinstance(getattr(vmec_input, name), jax.core.Tracer)
     }
     # concrete placeholders; the forward solve receives the traced values
@@ -2991,7 +2992,10 @@ def _run_traced(
         update={"rbc": np.zeros(shape), "zbs": np.zeros(shape), **placeholders}
     )
     solver = autodiff._RunSolver(
-        template, max_threads=max_threads, verbose=_output_mode(verbose).value
+        template,
+        raise_on_failure=raise_on_failure,
+        max_threads=max_threads,
+        verbose=_output_mode(verbose).value,
     )
     with enable_x64(True):
         boundary = jax.numpy.stack(
@@ -3004,7 +3008,11 @@ def _run_traced(
         extra = jax.lax.stop_gradient(extra)
         mass_half, iotas, buco = jax.numpy.split(extra[:-1], 3)
         # the solver's profiles, with the derivative of their parameterization
-        half = autodiff_wout.half_grid_profiles(template, solver.ns, profiles)
+        half = autodiff_wout.half_grid_profiles(
+            template,
+            solver.ns,
+            {name: value for name, value in profiles.items() if name != "phiedge"},
+        )
         half = half - jax.lax.stop_gradient(half)
         mass_half, iotas, buco = (
             mass_half + half[0],
@@ -3047,7 +3055,10 @@ def _run_traced(
             fields = {**forward["wout_fields"], **echoes}
             others = forward["tables"]
         quantities = autodiff_wout.wout_quantities(
-            geometry, template, mass_half=mass_half, **profile
+            geometry,
+            template.model_copy(update={"phiedge": vmec_input.phiedge}),
+            mass_half=mass_half,
+            **profile,
         )
     wout = VmecWOut.model_construct(**{**fields, **quantities})
     return VmecOutput.model_construct(input=vmec_input, wout=wout, **others)
@@ -3222,6 +3233,7 @@ def run(
     verbose: bool | int | OutputMode = OutputMode.PROGRESS,
     restart_from: VmecOutput | VmecWOut | None = None,
     iteration_callback: typing.Callable[[SolverState], bool | None] | None = None,
+    raise_on_failure: bool = True,
 ) -> VmecOutput:
     """Run VMEC++ using the provided input. This is the main entrypoint for both fixed-
     and free-boundary calculations.
@@ -3253,6 +3265,11 @@ def run(
             value that does not convert to a bool stops the run with a ``TypeError``. With
             ``ncurr = 1`` the callback may change the values of ``state.curr_h``, the
             enclosed current the following force evaluations prescribe.
+        raise_on_failure: if false, a run that fails to converge returns NaN in every traced
+            field of the output, and NaN derivatives, instead of raising. This uses the
+            differentiable fixed-boundary solver, so it is limited like a traced boundary:
+            no C++ tables, and no ``restart_from``, ``magnetic_field`` or ``iteration_callback``.
+            Input-validation errors still raise.
 
     If `input.mpol` and/or `input.ntor` is a sequence rather than a plain int, `run` performs
     continuation in Fourier resolution: each entry pairs with the corresponding `input.ns_array`
@@ -3270,14 +3287,23 @@ def run(
     """
     input = VmecInput.model_validate(input)
 
-    traceable = ("rbc", "zbs", *autodiff_wout.PROFILE_PARAMETERS)
-    if any(isinstance(getattr(input, name), jax.core.Tracer) for name in traceable):
+    traceable = ("rbc", "zbs", "phiedge", *autodiff_wout.PROFILE_PARAMETERS)
+    if not raise_on_failure or any(
+        isinstance(getattr(input, name), jax.core.Tracer) for name in traceable
+    ):
+        if iteration_callback is not None:
+            msg = "run() with a traced boundary does not support iteration_callback"
+            raise NotImplementedError(msg)
+        if max_threads is not None and max_threads <= 0:
+            msg = "The number of threads must be >=1; pass None to use all available threads"
+            raise ValueError(msg)
         return _run_traced(
             input,
             magnetic_field,
             max_threads=max_threads,
             verbose=verbose,
             restart_from=restart_from,
+            raise_on_failure=raise_on_failure,
         )
 
     if not isinstance(input.mpol, int) or not isinstance(input.ntor, int):

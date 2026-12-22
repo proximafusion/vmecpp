@@ -15,7 +15,7 @@
 [![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE.txt)
 ![Python version](https://img.shields.io/badge/python-3.10-blue)
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.14800158.svg)](https://doi.org/10.5281/zenodo.14800158)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25012184.svg)](https://doi.org/10.5281/zenodo.25012184)
 
 [![CI](https://github.com/proximafusion/vmecpp/actions/workflows/tests.yaml/badge.svg)](https://github.com/proximafusion/vmecpp/actions/workflows/tests.yaml)
 [![C++ core tests](https://github.com/proximafusion/vmecpp/actions/workflows/test_bazel.yaml/badge.svg)](https://github.com/proximafusion/vmecpp/actions/workflows/test_bazel.yaml)
@@ -46,6 +46,7 @@ See [below](#differences-with-respect-to-parvmecvmec2000) for more details.
 
 ## Table of Contents
 
+<!-- toc -->
 - [Usage](#usage)
   - [As a Python package](#as-a-python-package)
   - [With SIMSOPT](#with-simsopt)
@@ -53,18 +54,21 @@ See [below](#differences-with-respect-to-parvmecvmec2000) for more details.
   - [As a command line tool](#as-a-command-line-tool)
   - [As a Docker image](#as-a-docker-image)
 - [Installation](#installation)
-  - [Ubuntu](#ubuntudebian)
-  - [Arch](#arch-linux)
+  - [Ubuntu/Debian](#ubuntudebian)
+  - [Arch Linux](#arch-linux)
   - [Fedora](#fedora)
   - [MacOS](#macos)
-  - [With Nix](#with-nix)
+  - [With Nix (Community support)](#with-nix-community-support)
   - [As part of a conda environment](#as-part-of-a-conda-environment)
   - [C++ build from source](#c-build-from-source)
 - [Hot restart](#hot-restart)
+  - [Example](#example)
+- [Full tests and validation against the reference Fortran VMEC v8.52](#full-tests-and-validation-against-the-reference-fortran-vmec-v852)
 - [Differences with respect to PARVMEC/VMEC2000](#differences-with-respect-to-parvmecvmec2000)
-- [Roadmap](#roadmap)
+  - [Limitations with respect to the Fortran implementations](#limitations-with-respect-to-the-fortran-implementations)
 - [Related repositories](#related-repositories)
 - [License](#license)
+<!-- tocstop -->
 
 <!-- SPHINX-START1 -->
 
@@ -112,6 +116,7 @@ and interact with `vmecpp`'s state from a Python repl, or generate animations of
 
 [SIMSOPT](https://simsopt.readthedocs.io) is a popular stellarator optimization framework.
 VMEC++ implements a SIMSOPT-friendly wrapper that makes it easy to use it with SIMSOPT.
+Install the optional `simsopt` extra with `pip install "vmecpp[simsopt]"`.
 
 ```python
 import vmecpp.simsopt_compat
@@ -204,7 +209,7 @@ The easiest method for installing `vmecpp` is using pip:
 pip install vmecpp
 ```
 
-For usage as part of MPI-parallelized SIMSOPT applications, you might want to also install MPI on your machine and `pip install mpi4py`.
+To include the optional SIMSOPT wrapper (`vmecpp.simsopt_compat`), install `pip install "vmecpp[simsopt]"`. For usage as part of MPI-parallelized SIMSOPT applications, you might want to also install MPI on your machine and `pip install mpi4py`.
 
 Alternatively you can build the latest `vmecpp` directly from source according to the appropriate instructions below.
 
