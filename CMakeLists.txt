@@ -222,6 +222,20 @@ include_directories(${abseil-cpp_SOURCE_DIR})
 # specified relative to `${PROJECT_SOURCE_DIR}/src/vmecpp/cpp`.
 include_directories(${PROJECT_SOURCE_DIR}/src/vmecpp/cpp)
 
+# Optional CUDA acceleration, enabled before add_subdirectory(src).
+option(VMECPP_USE_CUDA "Enable optional CUDA GPU acceleration (requires the CUDA toolkit)" OFF)
+if(VMECPP_USE_CUDA)
+  enable_language(CUDA)
+  find_package(CUDAToolkit REQUIRED)
+  set(CMAKE_CUDA_STANDARD 20)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr -Xcompiler=-fPIC")
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES "70;80;89")
+  endif()
+  message(STATUS "VMECPP_USE_CUDA: enabled, CUDA arches=${CMAKE_CUDA_ARCHITECTURES}")
+endif()
+
 # Assemble the VMEC++ source tree.
 # Start out with ABSCAB sources - no need for a separate library for ABSCAB.
 set(vmecpp_sources ${abscab_sources})
@@ -239,7 +253,8 @@ function(vmecpp_add_core target)
     set_target_properties(${target} PROPERTIES
       LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/glibc-hwcaps/${CORE_HWCAPS_SUBDIR}")
   endif()
-  target_compile_options(${target} PRIVATE ${CORE_COMPILE_OPTIONS})
+  target_compile_options(${target} PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:${CORE_COMPILE_OPTIONS}>)
 
   target_link_libraries(${target} PUBLIC vmecpp_hdf5_netcdf)
   target_link_libraries(${target} PUBLIC nlohmann_json::nlohmann_json)
@@ -247,6 +262,11 @@ function(vmecpp_add_core target)
     absl::synchronization absl::strings absl::str_format absl::log
     absl::log_initialize absl::log_globals
     absl::string_view absl::check absl::status absl::statusor)
+
+  if(VMECPP_USE_CUDA)
+    target_link_libraries(${target} PRIVATE CUDA::cudart)
+    target_compile_definitions(${target} PUBLIC VMECPP_USE_CUDA)
+  endif()
 
   if(VMECPP_USE_FFTX)
     # Built per variant: the codelets must match the ISA of the core linking them.
@@ -293,9 +313,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
    CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
   set(VMECPP_HWCAPS_DISPATCH_DEFAULT ON)
 endif()
+set(_hwcaps_option_default ${VMECPP_HWCAPS_DISPATCH_DEFAULT})
+if(VMECPP_USE_CUDA)
+  set(_hwcaps_option_default OFF)
+endif()
 option(VMECPP_HWCAPS_DISPATCH
        "Also build x86-64-v3 core variant selected at load time via glibc-hwcaps"
-       ${VMECPP_HWCAPS_DISPATCH_DEFAULT})
+       ${_hwcaps_option_default})
 if(VMECPP_HWCAPS_DISPATCH)
   if(NOT VMECPP_HWCAPS_DISPATCH_DEFAULT)
     message(FATAL_ERROR

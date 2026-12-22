@@ -21,6 +21,9 @@
 #include "vmecpp/free_boundary/free_boundary_base/free_boundary_base.h"
 #include "vmecpp/free_boundary/mgrid_provider/mgrid_provider.h"
 #include "vmecpp/free_boundary/nestor/nestor.h"
+#ifdef VMECPP_USE_CUDA
+#include "vmecpp/free_boundary/nestor/nestor_cuda.h"
+#endif  // VMECPP_USE_CUDA
 #include "vmecpp/free_boundary/tangential_partitioning/tangential_partitioning.h"
 #include "vmecpp/vmec/boundaries/boundaries.h"
 #include "vmecpp/vmec/fourier_forces/fourier_forces.h"
@@ -370,6 +373,11 @@ class Vmec {
   // One row per vacuum thread for SumOverThreads, wide enough for the widest
   // sum of the vacuum team, which is the response matrix.
   Eigen::VectorXd vacuum_reduce_slots_;
+
+#ifdef VMECPP_USE_CUDA
+  // Shared GPU workspace for MGrid-backed NESTOR free-boundary solves.
+  std::unique_ptr<NestorCudaState> nestor_cuda_;
+#endif  // VMECPP_USE_CUDA
 
  private:
   enum class SolveEqLoopStatus : std::uint8_t {

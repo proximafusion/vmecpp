@@ -20,6 +20,11 @@
 
 namespace vmecpp {
 
+#ifdef VMECPP_USE_CUDA
+class MGridProvider;
+class NestorCudaState;
+#endif  // VMECPP_USE_CUDA
+
 class Nestor : public FreeBoundaryBase {
  public:
   Nestor(const Sizes* s, const TangentialPartitioning* tp,
@@ -29,7 +34,13 @@ class Nestor : public FreeBoundaryBase {
          Eigen::PartialPivLU<Eigen::MatrixXd>* lu_decomposition,
          std::span<double> vacuum_b_r_share,
          std::span<double> vacuum_b_phi_share,
-         std::span<double> vacuum_b_z_share, std::span<double> reduce_slots);
+         std::span<double> vacuum_b_z_share, std::span<double> reduce_slots
+#ifdef VMECPP_USE_CUDA
+         ,
+         const MGridProvider* mgrid = nullptr,
+         NestorCudaState* cuda_state = nullptr
+#endif  // VMECPP_USE_CUDA
+  );
 
   absl::StatusOr<bool> update(
       const std::span<const double> rCC, const std::span<const double> rSS,
@@ -69,6 +80,11 @@ class Nestor : public FreeBoundaryBase {
 
   // one row per thread for SumOverThreads
   std::span<double> reduce_slots_;
+
+#ifdef VMECPP_USE_CUDA
+  const MGridProvider* mgrid_ = nullptr;
+  NestorCudaState* cuda_state_ = nullptr;
+#endif  // VMECPP_USE_CUDA
 };
 
 }  // namespace vmecpp
