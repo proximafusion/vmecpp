@@ -20,93 +20,93 @@ NFP = 3
 # in m from the centre. U_COS, U_SIN, V_COS, V_SIN, W_COS and W_SIN hold the Fourier
 # coefficients of u, v and w for m = 1..8.
 U_COS = (
-    1.236804194,
-    -0.112138961,
-    0.002619269,
-    0.013929735,
-    -0.020006894,
-    0.003555420,
-    0.011306878,
-    0.000061764,
+    1.194275680,
+    -0.108919787,
+    -0.005433850,
+    0.010850759,
+    -0.040503359,
+    0.005309125,
+    0.004141541,
+    0.015869767,
 )
 U_SIN = (
-    -0.026875913,
-    0.011228851,
-    -0.006104336,
-    -0.012937883,
-    -0.001769377,
-    -0.004524815,
-    0.006157304,
-    -0.001539243,
+    -0.050446214,
+    0.026363088,
+    0.001791455,
+    -0.035746975,
+    -0.014129475,
+    0.008812852,
+    0.006268595,
+    0.014730819,
 )
 V_COS = (
-    0.524812018,
-    0.265530005,
-    0.011572652,
-    0.021102976,
-    -0.022007384,
-    0.001609238,
-    -0.005421427,
-    0.006406230,
+    0.473113878,
+    0.216682244,
+    -0.002451378,
+    0.022738471,
+    -0.062827180,
+    -0.025171517,
+    -0.027658259,
+    0.005195746,
 )
 V_SIN = (
-    1.412684735,
-    0.093702792,
-    0.033933357,
-    0.002941742,
-    -0.016475443,
-    -0.010797852,
-    -0.000009012,
-    0.002602316,
+    1.373923244,
+    0.131360459,
+    0.014296659,
+    -0.033069028,
+    -0.072401458,
+    -0.026231863,
+    -0.012901875,
+    0.003045181,
 )
 W_COS = (
-    -0.837329511,
-    -0.166720055,
-    -0.113318327,
-    0.052185353,
-    -0.000343778,
-    0.030970101,
-    0.004446599,
-    0.014615369,
+    -0.792151432,
+    -0.234289964,
+    -0.140597484,
+    0.081809991,
+    0.020452788,
+    0.053602595,
+    0.005822861,
+    0.006657685,
 )
 W_SIN = (
-    -0.224156097,
-    0.351743709,
-    -0.041610553,
-    0.035446145,
-    -0.031468221,
-    0.012445409,
-    0.005711430,
-    0.013261611,
+    -0.266109975,
+    0.298853331,
+    -0.013589184,
+    0.030171958,
+    -0.051680005,
+    0.004111692,
+    -0.010201729,
+    0.014546924,
 )
 CURRENT = 1.0e6  # mean magnitude of the coil currents in A
 # Currents of the 4 coils in the first half of a field period over the mean.
-RATIOS = np.array([1.019314852, 1.019362125, 1.019392519, 0.941930504])
+RATIOS = np.array([1.003412386, 1.003499054, 1.003798528, 0.989290032])
 # Centres in m of the 4 coils in the first half of a field period.
 CENTRES = np.array(
     [
-        [4.888162317403, 0.416611359374, 0.441175758306],
-        [4.425970632054, 1.522279543580, 0.686944273938],
-        [3.642389880746, 2.240471180226, 0.824352555541],
-        [2.426854318479, 2.913314280665, 0.084247829117],
+        [4.861085852285, 0.419016600422, 0.413118042603],
+        [4.421792822541, 1.538199684277, 0.621680743591],
+        [3.597112005239, 2.194861663426, 0.831088788706],
+        [2.456847058550, 2.898632753001, 0.083169752329],
     ]
 )
 # Unit normals of the same coils.
 NORMALS = np.array(
     [
-        [-0.303972103733, 0.559003842872, 0.771437401094],
-        [-0.827107699426, 0.384078998691, 0.410336662163],
-        [-0.991262364083, 0.128793363982, -0.028481484291],
-        [-0.957067126541, -0.066624167628, -0.282105894271],
+        [-0.347270265245, 0.546682962111, 0.761932478514],
+        [-0.824420526822, 0.384183267964, 0.415612814493],
+        [-0.985155523612, 0.171622596568, 0.003778709207],
+        [-0.956822461209, -0.083432848025, -0.278441623320],
     ]
 )
 # Unit vectors in the planes of the same coils along which t = 0.
 AXES = np.array(
     [
-        [0.596345561075, 0.743135479116, -0.303515455068],
-        [0.384840210763, 0.919100449198, -0.084571723791],
-        [0.125020912011, 0.986209490884, 0.108446353790],
-        [-0.146670950351, 0.950751065986, 0.273056849116],
+        [0.588821720859, 0.759478800832, -0.276551861558],
+        [0.386006859120, 0.918705688731, -0.083537789091],
+        [0.170701624657, 0.977066343453, 0.127288317728],
+        [-0.168318944916, 0.940008658825, 0.296736337707],
     ]
 )
 PRESSURES = (8000.0, 16000.0, 24000.0)  # p_0 in Pa of the profile p_0 (1 - s)
@@ -133,7 +133,7 @@ class Interior:
 
 
 DESIGN = Interior(
-    nfp=NFP, axis=(4.83, 4.95), planes=48, offset=0.150198, mpol=12, ntor=20
+    nfp=NFP, axis=(4.83, 4.95), planes=48, offset=0.153097, mpol=14, ntor=20
 )
 # W7-X in the standard configuration. Its boundary lies inside the 5/5 islands.
 W7X = Interior(nfp=5, axis=(5.90, 6.00), planes=48, offset=0.22, mpol=12, ntor=12)
@@ -274,7 +274,7 @@ def flux_surface(interior, lines, r_axis, periods=120, harmonics=10):
     def fit(iota, harmonics):
         theta = iota * phi
         coef = np.empty((2, planes, 2 * harmonics - 1))
-        worst = 0.0
+        worst = squares = 0.0
         for k in range(planes):
             sel = plane == k
             basis = np.column_stack(
@@ -287,11 +287,13 @@ def flux_surface(interior, lines, r_axis, periods=120, harmonics=10):
             )
             for i, target in enumerate((r[sel], z[sel])):
                 coef[i, k], *_ = np.linalg.lstsq(basis, target, rcond=None)
-                worst = max(worst, np.abs(basis @ coef[i, k] - target).max())
-        return coef, worst
+                miss = basis @ coef[i, k] - target
+                worst = max(worst, np.abs(miss).max())
+                squares += miss @ miss
+        return coef, worst, squares
 
     # The angle about the axis in the planes a period apart gives a first estimate. A
-    # scan around it and a bounded search refine it.
+    # scan around it and two bounded searches refine it, the last with every harmonic.
     first = plane == 0
     r0, z0 = r[first], z[first]
     angle = np.unwrap(np.arctan2(z0, r0 - r_axis))
@@ -360,7 +362,10 @@ def flux_surface(interior, lines, r_axis, periods=120, harmonics=10):
     iota = fminbound(
         lambda x: fit(x, 4)[1], scan[best] - step, scan[best] + step, xtol=1e-10, disp=0
     )
-    coef, worst = fit(iota, harmonics)
+    iota = fminbound(
+        lambda x: fit(x, harmonics)[2], iota - step, iota + step, xtol=1e-10, disp=0
+    )
+    coef, worst, _ = fit(iota, harmonics)
     theta = 2.0 * np.pi * np.arange(96) / 96
     basis = np.column_stack(
         [np.ones_like(theta)]
@@ -657,7 +662,7 @@ def main():
         f"{len(every)} coils of semi-axes {U_COS[0]:.3f} m and {V_SIN[0]:.3f} m: "
         "magnetic axis through R = "
         f"{k['r_axis']:.5f} m on the midplane of phi = 0 with iota "
-        f"{k['iota_axis']:.4f} on it, boundary traced from 15.0198 cm outboard "
+        f"{k['iota_axis']:.4f} on it, boundary traced from 15.3097 cm outboard "
         f"of it with iota {abs(k['iota_surface']):.4f}, fitted within "
         f"{k['misfit']:.1e} m"
     )
