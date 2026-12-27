@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797968008832,
+  "lastUpdate": 1798391039110,
   "repoUrl": "https://github.com/proximafusion/vmecpp",
   "entries": {
     "Benchmark": [
@@ -29159,6 +29159,86 @@ window.BENCHMARK_DATA = {
           {
             "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
             "value": 0.48547762299995156,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "166746189+jurasic-pf@users.noreply.github.com",
+            "name": "Philipp Jurašić",
+            "username": "jurasic-pf"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "aada6bbc1518a104c5e73529ca1061b0269a5e6b",
+          "message": "Remove macOS Intel from CI matrix (#1123)\n\nmacos intel support is being dropped by Apple and some brew dependencies are therefore starting to fail.",
+          "timestamp": "2026-12-27T17:56:43+01:00",
+          "tree_id": "90c3d5dc21877758e838f40ac186308f36d8b019",
+          "url": "https://github.com/proximafusion/vmecpp/commit/aada6bbc1518a104c5e73529ca1061b0269a5e6b"
+        },
+        "date": 1798391033887,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_cli_startup",
+            "value": 1.1709724056000028,
+            "range": "stddev: 0.0051926883253965005",
+            "unit": "seconds",
+            "extra": "rounds: 5"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_w7x",
+            "value": 2.58794194766665,
+            "range": "stddev: 0.015487590763392397",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma",
+            "value": 1.1005792093333373,
+            "range": "stddev: 0.005068789587390663",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma_6x8",
+            "value": 1.6335297850000075,
+            "range": "stddev: 0.0219787626979445",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_response_table_from_coils",
+            "value": 0.6394002349999823,
+            "range": "stddev: 0.007454218889138909",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_free_boundary",
+            "value": 6.900222392999997,
+            "range": "stddev: 0.018338872169810783",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_adjoint_gradient",
+            "value": 2.205615957999953,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
+            "value": 0.4784629609999911,
             "range": "stddev: 0",
             "unit": "seconds",
             "extra": "rounds: 1"
