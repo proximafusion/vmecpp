@@ -10,9 +10,17 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-set(CMAKE_CXX_FLAGS "-fPIC -Wall -Wextra")
-set(CMAKE_CXX_FLAGS_DEBUG "-O0 -g")
-set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG -fno-math-errno")
+if(MSVC)
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /EHsc /bigobj")
+  set(CMAKE_CXX_FLAGS_RELEASE "/O2 /DNDEBUG")
+  add_compile_definitions(_USE_MATH_DEFINES NOMINMAX)
+  # abscab calls malloc and free without including <cstdlib>.
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/FIcstdlib>)
+else()
+  set(CMAKE_CXX_FLAGS "-fPIC -Wall -Wextra")
+  set(CMAKE_CXX_FLAGS_DEBUG "-O0 -g")
+  set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG -fno-math-errno")
+endif()
 
 # LTO: cross-TU inlining and dead-code elimination, ~1/3 smaller binaries.
 include(CheckIPOSupported)
@@ -41,6 +49,15 @@ endif()
 # First check if required libraries are installed locally
 find_package(OpenMP REQUIRED)
 
+if(MSVC)
+  # Windows builds link HDF5, netCDF-C, and zlib from vcpkg.
+  find_package(ZLIB REQUIRED)
+  find_package(hdf5 CONFIG REQUIRED)
+  find_package(netCDF CONFIG REQUIRED)
+  add_library(vmecpp_hdf5_netcdf INTERFACE)
+  target_link_libraries(vmecpp_hdf5_netcdf INTERFACE
+    netCDF::netcdf hdf5::hdf5_cpp-shared hdf5::hdf5_hl-shared hdf5::hdf5-shared)
+else()
 # HDF5 and netCDF-C are built from source, as static libraries, rather than
 # relying on whatever happens to be installed on the system. This is to
 # ensure reproducibility and minimize binary size by turning off netcdf
@@ -157,6 +174,7 @@ add_dependencies(netcdf netcdf_native)
 
 add_library(vmecpp_hdf5_netcdf INTERFACE)
 target_link_libraries(vmecpp_hdf5_netcdf INTERFACE netcdf hdf5_cpp hdf5_hl hdf5_c)
+endif()  # MSVC
 
 # Fetch all the remote dependencies
 include(FetchContent)
@@ -213,7 +231,12 @@ set(abscab_sources "${abscab-cpp_SOURCE_DIR}/abscab/abscab.cc" "${abscab-cpp_SOU
 
 # Fix deprecation warning, abseil will change this default soon.
 set(ABSL_PROPAGATE_CXX_STD "ON")
-FetchContent_MakeAvailable(abseil-cpp indata2json)
+if(MSVC)
+  # indata2json requires a Fortran toolchain unavailable under MSVC.
+  FetchContent_MakeAvailable(abseil-cpp)
+else()
+  FetchContent_MakeAvailable(abseil-cpp indata2json)
+endif()
 include_directories(${abseil-cpp_SOURCE_DIR})
 
 # Allow to retain include paths as used for Bazel build.
@@ -233,7 +256,12 @@ add_subdirectory(src)
 function(vmecpp_add_core target)
   cmake_parse_arguments(CORE "" "HWCAPS_SUBDIR" "COMPILE_OPTIONS" ${ARGN})
 
-  add_library(${target} SHARED ${vmecpp_sources})
+  if(MSVC)
+    # Windows builds link vmecpp_core statically without DLL export annotations.
+    add_library(${target} STATIC ${vmecpp_sources})
+  else()
+    add_library(${target} SHARED ${vmecpp_sources})
+  endif()
   set_target_properties(${target} PROPERTIES OUTPUT_NAME vmecpp_core)
   if(CORE_HWCAPS_SUBDIR)
     set_target_properties(${target} PROPERTIES
@@ -274,7 +302,12 @@ endfunction()
 # The codelets are vendored under src/vmecpp/cpp/third_party/fftx_codelets/;
 # see that directory's README.md for what they cover and how to regenerate.
 # Pass -DVMECPP_USE_FFTX=OFF to fall back to the partial-DFT path.
-option(VMECPP_USE_FFTX "Use FFTX/SPIRAL kernels for toroidal transforms" ON)
+if(MSVC)
+  # The generated FFTX codelets do not compile under MSVC.
+  option(VMECPP_USE_FFTX "Use FFTX/SPIRAL kernels for toroidal transforms" OFF)
+else()
+  option(VMECPP_USE_FFTX "Use FFTX/SPIRAL kernels for toroidal transforms" ON)
+endif()
 if(VMECPP_USE_FFTX)
   set(_fftx_dir "${PROJECT_SOURCE_DIR}/src/vmecpp/cpp/third_party/fftx_codelets")
   file(GLOB _fftx_iprdft_srcs CONFIGURE_DEPENDS
@@ -337,12 +370,14 @@ set_target_properties(_vmecpp PROPERTIES
 install(TARGETS _vmecpp LIBRARY DESTINATION vmecpp/cpp/.)
 # glibc >= 2.33 prefers glibc-hwcaps/ subdirectories; older loaders ignore
 # them and pick up the baseline next to the extension module.
-install(TARGETS vmecpp_core LIBRARY DESTINATION vmecpp/cpp/.)
-if(VMECPP_HWCAPS_DISPATCH)
-  install(TARGETS vmecpp_core_v3
-          LIBRARY DESTINATION vmecpp/cpp/glibc-hwcaps/x86-64-v3/.)
+if(NOT MSVC)
+  install(TARGETS vmecpp_core LIBRARY DESTINATION vmecpp/cpp/.)
+  if(VMECPP_HWCAPS_DISPATCH)
+    install(TARGETS vmecpp_core_v3
+            LIBRARY DESTINATION vmecpp/cpp/glibc-hwcaps/x86-64-v3/.)
+  endif()
+  install(TARGETS indata2json DESTINATION vmecpp/cpp/third_party/indata2json/)
 endif()
-install(TARGETS indata2json DESTINATION vmecpp/cpp/third_party/indata2json/)
 
 # Optional Enzyme automatic-differentiation target: exact autodiff (forward and
 # reverse) of a real VMEC nonlinear kernel, the half-grid Jacobian. Enzyme
