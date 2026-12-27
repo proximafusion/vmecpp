@@ -53,7 +53,7 @@ _FIRST_DAMPING = 1.0e-3
 _CLEAR_DROP = 0.5
 _NORMAL_ERROR = 1.0e-2
 _NORMAL_ITERATIONS = 64
-_TANGENT_CHUNK = 16
+_TANGENT_CHUNK = 32
 _SHIFT_UPDATES = 8
 _SLOW_SHIFT = 0.25
 _STIFFNESS = 10.0
@@ -189,6 +189,33 @@ def _boundary_bounds(
     return low, high
 
 
+_ACTIVE_SYMMETRIC_BLOCKS = (0, 1, 4, 5, 8, 9)
+
+
+class _TwistedMatrix:
+    def __init__(self, factors: Any, workers: int) -> None:
+        self._factors = factors
+        self._workers = workers
+
+    def solve(self, rhs: np.ndarray) -> np.ndarray:
+        if rhs.ndim == 1:
+            return np.asarray(
+                self._factors.solve_vector(np.ascontiguousarray(rhs, dtype=np.float64)),
+                dtype=np.float64,
+            )
+        if rhs.shape[1] == 1:
+            vec = np.ascontiguousarray(rhs.ravel(), dtype=np.float64)
+            return np.asarray(self._factors.solve_vector(vec), dtype=np.float64)[
+                :, None
+            ]
+        return np.asarray(
+            self._factors.solve_matrix(
+                np.asfortranarray(rhs, dtype=np.float64), self._workers
+            ),
+            dtype=np.float64,
+        )
+
+
 @dataclass
 class JointProblem:
     """A JAX-differentiable least-squares objective over a fixed boundary and state."""
@@ -247,17 +274,18 @@ class JointProblem:
         self._extra_models: list[Any] = []
         self._extra_states: list[bytes | None] = []
         self._chip_cache: tuple[bytes, np.ndarray, np.ndarray] | None = None
+        self._eval_cache: tuple[bytes, Any] | None = None
         self._last: tuple[tuple[bytes, bytes], np.ndarray] | None = None
         self._residuals = jax.jit(self._flat_residuals)
         self._linearized = jax.jit(
-            lambda f, b, d, bd: jax.vmap(jax.linearize(self._flat_residuals, f, b)[1])(
-                d, bd
-            )
+            lambda a, b, da, bd: jax.vmap(
+                jax.linearize(self._active_residuals, a, b)[1]
+            )(da, bd)
         )
         self._along = jax.jit(
-            lambda f, b, d: jax.jvp(lambda at: self._flat_residuals(at, b), (f,), (d,))[
-                1
-            ]
+            lambda a, b, da: jax.jvp(
+                lambda at: self._active_residuals(at, b), (a,), (da,)
+            )[1]
         )
 
     def _init_linear_maps(self) -> None:
@@ -295,8 +323,26 @@ class JointProblem:
             (int(b), int(a))
             for b, a in np.argwhere(np.any(self.coefficient_map, axis=-1))
         ]
+        slot_of = {b: idx for idx, b in enumerate(_ACTIVE_SYMMETRIC_BLOCKS)}
+        self._active_sym_blocks = [
+            (slot_of[b], a, self.coefficient_map[b, a])
+            for b, a in self._active_blocks
+            if b in slot_of
+        ]
         self._assembly_plan = autodiff._build_assembly_plan(
             model, self.interior, transposed=False
+        )
+        solved_surf = self._assembly_plan.solved_surface
+        self._block_ns = int(solved_surf.max()) + 1
+        self._block_members = [
+            np.nonzero(solved_surf == j)[0].astype(np.int32)
+            for j in range(self._block_ns)
+        ]
+        self._block_width = max(m.size for m in self._block_members)
+        self._toroidal_flux0 = jnp.asarray(
+            np.asarray(model.get_geometry().toroidal_flux, dtype=np.float64).reshape(
+                self.ns
+            )
         )
 
     def residuals(self, solved: geometry.Geometry, boundary: jax.Array) -> jax.Array:
@@ -387,6 +433,15 @@ class JointProblem:
         finally:
             self.costs.force_evaluations += int(model.force_eval_count)
             self.costs.solve_seconds += time.perf_counter() - start
+        self._eval_cache = (np.ascontiguousarray(boundary).tobytes(), model)
+        return model
+
+    def _scratch_model(self, boundary):
+        b_key = np.ascontiguousarray(boundary).tobytes()
+        if self._eval_cache is not None and self._eval_cache[0] == b_key:
+            return self._eval_cache[1]
+        model = self.create_model(boundary)
+        self._eval_cache = (b_key, model)
         return model
 
     def _models_at(self, model, state, *, precondition: bool) -> list:
@@ -413,6 +468,47 @@ class JointProblem:
         coeffs = flat[2 * ns :].reshape(12, ns, self.mpol, self.ntor + 1)
         return geometry.Geometry(
             flat[:ns], flat[ns : 2 * ns], *coeffs, nfp=self.vmec_input.nfp
+        )
+
+    def _active_geometry(self, active) -> geometry.Geometry:
+        ns = self.ns
+        shape = (ns, self.mpol, self.ntor + 1)
+        active_coeffs = active[ns:].reshape(6, *shape)
+        zero = jnp.zeros(shape, dtype=active.dtype)
+        return geometry.Geometry(
+            self._toroidal_flux0,
+            active[:ns],
+            active_coeffs[0],
+            active_coeffs[1],
+            zero,
+            zero,
+            active_coeffs[2],
+            active_coeffs[3],
+            zero,
+            zero,
+            active_coeffs[4],
+            active_coeffs[5],
+            zero,
+            zero,
+            nfp=self.vmec_input.nfp,
+        )
+
+    def _active_residuals(self, active, boundary):
+        solved = self._active_geometry(active)
+        constraints = self.constraints(solved, boundary)
+        if constraints.shape != self.lower.shape:
+            message = (
+                f"{constraints.shape[0]} constraints have {self.lower.size} bounds"
+            )
+            raise ValueError(message)
+        return jnp.concatenate([self.residuals(solved, boundary), constraints])
+
+    def _active_flat(self, flat: np.ndarray) -> np.ndarray:
+        ns = self.ns
+        span = ns * self.mpol * (self.ntor + 1)
+        blocks = flat[2 * ns :].reshape(12, span)
+        return np.concatenate(
+            [flat[ns : 2 * ns], blocks[_ACTIVE_SYMMETRIC_BLOCKS, :].ravel()]
         )
 
     def _flat_residuals(self, flat, boundary):
@@ -487,6 +583,31 @@ class JointProblem:
                 ]
         return result
 
+    def _active_directions(self, model, state, directions) -> np.ndarray:
+        ns, count = self.ns, directions.shape[1]
+        _, arrays, span = self.coefficient_map.shape
+        parts_t = np.ascontiguousarray(directions.T).reshape(count, arrays, span)
+        result = np.zeros((count, ns + 6 * span))
+        sym = result[:, ns:].reshape(count, 6, span)
+        for slot, array, scale in self._active_sym_blocks:
+            sym[:, slot, :] += parts_t[:, array, :] * scale
+        if self.vmec_input.ncurr != 0:
+            if self.exact_products:
+                even_vjp, odd_vjp = self._chip_cotangents(model, state)
+                by_surface = directions.reshape(arrays, ns, span // ns, count)
+                even_sum = np.einsum("ajm,ajmk->jk", even_vjp, by_surface)
+                odd_sum = np.einsum("ajm,ajmk->jk", odd_vjp, by_surface)
+                steps = np.zeros((ns - 1, count))
+                steps[0::2] = even_sum[:-1:2] + even_sum[1::2]
+                steps[1::2] = odd_sum[1:-1:2] + odd_sum[2::2]
+                result[:, 1:ns] = np.cumsum(steps, axis=0).T
+            else:
+                result[:, :ns] = [
+                    self._poloidal_flux_along(model, state, directions[:, i])
+                    for i in range(count)
+                ]
+        return result
+
     def _evaluation(self, raw: np.ndarray) -> Evaluation:
         first = raw.size - self.lower.size
         parts = self.parts(raw[:first])
@@ -511,18 +632,24 @@ class JointProblem:
         """Assemble and factor ``H`` on ``interior`` across the worker models."""
         start = time.perf_counter()
         models = self._models_at(model, state, precondition=True)
-        matrix = autodiff._assemble_block_tridiagonal(
-            model,
-            self.interior,
-            transposed=False,
-            extra_models=models[1:],
-            exact=self.exact_products,
-            plan=self._assembly_plan,
+        plan = self._assembly_plan
+        factors = _vmecpp.assemble_and_factor_block_tridiagonal(
+            models,
+            plan.state_size,
+            plan.group_offsets,
+            plan.group_indices,
+            plan.row_offsets,
+            plan.row_gather,
+            plan.row_targets,
+            self._block_ns,
+            self._block_width,
+            self._block_members,
+            self.exact_products,
+            autodiff._DIFFERENCE_STEP,
         )
-        matrix.factorize()
         self.costs.assembly_seconds += time.perf_counter() - start
         self.costs.assemblies += 1
-        return matrix
+        return _TwistedMatrix(factors, self.workers)
 
     def state_tangents(self, model, state, keys, matrix=None) -> np.ndarray:
         """Implicit state tangents ``-H^-1 F_b`` for ``keys``."""
@@ -547,25 +674,39 @@ class JointProblem:
         """Evaluation and total derivatives along ``tangents`` for ``keys``."""
         start = time.perf_counter()
         state = np.ascontiguousarray(state)
-        directions = self._geometry_directions(model, state, tangents)
+        directions = self._active_directions(model, state, tangents)
         model.set_state(state)
         model.evaluate(2, 2, False)
         flat = self._flat_geometry(model)
         boundary = np.asarray(boundary)
+        values = self._values(flat, boundary)
+        if not keys:
+            self.costs.objective_seconds += time.perf_counter() - start
+            return self._evaluation(values), np.zeros((values.size, 0))
         b_dirs = np.zeros((len(keys), *boundary.shape))
         for i, key in enumerate(keys):
             b_dirs[(i, *key)] = 1.0
-        values = self._values(flat, boundary)
+        active_flat = jnp.asarray(self._active_flat(flat))
         wide = jnp.asarray(boundary)
         rows = []
         for first in range(0, len(keys), _TANGENT_CHUNK):
             chunk = range(first, min(first + _TANGENT_CHUNK, len(keys)))
             pad = _TANGENT_CHUNK - len(chunk)
-            d_pad = np.pad(directions[chunk], [(0, pad), (0, 0)])
-            b_pad = np.pad(b_dirs[chunk], [(0, pad), (0, 0), (0, 0), (0, 0)])
+            d_pad = (
+                directions[chunk]
+                if pad == 0
+                else np.pad(directions[chunk], [(0, pad), (0, 0)])
+            )
+            b_pad = (
+                b_dirs[chunk]
+                if pad == 0
+                else np.pad(b_dirs[chunk], [(0, pad), (0, 0), (0, 0), (0, 0)])
+            )
             rows.append(
                 np.asarray(
-                    self._linearized(flat, wide, jnp.asarray(d_pad), jnp.asarray(b_pad))
+                    self._linearized(
+                        active_flat, wide, jnp.asarray(d_pad), jnp.asarray(b_pad)
+                    )
                 )[: len(chunk)]
             )
         self.costs.objective_seconds += time.perf_counter() - start
@@ -588,12 +729,12 @@ class JointProblem:
         """Raw residuals ``r``, first-order force-balanced ``r + J_x dn`` and ``dn``."""
         start = time.perf_counter()
         state = np.ascontiguousarray(state)
-        model = self.create_model(boundary)
+        full = np.ascontiguousarray(boundary)
+        model = self._scratch_model(full)
         model.set_state(state)
         model.evaluate(2, 2, False)
         flat = self._flat_geometry(model)
         force = np.array(model.get_forces())[self.interior]
-        full = np.asarray(boundary)
         values = self._values(flat, full)
         normal = np.zeros(state.size)
         try:
@@ -602,12 +743,16 @@ class JointProblem:
             normal[:] = np.nan
         change = np.full_like(values, np.nan)
         if np.all(np.isfinite(normal)):
-            direction = self._geometry_directions(model, state, normal[:, None])[0]
+            direction = self._active_directions(model, state, normal[:, None])[0]
             change = np.asarray(
-                self._along(flat, jnp.asarray(full), jnp.asarray(direction))
+                self._along(
+                    jnp.asarray(self._active_flat(flat)),
+                    jnp.asarray(full),
+                    jnp.asarray(direction),
+                )
             )
         self.costs.objective_seconds += time.perf_counter() - start
-        return values, values + _normal_fraction(boundary, normal) * change, normal
+        return values, values + _normal_fraction(full, normal) * change, normal
 
 
 def _normal_fraction(boundary: np.ndarray, normal: np.ndarray) -> float:
@@ -644,13 +789,14 @@ class QuasisymmetryProblem(JointProblem):
         theta = 2.0 * jnp.pi * jnp.arange(64) / 64
         zeta = 2.0 * jnp.pi * jnp.arange(64) / (64 * self.vmec_input.nfp)
         m = jnp.arange(self.mpol, dtype=jnp.float64)
-        n = jnp.arange(-self.ntor, self.ntor + 1, dtype=jnp.float64)
-        cosine = jnp.cos(
-            m[:, None, None, None] * theta[None, None, :, None]
-            - n[None, :, None, None] * self.vmec_input.nfp * zeta[None, None, None, :]
+        n = jnp.arange(-self.ntor, self.ntor + 1, dtype=jnp.float64) * (
+            self.vmec_input.nfp
         )
-        r = jnp.einsum("mn,mntz->tz", boundary[0], cosine)
-        z_theta = jnp.einsum("mn,mntz->tz", boundary[1] * m[:, None], cosine)
+        cos_m, sin_m = jnp.cos(jnp.outer(theta, m)), jnp.sin(jnp.outer(theta, m))
+        cos_n, sin_n = jnp.cos(jnp.outer(n, zeta)), jnp.sin(jnp.outer(n, zeta))
+        r = cos_m @ boundary[0] @ cos_n + sin_m @ boundary[0] @ sin_n
+        bm = boundary[1] * m[:, None]
+        z_theta = cos_m @ bm @ cos_n + sin_m @ bm @ sin_n
         area = jnp.abs(2.0 * jnp.pi * jnp.mean(r * z_theta))
         volume = jnp.abs(4.0 * jnp.pi**2 * jnp.mean(0.5 * r**2 * z_theta))
         return volume / (2.0 * jnp.pi**2 * jnp.sqrt(area / jnp.pi) ** 3)
@@ -809,7 +955,7 @@ def _on_shifts(problem: JointProblem, point: _Point) -> _Point:
 def _joint_point(problem: JointProblem, boundary, state, matrix=None) -> _Point:
     state = np.ascontiguousarray(state)
     if matrix is None:
-        matrix = problem.force_jacobian(problem.create_model(boundary), state)
+        matrix = problem.force_jacobian(problem._scratch_model(boundary), state)
     vals, bal, normal = problem.balanced_residuals(boundary, state, matrix)
     return _Point(
         boundary, state, normal=normal, matrix=matrix, **_penalized(problem, vals, bal)
@@ -1115,14 +1261,22 @@ def _run_stage(
 ) -> Stage:
     end = Stage(max_mode)
     iterate.damping, iterate.ceiling = _FIRST_DAMPING, LOOSEST_TOLERANCE
-    if not nested and last:
-        iterate.point = _restored(problem, iterate.point, end)
-        iterate.tolerance = iterate.ceiling = NESTED_TOLERANCE
+    if not nested:
+        if last:
+            iterate.point = _restored(problem, iterate.point, end)
+            iterate.tolerance = iterate.ceiling = NESTED_TOLERANCE
+        elif iterate.tolerance <= NESTED_TOLERANCE:
+            allowed_floor = error_fraction * STAGE_DROP * iterate.point.size
+            cap = max(iterate.tolerance, min(_FIRST_TOLERANCE, allowed_floor))
+            ratio = 0.5 * allowed_floor / max(iterate.point.merit_error, 1.0e-300)
+            iterate.tolerance = float(
+                np.clip(iterate.tolerance * ratio, iterate.tolerance, cap)
+            )
     keys = boundary_modes(max_mode, problem.ntor)
     slow, restored, weighed = 0, False, False
     for _ in range(max_steps):
         point = iterate.point
-        model = problem.create_model(point.boundary)
+        model = problem._scratch_model(point.boundary)
         tangents = problem.state_tangents(model, point.state, keys, point.matrix)
         _, jacobian = problem.residual_jacobian(
             model, point.state, point.boundary, keys, tangents

@@ -866,6 +866,49 @@ class VmecModel {
     return FlattenActive(*vmec_->decomposed_f_[0], vmec_->s_);
   }
 
+  void PrepareExactProbes(std::vector<double *> &m_x_ptrs,
+                          std::vector<const double *> &m_f_ptrs) {
+    RequireLforbalDisabledForExactDerivatives();
+    vmecpp::IdealMhdModel &model = *vmec_->m_[0];
+    const int gS = static_cast<int>(model.r1_e.size());
+    if (exact_dgeom_.size() != static_cast<Eigen::Index>(20 * gS)) {
+      exact_dgeom_.setZero(20 * gS);
+      exact_dgeom_surfaces_.clear();
+    }
+    if (!exact_primal_valid_ ||
+        exact_primal_.size() != static_cast<Eigen::Index>(20 * gS)) {
+      exact_primal_.setZero(20 * gS);
+      model.packGeometry(*vmec_->decomposed_x_[0], *vmec_->physical_x_[0],
+                         exact_primal_.data(), gS, /*primal=*/true);
+      exact_primal_valid_ = true;
+    }
+    vmec_->physical_x_backup_[0]->setZero();
+    m_x_ptrs.clear();
+    for (auto &sp : ActiveSpans(*vmec_->physical_x_backup_[0], vmec_->s_)) {
+      for (double &val : sp) {
+        m_x_ptrs.push_back(&val);
+      }
+    }
+    m_f_ptrs.clear();
+    m_f_ptrs.reserve(m_x_ptrs.size());
+    for (const auto &sp : ActiveSpans(*vmec_->decomposed_f_[0], vmec_->s_)) {
+      for (const double &val : sp) {
+        m_f_ptrs.push_back(&val);
+      }
+    }
+  }
+
+  void RunPreparedExactProbe() {
+    vmecpp::IdealMhdModel &model = *vmec_->m_[0];
+    const int gS = static_cast<int>(model.r1_e.size());
+    model.packGeometryTangent(*vmec_->physical_x_backup_[0],
+                              *vmec_->physical_x_[0], exact_dgeom_.data(), gS,
+                              exact_dgeom_surfaces_);
+    model.applyExactForceJacobian(
+        exact_primal_.data(), exact_dgeom_.data(), gS, *vmec_->physical_f_[0],
+        *vmec_->decomposed_f_[0], /*always_fix_m1_gauge=*/true);
+  }
+
   // Transpose of the exact Hessian-vector product: H^T w, in the decomposed
   // internal basis. The force Jacobian is non-symmetric (VMEC's force is a
   // scaled gradient), so the adjoint boundary gradient needs H^T, not H. Uses
@@ -1205,26 +1248,54 @@ void RunOnWorkers(int num_workers, int num_items, Fn &&fn) {
   }
 }
 
-void AssembleBlockTridiagonalOnModels(
+void AssembleBlockTridiagonalRaw(
     const std::vector<VmecModel *> &models, int state_size,
     const Eigen::Ref<const Eigen::VectorXi> &group_offsets,
     const Eigen::Ref<const Eigen::VectorXi> &group_indices,
     const Eigen::Ref<const Eigen::VectorXi> &row_offsets,
     const Eigen::Ref<const Eigen::VectorXi> &row_gather,
-    const Eigen::Ref<const Eigen::VectorXi> &row_targets,
-    py::array_t<double, py::array::c_style> m_blocks_flat, bool exact,
-    double eps_rel) {
+    const Eigen::Ref<const Eigen::VectorXi> &row_targets, double *m_flat,
+    bool exact, double eps_rel) {
   if (models.empty()) {
     throw std::runtime_error("assemble_block_tridiagonal requires a model");
   }
-  double *flat = m_blocks_flat.mutable_data();
   const int num_groups = static_cast<int>(group_offsets.size()) - 1;
   const int num_workers = static_cast<int>(models.size());
-  py::gil_scoped_release release;
-  std::vector<Eigen::VectorXd> probes(
-      std::min(num_workers, std::max(1, num_groups)),
-      Eigen::VectorXd::Zero(state_size));
-  RunOnWorkers(num_workers, num_groups, [&](int worker_id, int g) {
+  const int active_workers = std::min(num_workers, std::max(1, num_groups));
+#ifdef VMECPP_ENABLE_ENZYME
+  if (exact) {
+    std::vector<std::vector<double *>> x_ptrs(active_workers);
+    std::vector<std::vector<const double *>> f_ptrs(active_workers);
+    RunOnWorkers(active_workers, active_workers, [&](int /*w*/, int idx) {
+      models[idx]->PrepareExactProbes(x_ptrs[idx], f_ptrs[idx]);
+    });
+    RunOnWorkers(active_workers, num_groups, [&](int worker_id, int g) {
+      auto &xp = x_ptrs[worker_id];
+      const auto &fp = f_ptrs[worker_id];
+      const int p_begin = group_offsets[g];
+      const int p_end = group_offsets[g + 1];
+      for (int p = p_begin; p < p_end; ++p) {
+        *xp[group_indices[p]] = 1.0;
+      }
+      models[worker_id]->RunPreparedExactProbe();
+      for (int p = p_begin; p < p_end; ++p) {
+        *xp[group_indices[p]] = 0.0;
+      }
+      const int r_begin = row_offsets[g];
+      const int r_end = row_offsets[g + 1];
+      for (int r = r_begin; r < r_end; ++r) {
+        const double value = *fp[row_gather[r]];
+        if (value != 0.0) {
+          m_flat[row_targets[r]] = value;
+        }
+      }
+    });
+    return;
+  }
+#endif
+  std::vector<Eigen::VectorXd> probes(active_workers,
+                                      Eigen::VectorXd::Zero(state_size));
+  RunOnWorkers(active_workers, num_groups, [&](int worker_id, int g) {
     Eigen::VectorXd &probe = probes[worker_id];
     const int p_begin = group_offsets[g];
     const int p_end = group_offsets[g + 1];
@@ -1241,10 +1312,44 @@ void AssembleBlockTridiagonalOnModels(
     for (int r = r_begin; r < r_end; ++r) {
       const double value = product[row_gather[r]];
       if (value != 0.0) {
-        flat[row_targets[r]] = value;
+        m_flat[row_targets[r]] = value;
       }
     }
   });
+}
+
+void AssembleBlockTridiagonalOnModels(
+    const std::vector<VmecModel *> &models, int state_size,
+    const Eigen::Ref<const Eigen::VectorXi> &group_offsets,
+    const Eigen::Ref<const Eigen::VectorXi> &group_indices,
+    const Eigen::Ref<const Eigen::VectorXi> &row_offsets,
+    const Eigen::Ref<const Eigen::VectorXi> &row_gather,
+    const Eigen::Ref<const Eigen::VectorXi> &row_targets,
+    py::array_t<double, py::array::c_style> m_blocks_flat, bool exact,
+    double eps_rel) {
+  double *flat = m_blocks_flat.mutable_data();
+  py::gil_scoped_release release;
+  AssembleBlockTridiagonalRaw(models, state_size, group_offsets, group_indices,
+                              row_offsets, row_gather, row_targets, flat, exact,
+                              eps_rel);
+}
+
+vmecpp::TwistedBlockFactors AssembleAndFactorBlockTridiagonal(
+    const std::vector<VmecModel *> &models, int state_size,
+    const Eigen::Ref<const Eigen::VectorXi> &group_offsets,
+    const Eigen::Ref<const Eigen::VectorXi> &group_indices,
+    const Eigen::Ref<const Eigen::VectorXi> &row_offsets,
+    const Eigen::Ref<const Eigen::VectorXi> &row_gather,
+    const Eigen::Ref<const Eigen::VectorXi> &row_targets, int ns, int width,
+    std::vector<Eigen::VectorXi> members, bool exact, double eps_rel) {
+  const std::size_t band_stride = static_cast<std::size_t>(ns) * width * width;
+  std::vector<double> flat(3 * band_stride, 0.0);
+  AssembleBlockTridiagonalRaw(models, state_size, group_offsets, group_indices,
+                              row_offsets, row_gather, row_targets, flat.data(),
+                              exact, eps_rel);
+  return vmecpp::TwistedBlockFactors::Factor(
+      flat.data(), ns, width, std::move(members),
+      std::max(1, static_cast<int>(models.size())));
 }
 
 Eigen::MatrixXd ForceProductsOnModels(
@@ -2393,5 +2498,20 @@ PYBIND11_MODULE(_vmecpp, m) {
 
   m.def("evaluate_on_models", &EvaluateOnModels, py::arg("models"),
         py::arg("state"), py::arg("precondition"),
+        py::call_guard<py::gil_scoped_release>());
+
+  py::class_<vmecpp::TwistedBlockFactors>(m, "TwistedBlockFactors")
+      .def("solve_vector", &vmecpp::TwistedBlockFactors::SolveVector,
+           py::arg("rhs"), py::call_guard<py::gil_scoped_release>())
+      .def("solve_matrix", &vmecpp::TwistedBlockFactors::SolveMatrix,
+           py::arg("rhs"), py::arg("num_workers") = 1,
+           py::call_guard<py::gil_scoped_release>());
+
+  m.def("assemble_and_factor_block_tridiagonal",
+        &AssembleAndFactorBlockTridiagonal, py::arg("models"),
+        py::arg("state_size"), py::arg("group_offsets"),
+        py::arg("group_indices"), py::arg("row_offsets"), py::arg("row_gather"),
+        py::arg("row_targets"), py::arg("ns"), py::arg("width"),
+        py::arg("members"), py::arg("exact"), py::arg("eps_rel"),
         py::call_guard<py::gil_scoped_release>());
 }  // NOLINT(readability/fn_size)

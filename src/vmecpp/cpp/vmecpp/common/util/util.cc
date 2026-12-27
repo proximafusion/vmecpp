@@ -5,8 +5,13 @@
 #include "vmecpp/common/util/util.h"
 
 #include <algorithm>
+#include <atomic>
+#include <barrier>
+#include <exception>
 #include <iostream>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "absl/log/globals.h"
@@ -361,6 +366,431 @@ void InitializeUserLogging() {
   absl::InitializeLog();
   absl::SetStderrThreshold(absl::LogSeverityAtLeast::kInfo);
   absl::EnableLogPrefix(false);
+}
+
+namespace {
+
+template <typename Fn>
+void RunBlockWorkers(int num_workers, int num_items, Fn&& fn) {
+  if (num_items <= 0) {
+    return;
+  }
+  if (num_workers <= 1 || num_items == 1) {
+    for (int item = 0; item < num_items; ++item) {
+      fn(0, item);
+    }
+    return;
+  }
+  const int threads_to_run = std::min(num_workers, num_items);
+  std::atomic<int> next_item{0};
+  std::mutex error_mutex;
+  std::exception_ptr first_error = nullptr;
+  auto worker_loop = [&](int worker_id) {
+    while (true) {
+      const int item = next_item.fetch_add(1, std::memory_order_relaxed);
+      if (item >= num_items) {
+        break;
+      }
+      try {
+        fn(worker_id, item);
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(error_mutex);
+        if (!first_error) {
+          first_error = std::current_exception();
+        }
+        next_item.store(num_items, std::memory_order_relaxed);
+        break;
+      }
+    }
+  };
+  std::vector<std::thread> pool;
+  pool.reserve(threads_to_run - 1);
+  for (int w = 1; w < threads_to_run; ++w) {
+    pool.emplace_back(worker_loop, w);
+  }
+  worker_loop(0);
+  for (std::thread& t : pool) {
+    t.join();
+  }
+  if (first_error) {
+    std::rethrow_exception(first_error);
+  }
+}
+
+}  // namespace
+
+TwistedBlockFactors::TwistedBlockFactors(
+    int ns, std::vector<Eigen::VectorXi> members,
+    std::vector<Eigen::PartialPivLU<Eigen::MatrixXd>> lu,
+    std::vector<Eigen::MatrixXd> lower, std::vector<Eigen::MatrixXd> upper,
+    std::vector<Eigen::MatrixXd> u_hat, std::vector<Eigen::MatrixXd> l_hat)
+    : ns_(ns),
+      mid_(ns / 2),
+      members_(std::move(members)),
+      lu_(std::move(lu)),
+      lower_(std::move(lower)),
+      upper_(std::move(upper)),
+      u_hat_(std::move(u_hat)),
+      l_hat_(std::move(l_hat)) {
+  offsets_.resize(ns_ + 1, 0);
+  for (int j = 0; j < ns_; ++j) {
+    offsets_[j + 1] = offsets_[j] + static_cast<int>(members_[j].size());
+  }
+}
+
+TwistedBlockFactors TwistedBlockFactors::Factor(
+    const double* flat, int ns, int width, std::vector<Eigen::VectorXi> members,
+    int num_workers) {
+  const std::size_t band_stride = static_cast<std::size_t>(ns) * width * width;
+  std::vector<Eigen::MatrixXd> lower(ns);
+  std::vector<Eigen::MatrixXd> diag(ns);
+  std::vector<Eigen::MatrixXd> upper(ns);
+
+  auto extract = [&](int band, int j, int rows, int cols) {
+    Eigen::MatrixXd mat(rows, cols);
+    const double* base =
+        flat + band * band_stride + static_cast<std::size_t>(j) * width * width;
+    for (int r = 0; r < rows; ++r) {
+      const double* row_ptr = base + static_cast<std::size_t>(r) * width;
+      for (int c = 0; c < cols; ++c) {
+        mat(r, c) = row_ptr[c];
+      }
+    }
+    return mat;
+  };
+
+  const int workers = std::max(1, num_workers);
+  RunBlockWorkers(workers, ns, [&](int /*w*/, int j) {
+    const int mj = static_cast<int>(members[j].size());
+    diag[j] = extract(1, j, mj, mj);
+    if (j > 0) {
+      lower[j] = extract(0, j, mj, static_cast<int>(members[j - 1].size()));
+    }
+    if (j + 1 < ns) {
+      upper[j] = extract(2, j, mj, static_cast<int>(members[j + 1].size()));
+    }
+  });
+
+  std::vector<Eigen::PartialPivLU<Eigen::MatrixXd>> lu(ns);
+  std::vector<Eigen::MatrixXd> u_hat(ns);
+  std::vector<Eigen::MatrixXd> l_hat(ns);
+  const int mid = ns / 2;
+  constexpr int kPanel = 16;
+
+  if (workers <= 1 || ns <= 2) {
+    for (int j = 0; j < mid; ++j) {
+      const int mj = static_cast<int>(members[j].size());
+      const int m_next = static_cast<int>(members[j + 1].size());
+      if (mj == 0) continue;
+      lu[j].compute(diag[j]);
+      if (m_next > 0) {
+        u_hat[j].resize(mj, m_next);
+        const int panels = (m_next + kPanel - 1) / kPanel;
+        for (int p = 0; p < panels; ++p) {
+          const int c0 = p * kPanel;
+          const int kc = std::min(kPanel, m_next - c0);
+          u_hat[j].middleCols(c0, kc) =
+              lu[j].solve(upper[j].middleCols(c0, kc));
+          if (j + 1 < mid) {
+            diag[j + 1].middleCols(c0, kc).noalias() -=
+                lower[j + 1] * u_hat[j].middleCols(c0, kc);
+          }
+        }
+      }
+    }
+    for (int j = ns - 1; j > mid; --j) {
+      const int mj = static_cast<int>(members[j].size());
+      const int m_prev = static_cast<int>(members[j - 1].size());
+      if (mj == 0) continue;
+      lu[j].compute(diag[j]);
+      if (m_prev > 0) {
+        l_hat[j].resize(mj, m_prev);
+        const int panels = (m_prev + kPanel - 1) / kPanel;
+        for (int p = 0; p < panels; ++p) {
+          const int c0 = p * kPanel;
+          const int kc = std::min(kPanel, m_prev - c0);
+          l_hat[j].middleCols(c0, kc) =
+              lu[j].solve(lower[j].middleCols(c0, kc));
+          if (j - 1 > mid) {
+            diag[j - 1].middleCols(c0, kc).noalias() -=
+                upper[j - 1] * l_hat[j].middleCols(c0, kc);
+          }
+        }
+      }
+    }
+    const int m_mid = ns > 0 ? static_cast<int>(members[mid].size()) : 0;
+    if (m_mid > 0) {
+      const int panels = (m_mid + kPanel - 1) / kPanel;
+      for (int p = 0; p < panels; ++p) {
+        const int c0 = p * kPanel;
+        const int kc = std::min(kPanel, m_mid - c0);
+        if (mid > 0 && members[mid - 1].size() > 0) {
+          diag[mid].middleCols(c0, kc).noalias() -=
+              lower[mid] * u_hat[mid - 1].middleCols(c0, kc);
+        }
+        if (mid + 1 < ns && members[mid + 1].size() > 0) {
+          diag[mid].middleCols(c0, kc).noalias() -=
+              upper[mid] * l_hat[mid + 1].middleCols(c0, kc);
+        }
+      }
+      lu[mid].compute(diag[mid]);
+    }
+  } else {
+    const int top_threads = std::max(1, workers / 2);
+    const int bot_threads = std::max(1, workers - top_threads);
+    const int total_threads = top_threads + bot_threads;
+    std::barrier<> top_sync(top_threads);
+    std::barrier<> bot_sync(bot_threads);
+    std::barrier<> all_sync(total_threads);
+
+    auto worker_fn = [&](int tid) {
+      if (tid < top_threads) {
+        const int local_id = tid;
+        for (int j = 0; j < mid; ++j) {
+          const int mj = static_cast<int>(members[j].size());
+          const int m_next = static_cast<int>(members[j + 1].size());
+          if (local_id == 0 && mj > 0) {
+            lu[j].compute(diag[j]);
+            if (m_next > 0) {
+              u_hat[j].resize(mj, m_next);
+            }
+          }
+          top_sync.arrive_and_wait();
+          if (mj > 0 && m_next > 0) {
+            const int panels = (m_next + kPanel - 1) / kPanel;
+            for (int p = local_id; p < panels; p += top_threads) {
+              const int c0 = p * kPanel;
+              const int kc = std::min(kPanel, m_next - c0);
+              u_hat[j].middleCols(c0, kc) =
+                  lu[j].solve(upper[j].middleCols(c0, kc));
+              if (j + 1 < mid) {
+                diag[j + 1].middleCols(c0, kc).noalias() -=
+                    lower[j + 1] * u_hat[j].middleCols(c0, kc);
+              }
+            }
+          }
+          top_sync.arrive_and_wait();
+        }
+      } else {
+        const int local_id = tid - top_threads;
+        for (int j = ns - 1; j > mid; --j) {
+          const int mj = static_cast<int>(members[j].size());
+          const int m_prev = static_cast<int>(members[j - 1].size());
+          if (local_id == 0 && mj > 0) {
+            lu[j].compute(diag[j]);
+            if (m_prev > 0) {
+              l_hat[j].resize(mj, m_prev);
+            }
+          }
+          bot_sync.arrive_and_wait();
+          if (mj > 0 && m_prev > 0) {
+            const int panels = (m_prev + kPanel - 1) / kPanel;
+            for (int p = local_id; p < panels; p += bot_threads) {
+              const int c0 = p * kPanel;
+              const int kc = std::min(kPanel, m_prev - c0);
+              l_hat[j].middleCols(c0, kc) =
+                  lu[j].solve(lower[j].middleCols(c0, kc));
+              if (j - 1 > mid) {
+                diag[j - 1].middleCols(c0, kc).noalias() -=
+                    upper[j - 1] * l_hat[j].middleCols(c0, kc);
+              }
+            }
+          }
+          bot_sync.arrive_and_wait();
+        }
+      }
+
+      all_sync.arrive_and_wait();
+      const int m_mid = static_cast<int>(members[mid].size());
+      if (m_mid > 0) {
+        const int panels = (m_mid + kPanel - 1) / kPanel;
+        for (int p = tid; p < panels; p += total_threads) {
+          const int c0 = p * kPanel;
+          const int kc = std::min(kPanel, m_mid - c0);
+          if (mid > 0 && members[mid - 1].size() > 0) {
+            diag[mid].middleCols(c0, kc).noalias() -=
+                lower[mid] * u_hat[mid - 1].middleCols(c0, kc);
+          }
+          if (mid + 1 < ns && members[mid + 1].size() > 0) {
+            diag[mid].middleCols(c0, kc).noalias() -=
+                upper[mid] * l_hat[mid + 1].middleCols(c0, kc);
+          }
+        }
+      }
+      all_sync.arrive_and_wait();
+      if (tid == 0 && m_mid > 0) {
+        lu[mid].compute(diag[mid]);
+      }
+    };
+
+    std::vector<std::thread> pool;
+    pool.reserve(total_threads - 1);
+    for (int t = 1; t < total_threads; ++t) {
+      pool.emplace_back(worker_fn, t);
+    }
+    worker_fn(0);
+    for (std::thread& th : pool) {
+      th.join();
+    }
+  }
+
+  return TwistedBlockFactors(ns, std::move(members), std::move(lu),
+                             std::move(lower), std::move(upper),
+                             std::move(u_hat), std::move(l_hat));
+}
+
+Eigen::VectorXd TwistedBlockFactors::SolveVector(
+    const Eigen::Ref<const Eigen::VectorXd>& rhs) const {
+  Eigen::VectorXd result = Eigen::VectorXd::Zero(rhs.size());
+  if (ns_ == 0) {
+    return result;
+  }
+  Eigen::VectorXd y_flat(offsets_[ns_]);
+  auto y_seg = [&](int j) {
+    return y_flat.segment(offsets_[j], offsets_[j + 1] - offsets_[j]);
+  };
+  for (int j = 0; j < mid_; ++j) {
+    const Eigen::VectorXi& idx = members_[j];
+    const Eigen::Index m = idx.size();
+    if (m == 0) continue;
+    auto yj = y_seg(j);
+    for (Eigen::Index r = 0; r < m; ++r) {
+      yj[r] = rhs[idx[r]];
+    }
+    if (j > 0 && members_[j - 1].size() > 0) {
+      yj.noalias() -= lower_[j] * y_seg(j - 1);
+    }
+    yj = lu_[j].solve(yj).eval();
+  }
+  for (int j = ns_ - 1; j > mid_; --j) {
+    const Eigen::VectorXi& idx = members_[j];
+    const Eigen::Index m = idx.size();
+    if (m == 0) continue;
+    auto yj = y_seg(j);
+    for (Eigen::Index r = 0; r < m; ++r) {
+      yj[r] = rhs[idx[r]];
+    }
+    if (j + 1 < ns_ && members_[j + 1].size() > 0) {
+      yj.noalias() -= upper_[j] * y_seg(j + 1);
+    }
+    yj = lu_[j].solve(yj).eval();
+  }
+  {
+    const Eigen::VectorXi& idx = members_[mid_];
+    const Eigen::Index m = idx.size();
+    if (m > 0) {
+      auto ym = y_seg(mid_);
+      for (Eigen::Index r = 0; r < m; ++r) {
+        ym[r] = rhs[idx[r]];
+      }
+      if (mid_ > 0 && members_[mid_ - 1].size() > 0) {
+        ym.noalias() -= lower_[mid_] * y_seg(mid_ - 1);
+      }
+      if (mid_ + 1 < ns_ && members_[mid_ + 1].size() > 0) {
+        ym.noalias() -= upper_[mid_] * y_seg(mid_ + 1);
+      }
+      ym = lu_[mid_].solve(ym).eval();
+    }
+  }
+  for (int j = mid_ - 1; j >= 0; --j) {
+    if (members_[j].size() > 0 && members_[j + 1].size() > 0) {
+      y_seg(j).noalias() -= u_hat_[j] * y_seg(j + 1);
+    }
+  }
+  for (int j = mid_ + 1; j < ns_; ++j) {
+    if (members_[j].size() > 0 && members_[j - 1].size() > 0) {
+      y_seg(j).noalias() -= l_hat_[j] * y_seg(j - 1);
+    }
+  }
+  for (int j = 0; j < ns_; ++j) {
+    const Eigen::VectorXi& idx = members_[j];
+    const auto yj = y_seg(j);
+    for (Eigen::Index r = 0; r < idx.size(); ++r) {
+      result[idx[r]] = yj[r];
+    }
+  }
+  return result;
+}
+
+Eigen::MatrixXd TwistedBlockFactors::SolveMatrix(
+    const Eigen::Ref<const Eigen::MatrixXd>& rhs, int num_workers) const {
+  const int cols = static_cast<int>(rhs.cols());
+  Eigen::MatrixXd result = Eigen::MatrixXd::Zero(rhs.rows(), cols);
+  if (ns_ == 0 || cols == 0) {
+    return result;
+  }
+  constexpr int kSolvePanel = 16;
+  const int num_panels = (cols + kSolvePanel - 1) / kSolvePanel;
+  RunBlockWorkers(
+      std::max(1, num_workers), num_panels, [&](int /*worker_id*/, int panel) {
+        const int c0 = panel * kSolvePanel;
+        const int kc = std::min(kSolvePanel, cols - c0);
+        Eigen::MatrixXd y_flat(offsets_[ns_], kc);
+        auto y_blk = [&](int j) {
+          return y_flat.middleRows(offsets_[j], offsets_[j + 1] - offsets_[j]);
+        };
+        for (int j = 0; j < mid_; ++j) {
+          const Eigen::VectorXi& idx = members_[j];
+          const Eigen::Index m = idx.size();
+          if (m == 0) continue;
+          auto yj = y_blk(j);
+          for (Eigen::Index r = 0; r < m; ++r) {
+            yj.row(r) = rhs.row(idx[r]).segment(c0, kc);
+          }
+          if (j > 0 && members_[j - 1].size() > 0) {
+            yj.noalias() -= lower_[j] * y_blk(j - 1);
+          }
+          yj = lu_[j].solve(yj).eval();
+        }
+        for (int j = ns_ - 1; j > mid_; --j) {
+          const Eigen::VectorXi& idx = members_[j];
+          const Eigen::Index m = idx.size();
+          if (m == 0) continue;
+          auto yj = y_blk(j);
+          for (Eigen::Index r = 0; r < m; ++r) {
+            yj.row(r) = rhs.row(idx[r]).segment(c0, kc);
+          }
+          if (j + 1 < ns_ && members_[j + 1].size() > 0) {
+            yj.noalias() -= upper_[j] * y_blk(j + 1);
+          }
+          yj = lu_[j].solve(yj).eval();
+        }
+        {
+          const Eigen::VectorXi& idx = members_[mid_];
+          const Eigen::Index m = idx.size();
+          if (m > 0) {
+            auto ym = y_blk(mid_);
+            for (Eigen::Index r = 0; r < m; ++r) {
+              ym.row(r) = rhs.row(idx[r]).segment(c0, kc);
+            }
+            if (mid_ > 0 && members_[mid_ - 1].size() > 0) {
+              ym.noalias() -= lower_[mid_] * y_blk(mid_ - 1);
+            }
+            if (mid_ + 1 < ns_ && members_[mid_ + 1].size() > 0) {
+              ym.noalias() -= upper_[mid_] * y_blk(mid_ + 1);
+            }
+            ym = lu_[mid_].solve(ym).eval();
+          }
+        }
+        for (int j = mid_ - 1; j >= 0; --j) {
+          if (members_[j].size() > 0 && members_[j + 1].size() > 0) {
+            y_blk(j).noalias() -= u_hat_[j] * y_blk(j + 1);
+          }
+        }
+        for (int j = mid_ + 1; j < ns_; ++j) {
+          if (members_[j].size() > 0 && members_[j - 1].size() > 0) {
+            y_blk(j).noalias() -= l_hat_[j] * y_blk(j - 1);
+          }
+        }
+        for (int j = 0; j < ns_; ++j) {
+          const Eigen::VectorXi& idx = members_[j];
+          const auto yj = y_blk(j);
+          for (Eigen::Index r = 0; r < idx.size(); ++r) {
+            result.row(idx[r]).segment(c0, kc) = yj.row(r);
+          }
+        }
+      });
+  return result;
 }
 
 }  // namespace vmecpp
