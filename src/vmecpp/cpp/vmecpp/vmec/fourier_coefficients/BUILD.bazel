@@ -9,6 +9,7 @@ cc_library(
     deps = [
         "@abseil-cpp//absl/log:log",
         "@abseil-cpp//absl/algorithm:container",
+        "//vmecpp/common/util:os_compat",
         "//vmecpp/common/util:util",
         "//vmecpp/common/sizes:sizes",
         "//vmecpp/vmec/radial_partitioning:radial_partitioning",
