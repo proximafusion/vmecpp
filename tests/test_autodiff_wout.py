@@ -561,6 +561,31 @@ def test_run_with_a_traced_boundary_fills_the_cpp_outputs() -> None:
     np.testing.assert_array_equal(output.wout.fsqt, reference.wout.fsqt)
 
 
+@requires_enzyme
+def test_run_jvp_is_the_transpose_of_its_vjp() -> None:
+    """<J t, w> = <t, J^T w> through vmecpp.run with ncurr = 1, whose iota follows the
+    geometry."""
+    indata = _cth_like_input()
+    _requires_exact_derivatives(indata)
+
+    def outputs(boundary):
+        wout = vmecpp.run(_with_boundary(indata, boundary), verbose=False).wout
+        return jnp.concatenate([wout.rmnc[:, -1], wout.iotas[1:], wout.bmnc[:, 3]])
+
+    boundary = _boundary(indata)
+    direction = _low_mode_direction(indata, seed=2)
+    values, tangent = jax.jvp(outputs, (boundary,), (jnp.asarray(direction),))
+    weights = np.random.default_rng(5).standard_normal(values.shape)
+    gradient = jax.grad(lambda b: jnp.dot(outputs(b), weights))(boundary)
+
+    assert abs(float(jnp.dot(tangent, weights))) > 0.0
+    np.testing.assert_allclose(
+        float(jnp.dot(tangent, weights)),
+        float(jnp.sum(gradient * direction)),
+        rtol=1.0e-9,
+    )
+
+
 def _quasisymmetry_proxy(wout: vmecpp.VmecWOut) -> jax.Array:
     mid = wout.bmnc.shape[1] // 2
     return jnp.sum(wout.bmnc[1:, mid] ** 2) / wout.bmnc[0, mid] ** 2

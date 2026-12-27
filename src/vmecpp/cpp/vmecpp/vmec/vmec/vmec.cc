@@ -272,6 +272,12 @@ int VacuumMpol(const vmecpp::VmecINDATA& indata) {
 int VacuumNtor(const vmecpp::VmecINDATA& indata) {
   return std::max(indata.vacuum_ntor, indata.ntor);
 }
+// Field periods of the vacuum problem. On the axisymmetric grid the toroidal
+// integral is a sum over images around the whole torus, so the vacuum problem
+// has one field period.
+int VacuumNfp(const vmecpp::VmecINDATA& indata, const vmecpp::Sizes& s) {
+  return (s.nZeta == 1) ? 1 : indata.nfp;
+}
 }  // namespace
 
 Vmec::Vmec(const VmecINDATA& indata, std::optional<int> max_threads,
@@ -279,7 +285,7 @@ Vmec::Vmec(const VmecINDATA& indata, std::optional<int> max_threads,
            IterationCallback iteration_callback)
     : indata_(indata),
       s_(indata_),
-      vacuum_s_(indata_.lasym, indata_.nfp, VacuumMpol(indata_),
+      vacuum_s_(indata_.lasym, VacuumNfp(indata_, s_), VacuumMpol(indata_),
                 VacuumNtor(indata_), s_.ntheta, s_.nZeta, VacuumMpol(indata_),
                 VacuumNtor(indata_)),
       t_(&s_),
@@ -590,9 +596,10 @@ absl::StatusOr<bool> Vmec::run(const VmecCheckpoint& checkpoint,
     return absl::InternalError(msg);
   }
 
-  // A run that ran out of iterations advanced its state after the last force
-  // evaluation, so the model is evaluated once more at the state it returns.
-  if (status_ == VmecStatus::NORMAL_TERMINATION) {
+  // Budget exhaustion and a callback stop can leave the geometry one step
+  // ahead of the last force evaluation. Refresh fields and residuals at the
+  // returned geometry without advancing it or invoking the callback again.
+  if (status_ == VmecStatus::NORMAL_TERMINATION || stopped_by_callback_) {
     absl::Status evaluated = EvaluateFinalState();
     if (!evaluated.ok()) {
       return evaluated;
@@ -1240,9 +1247,10 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
       }
 
       if (retry_from_three_surfaces) {
-#ifdef _OPENMP
+#if defined(_OPENMP) && !defined(_MSC_VER)
+// MSVC implements OpenMP 2.0 without the atomic write clause.
 #pragma omp atomic write
-#endif  // _OPENMP
+#endif  // defined(_OPENMP) && !defined(_MSC_VER)
         retry_from_three_surfaces_ = true;
       }
 
@@ -1281,6 +1289,7 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
 #endif  // _OPENMP
       {
         fc_.restart_reason = RestartReason::BAD_JACOBIAN;
+        fc_.restart_reasons.back() = RestartReason::BAD_JACOBIAN;
       }
 
       RestartIteration(fc_.delt0r, thread_id);
@@ -1401,6 +1410,11 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
 #endif  // _OPENMP
 
     if (restart_reason != RestartReason::NO_RESTART) {
+      // the time step control decides after Evolve has recorded this iteration
+      if (r_[thread_id]->nsMaxF1 == fc_.ns) {
+        fc_.restart_reasons.back() = restart_reason;
+      }
+
       // Retrieve previous good state
       RestartIteration(fc_.delt0r, thread_id);
       // This code path does not increment the iter2 counter in VMEC 8.52, so we
@@ -1439,7 +1453,9 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
         {
           if (interrupt_callback_ && interrupt_callback_()) {
             m_liter_flag = false;
+#if defined(_OPENMP) && !defined(_MSC_VER)
 #pragma omp atomic write
+#endif  // defined(_OPENMP) && !defined(_MSC_VER)
             interrupted_ = true;
             std::cout << "Received interrupt signal from Python thread.\n";
           }
@@ -1497,9 +1513,9 @@ absl::StatusOr<Vmec::SolveEqLoopStatus> Vmec::SolveEquilibriumLoop(
       }
     }
 
-#ifdef _OPENMP
+#if defined(_OPENMP) && !defined(_MSC_VER)
 #pragma omp atomic write
-#endif  // _OPENMP
+#endif  // defined(_OPENMP) && !defined(_MSC_VER)
     // update iter2_ for all threads, all threads have the same value of iter2,
     // it does not matter who does it.
     // bad resets didn't increment, iter2 in VMEC 8.52, so we need to compute
@@ -1749,9 +1765,9 @@ void Vmec::NotifyIterationCallback(int iter2, RestartReason restart_reason,
   if (!keep_going || !callback_status_.ok()) {
     m_liter_flag = false;
     status_ = VmecStatus::MORE_ITERATIONS_NEEDED;
-#ifdef _OPENMP
+#if defined(_OPENMP) && !defined(_MSC_VER)
 #pragma omp atomic write
-#endif  // _OPENMP
+#endif  // defined(_OPENMP) && !defined(_MSC_VER)
     stopped_by_callback_ = true;
   }
 }
