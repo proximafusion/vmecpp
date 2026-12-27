@@ -2,8 +2,8 @@
 # <info@proximafusion.com>
 #
 # SPDX-License-Identifier: MIT
-"""Gradients with respect to the power-series profile parameters, against central
-differences of re-solved equilibria."""
+"""Gradients with respect to the power-series profile parameters and phiedge, against
+central differences of re-solved equilibria."""
 
 from pathlib import Path
 
@@ -91,7 +91,16 @@ def _check_gradient(objective, parameters: dict) -> None:
 @requires_enzyme
 @pytest.mark.parametrize(
     ("ncurr", "name"),
-    [(0, "am"), (0, "pres_scale"), (0, "ai"), (1, "am"), (1, "ac"), (1, "curtor")],
+    [
+        (0, "am"),
+        (0, "pres_scale"),
+        (0, "ai"),
+        (0, "phiedge"),
+        (1, "am"),
+        (1, "ac"),
+        (1, "curtor"),
+        (1, "phiedge"),
+    ],
 )
 def test_solver_gradient(ncurr: int, name: str) -> None:
     indata = _cth_like(ncurr)
@@ -111,6 +120,7 @@ def test_run_gradient(ncurr: int) -> None:
     """Through vmecpp.run and the output stage, including the echoed coefficients."""
     indata = _cth_like(ncurr)
     names = ("am", "pres_scale", "ai") if ncurr == 0 else ("am", "ac", "curtor")
+    names = (*names, "phiedge")
 
     def objective(parameters):
         wout = vmecpp.run(indata.model_copy(update=parameters), verbose=False).wout
@@ -118,3 +128,77 @@ def test_run_gradient(ncurr: int) -> None:
 
     parameters = {name: jnp.asarray(getattr(indata, name), float) for name in names}
     _check_gradient(objective, parameters)
+
+
+@requires_enzyme
+@pytest.mark.parametrize("ncurr", [0, 1])
+def test_run_jvp_is_the_transpose_of_its_vjp(ncurr: int) -> None:
+    """<J t, w> = <t, J^T w> through vmecpp.run along the profiles and phiedge."""
+    indata = _cth_like(ncurr)
+    names = ("am", "pres_scale", "ai") if ncurr == 0 else ("am", "ac", "curtor")
+    names = (*names, "phiedge")
+
+    def outputs(parameters):
+        wout = vmecpp.run(indata.model_copy(update=parameters), verbose=False).wout
+        return jnp.concatenate([wout.rmnc[:, -1], wout.iotaf, wout.bmnc[:, 3]])
+
+    parameters = {name: jnp.asarray(getattr(indata, name), float) for name in names}
+    rng = np.random.default_rng(6)
+    direction = {
+        name: jnp.asarray(
+            rng.standard_normal(np.shape(value)) * 1e-2 * (1.0 + jnp.abs(value))
+        )
+        for name, value in parameters.items()
+    }
+    values, tangent = jax.jvp(outputs, (parameters,), (direction,))
+    weights = rng.standard_normal(values.shape)
+    gradient = jax.grad(lambda p: jnp.dot(outputs(p), weights))(parameters)
+    reverse = sum(float(jnp.sum(gradient[k] * direction[k])) for k in names)
+
+    assert abs(reverse) > 0.0
+    np.testing.assert_allclose(float(jnp.dot(tangent, weights)), reverse, rtol=1e-9)
+
+
+@requires_enzyme
+@pytest.mark.parametrize("ncurr", [0, 1])
+def test_profile_vjp_is_linear_and_independent_of_earlier_calls(ncurr: int) -> None:
+    indata = _cth_like(ncurr)
+    ns = int(np.asarray(indata.ns_array)[-1])
+    boundary = np.stack([np.asarray(indata.rbc), np.asarray(indata.zbs)])
+    model = autodiff._solve_model(indata._to_cpp_vmecindata(), boundary)
+    model.evaluate(2, 2, True)
+    rng = np.random.default_rng(1)
+    force_bar = rng.standard_normal(np.asarray(model.get_state()).size)
+    poloidal_flux_bar = rng.standard_normal(ns)
+    zero_force, zero_flux = np.zeros_like(force_bar), np.zeros(ns)
+    flux_only = np.stack(model.profile_vjp(zero_force, poloidal_flux_bar))
+    force_only = np.stack(model.profile_vjp(force_bar, zero_flux))
+    flux_again = np.stack(model.profile_vjp(zero_force, poloidal_flux_bar))
+    both = np.stack(model.profile_vjp(force_bar, poloidal_flux_bar))
+
+    scale = np.abs(force_only).max()
+    np.testing.assert_allclose(flux_again, flux_only, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(both, flux_only + force_only, rtol=0, atol=1e-13 * scale)
+
+
+@requires_enzyme
+@pytest.mark.parametrize("ncurr", [0, 1])
+def test_profile_jvp_is_the_transpose_of_profile_vjp(ncurr: int) -> None:
+    indata = _cth_like(ncurr)
+    ns = int(np.asarray(indata.ns_array)[-1])
+    boundary = np.stack([np.asarray(indata.rbc), np.asarray(indata.zbs)])
+    model = autodiff._solve_model(indata._to_cpp_vmecindata(), boundary)
+    model.evaluate(2, 2, True)
+    rng = np.random.default_rng(7)
+    half_dot = rng.standard_normal((3, ns - 1))
+    force_bar = rng.standard_normal(np.asarray(model.get_state()).size)
+    poloidal_flux_bar = rng.standard_normal(ns)
+    force_dot, poloidal_flux_dot = model.profile_jvp(*half_dot)
+    half_bar = np.stack(model.profile_vjp(force_bar, poloidal_flux_bar))
+
+    np.testing.assert_allclose(
+        np.asarray(force_dot) @ force_bar
+        + np.asarray(poloidal_flux_dot) @ poloidal_flux_bar,
+        np.sum(half_dot * half_bar),
+        rtol=1e-11,
+    )
