@@ -69,6 +69,16 @@ class IdealMhdModel {
                      bool lforbal, double lambda_preconditioner_scale,
                      double lambda_precondition_checkerboard_terms);
 
+#ifdef VMECPP_USE_CUDA
+  // Registers one free-boundary vacuum solver and handover storage per
+  // configuration slot in a batched free-boundary run.
+  void SetPerCfgFreeBoundary(std::vector<FreeBoundaryBase*> fbs,
+                             std::vector<HandoverStorage*> handovers) {
+    fb_per_cfg_ = std::move(fbs);
+    h_per_cfg_ = std::move(handovers);
+  }
+#endif  // VMECPP_USE_CUDA
+
   // Compute the invariant (i.e., not preconditioned yet) force residuals.
   // Will put them into the provided array as { fsqr, fsqz, fsql }.
   void evalFResInvar(const Eigen::Vector3d& localFResInvar);
@@ -379,9 +389,25 @@ class IdealMhdModel {
   // Computes the mismatch in |B|^2 at the LCFS.
   double get_delbsq() const;
 
+#ifdef VMECPP_USE_CUDA
+  // Returns the |B|^2 mismatch at the LCFS recorded for configuration cfg in a
+  // batched free-boundary run.
+  double get_delbsq_per_cfg(int cfg) const;
+#endif  // VMECPP_USE_CUDA
+
   // `ivacskip` is the current counter that controls whether a full update or a
   // partial update of the Nestor free boundary force contribution is computed.
   int get_ivacskip() const;
+
+#ifdef VMECPP_USE_CUDA
+  // Copies configuration cfg's device fields required by output derivation to
+  // host members and updates m_h_out's boundary currents and geometry extents.
+  void FlushConfigForOutputCuda(int cfg, HandoverStorage& m_h_out);
+
+  // Copies configuration zero's device fields required by output derivation to
+  // host members.
+  void FlushForOutputCuda();
+#endif  // VMECPP_USE_CUDA
 
   /**********************************************/
 
@@ -512,6 +538,14 @@ class IdealMhdModel {
   // mismatch in |B|^2 between plasma and vacuum regions at LCFS
   Eigen::VectorXd delBSq;
 
+#ifdef VMECPP_USE_CUDA
+  std::vector<double> delbsq_per_cfg_;
+  std::vector<double> fnorm_rz_per_cfg_;
+  std::vector<std::uint8_t> evaluated_per_cfg_;
+  std::vector<std::uint8_t> precond_due_;
+  std::vector<std::uint8_t> edge_per_cfg_;
+#endif  // VMECPP_USE_CUDA
+
   /**********************************************/
 
   // real-space forces
@@ -641,6 +675,10 @@ class IdealMhdModel {
   const std::vector<std::unique_ptr<FreeBoundaryBase>>* m_fb_vac_;
   VacuumPressureState& m_vacuum_pressure_state_;
   std::int64_t force_evaluation_count_ = 0;
+#ifdef VMECPP_USE_CUDA
+  std::vector<FreeBoundaryBase*> fb_per_cfg_;
+  std::vector<HandoverStorage*> h_per_cfg_;
+#endif  // VMECPP_USE_CUDA
 
 #ifdef VMECPP_ENABLE_ENZYME
   // The scratch of applyExactForceJacobian is zeroed once. Each forward pass
