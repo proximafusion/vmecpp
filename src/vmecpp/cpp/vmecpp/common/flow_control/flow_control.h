@@ -122,6 +122,41 @@ class FlowControl {
   Eigen::Vector3d fResInvar;
   Eigen::Vector3d fResPrecd;
 
+#ifdef VMECPP_USE_CUDA
+  // Per-configuration state for batched CUDA runs; single-equilibrium runs use
+  // the scalar fields above.
+  std::vector<RestartReason> restart_reason_per_cfg;
+  std::vector<std::uint8_t> active_per_cfg;
+  std::vector<double> fsqr_per_cfg, fsqz_per_cfg, fsql_per_cfg;
+  std::vector<double> lcfs_force_per_cfg;
+  std::vector<double> fsqr1_per_cfg, fsqz1_per_cfg, fsql1_per_cfg;
+  std::vector<Eigen::Vector3d> fResInvar_per_cfg;
+  std::vector<Eigen::Vector3d> fResPrecd_per_cfg;
+  std::vector<int> ijacob_per_cfg;
+  std::vector<int> iter2_per_cfg;
+  std::vector<std::uint8_t> converged_per_cfg;
+
+  std::vector<std::vector<double>> force_residual_r_per_cfg;
+  std::vector<std::vector<double>> force_residual_z_per_cfg;
+  std::vector<std::vector<double>> force_residual_lambda_per_cfg;
+  std::vector<std::vector<double>> lcfs_force_timetrace_per_cfg;
+  std::vector<std::vector<double>> mhd_energy_per_cfg;
+  std::vector<std::vector<double>> delbsq_per_cfg;
+  std::vector<std::vector<RestartReason>> restart_reasons_per_cfg;
+
+  bool per_cfg_control = false;
+  std::vector<double> delt0r_per_cfg;
+  std::vector<int> iter1_per_cfg;
+  std::vector<double> res0_per_cfg;
+  std::vector<double> res1_per_cfg;
+  std::vector<int> niter_per_cfg;
+  std::vector<std::uint8_t> failed_per_cfg;
+  std::vector<std::uint8_t> timed_out_per_cfg;
+
+  void ResizeForBatch(int n_cfg);
+  void ResetActivePerCfgForNextStage(double delt);
+#endif  // VMECPP_USE_CUDA
+
  private:
   const int max_threads_;
 };
