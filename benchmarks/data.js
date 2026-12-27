@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798394866259,
+  "lastUpdate": 1798408887856,
   "repoUrl": "https://github.com/proximafusion/vmecpp",
   "entries": {
     "Benchmark": [
@@ -29399,6 +29399,86 @@ window.BENCHMARK_DATA = {
           {
             "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
             "value": 0.30459244299999,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "machineelv@gmail.com",
+            "name": "CharlesCNorton",
+            "username": "CharlesCNorton"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4f1d66d77e871c6b89463d2b63ca64beb11928bd",
+          "message": "Take the poloidal flux as radial coordinate and q as the profile with lrfp (#939)\n\n* Take the poloidal flux as radial coordinate and q as the profile with lrfp\n\n* Sum the lrfp flux trapezoid explicitly and join the test data path",
+          "timestamp": "2026-12-27T21:27:00Z",
+          "tree_id": "041963f125c86f080fd03437fe689b59ebb74c8a",
+          "url": "https://github.com/proximafusion/vmecpp/commit/4f1d66d77e871c6b89463d2b63ca64beb11928bd"
+        },
+        "date": 1798408882639,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_cli_startup",
+            "value": 1.1578912703999777,
+            "range": "stddev: 0.006186627581447743",
+            "unit": "seconds",
+            "extra": "rounds: 5"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_w7x",
+            "value": 2.5589722633333545,
+            "range": "stddev: 0.022054308862888176",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma",
+            "value": 1.0865243319999536,
+            "range": "stddev: 0.003633958302910257",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma_6x8",
+            "value": 1.665311772666693,
+            "range": "stddev: 0.05146681349100292",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_response_table_from_coils",
+            "value": 0.627660110333295,
+            "range": "stddev: 0.0067893858979321655",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_free_boundary",
+            "value": 6.8450967423333395,
+            "range": "stddev: 0.009147069507425776",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_adjoint_gradient",
+            "value": 2.1465384520000725,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
+            "value": 0.487453510000023,
             "range": "stddev: 0",
             "unit": "seconds",
             "extra": "rounds: 1"
