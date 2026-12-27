@@ -5,7 +5,17 @@ import json
 from pathlib import Path
 
 import numpy as np
-from simsopt import geo
+
+try:
+    from simsopt import geo
+except ModuleNotFoundError as exc:
+    if (exc.name or "").split(".")[0] == "simsopt":
+        msg = (
+            "vmecpp.cpp.vmecpp.simsopt_compat requires simsopt; "
+            'install it with `pip install "vmecpp[simsopt]"`.'
+        )
+        raise ModuleNotFoundError(msg, name=exc.name) from exc
+    raise
 
 
 def surfacerzfourier_from_any_vmec_indata(

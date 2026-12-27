@@ -272,6 +272,12 @@ int VacuumMpol(const vmecpp::VmecINDATA& indata) {
 int VacuumNtor(const vmecpp::VmecINDATA& indata) {
   return std::max(indata.vacuum_ntor, indata.ntor);
 }
+// Field periods of the vacuum problem. On the axisymmetric grid the toroidal
+// integral is a sum over images around the whole torus, so the vacuum problem
+// has one field period.
+int VacuumNfp(const vmecpp::VmecINDATA& indata, const vmecpp::Sizes& s) {
+  return (s.nZeta == 1) ? 1 : indata.nfp;
+}
 }  // namespace
 
 Vmec::Vmec(const VmecINDATA& indata, std::optional<int> max_threads,
@@ -279,7 +285,7 @@ Vmec::Vmec(const VmecINDATA& indata, std::optional<int> max_threads,
            IterationCallback iteration_callback)
     : indata_(indata),
       s_(indata_),
-      vacuum_s_(indata_.lasym, indata_.nfp, VacuumMpol(indata_),
+      vacuum_s_(indata_.lasym, VacuumNfp(indata_, s_), VacuumMpol(indata_),
                 VacuumNtor(indata_), s_.ntheta, s_.nZeta, VacuumMpol(indata_),
                 VacuumNtor(indata_)),
       t_(&s_),
@@ -590,9 +596,10 @@ absl::StatusOr<bool> Vmec::run(const VmecCheckpoint& checkpoint,
     return absl::InternalError(msg);
   }
 
-  // A run that ran out of iterations advanced its state after the last force
-  // evaluation, so the model is evaluated once more at the state it returns.
-  if (status_ == VmecStatus::NORMAL_TERMINATION) {
+  // Budget exhaustion and a callback stop can leave the geometry one step
+  // ahead of the last force evaluation. Refresh fields and residuals at the
+  // returned geometry without advancing it or invoking the callback again.
+  if (status_ == VmecStatus::NORMAL_TERMINATION || stopped_by_callback_) {
     absl::Status evaluated = EvaluateFinalState();
     if (!evaluated.ok()) {
       return evaluated;

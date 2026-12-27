@@ -36,7 +36,6 @@ dependencies = [
   "jaxtyping>=0.2.6",
   "jax!=0.5.2", # To prevent a circular import bug in jax on arch Linux
   "jax!=0.5.1", # To prevent a circular import bug in jax on arch Linux
-  "simsopt>=1.8.1",
 ]
 
 [project.scripts]
@@ -44,12 +43,17 @@ dependencies = [
 vmecpp = "vmecpp.__main__:main"
 
 [project.optional-dependencies]
+simsopt = [
+  "simsopt>=1.8.1",
+]
 test = [
   "pytest",
+  "simsopt>=1.8.1",
 ]
 benchmark = [
   "pytest<9",
   "pytest-benchmark",
+  "simsopt>=1.8.1",
 ]
 docs = [
   "furo",
@@ -57,6 +61,7 @@ docs = [
   "sphinx >=4.0",
   "sphinx-copybutton",
   "sphinx-autodoc-typehints",
+  "simsopt>=1.8.1",
 ]
 
 [project.urls]
@@ -112,6 +117,7 @@ archs = ["native"]
 # and tests CPython 3.10-3.13.
 skip = ["*-musllinux*", "cp314*-macosx_x86_64"]
 build-frontend = "build[uv]" # More modern package manager than pip, with faster builds
+test-extras = ["simsopt"]
 test-requires = "pytest"
 test-command = "pytest {package}/tests/test_simsopt_compat.py {package}/tests/test_free_boundary.py"
 
@@ -201,3 +207,9 @@ venv = ".venv"
 
 [tool.docformatter]
 black = true  # Enables mode that plays nice with black, e.g. sets line length to 88.
+
+[tool.rumdl]
+enable = ["MD073"]
+
+[tool.rumdl.MD073]
+enabled = true
