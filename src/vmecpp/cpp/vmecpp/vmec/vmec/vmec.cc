@@ -670,6 +670,17 @@ void Vmec::SetupVacuumSolvers() {
   fb_vac_.resize(vac_num_threads_);
   tp_vac_.resize(vac_num_threads_);
 
+#ifdef VMECPP_USE_CUDA
+  if (indata_.free_boundary_method == FreeBoundaryMethod::NESTOR &&
+      mgrid_.IsLoaded() && !vacuum_s_.lasym && NestorCudaAvailable()) {
+    if (nestor_cuda_ == nullptr) {
+      nestor_cuda_ = std::make_unique<NestorCudaState>();
+    }
+  } else {
+    nestor_cuda_.reset();
+  }
+#endif  // VMECPP_USE_CUDA
+
   for (int vac_thread_id = 0; vac_thread_id < vac_num_threads_;
        ++vac_thread_id) {
     tp_vac_[vac_thread_id] = std::make_unique<TangentialPartitioning>(
@@ -687,7 +698,12 @@ void Vmec::SetupVacuumSolvers() {
           std::span<double>(h_.vacuum_b_phi.data(), h_.vacuum_b_phi.size()),
           std::span<double>(h_.vacuum_b_z.data(), h_.vacuum_b_z.size()),
           std::span<double>(vacuum_reduce_slots_.data(),
-                            vacuum_reduce_slots_.size()));
+                            vacuum_reduce_slots_.size())
+#ifdef VMECPP_USE_CUDA
+              ,
+          mgrid_.IsLoaded() ? &mgrid_ : nullptr, nestor_cuda_.get()
+#endif  // VMECPP_USE_CUDA
+      );
     } else if (indata_.free_boundary_method == FreeBoundaryMethod::ONLY_COILS) {
       fb_vac_[vac_thread_id] = std::make_unique<OnlyCoils>(
           &vacuum_s_, tp_vac_[vac_thread_id].get(), &magnetic_field_,
