@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798409284476,
+  "lastUpdate": 1798481118835,
   "repoUrl": "https://github.com/proximafusion/vmecpp",
   "entries": {
     "Benchmark": [
@@ -29479,6 +29479,86 @@ window.BENCHMARK_DATA = {
           {
             "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
             "value": 0.487453510000023,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "machineelv@gmail.com",
+            "name": "CharlesCNorton",
+            "username": "CharlesCNorton"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ef84e32b6759a5c3b36e2a03a66764db4b6a6b42",
+          "message": "Resolve the axisymmetric vacuum around the torus (#1040)\n\n* Resolve the axisymmetric vacuum around the torus\n\n* Store the axis current where the axis-current field is chosen\n\n* Sort the headers of regularized_integrals.cc\n\n---------\n\nCo-authored-by: Philipp Jurašić <166746189+jurasic-pf@users.noreply.github.com>",
+          "timestamp": "2026-12-28T17:38:16Z",
+          "tree_id": "0defa46b5bc8f5ab2794f3b54acb613747f14703",
+          "url": "https://github.com/proximafusion/vmecpp/commit/ef84e32b6759a5c3b36e2a03a66764db4b6a6b42"
+        },
+        "date": 1798481109293,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_cli_startup",
+            "value": 0.9245223839999994,
+            "range": "stddev: 0.006769799863328161",
+            "unit": "seconds",
+            "extra": "rounds: 5"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_w7x",
+            "value": 2.069117999666654,
+            "range": "stddev: 0.01968577533770636",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma",
+            "value": 0.8932533086666581,
+            "range": "stddev: 0.0032859623733519213",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma_6x8",
+            "value": 1.3504487226666697,
+            "range": "stddev: 0.03631963936856011",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_response_table_from_coils",
+            "value": 0.5357970989999975,
+            "range": "stddev: 0.0006412285451712627",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_free_boundary",
+            "value": 5.714572893999995,
+            "range": "stddev: 0.018736827587716512",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_adjoint_gradient",
+            "value": 1.8383845849999716,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
+            "value": 0.3120148660000268,
             "range": "stddev: 0",
             "unit": "seconds",
             "extra": "rounds: 1"
