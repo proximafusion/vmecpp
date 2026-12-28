@@ -10,6 +10,7 @@
 #include <pybind11/stl/filesystem.h>
 
 #include <Eigen/Dense>
+#include <algorithm>
 #include <atomic>
 #include <exception>
 #include <filesystem>
@@ -1247,6 +1248,68 @@ void AssembleBlockTridiagonalOnModels(
   });
 }
 
+Eigen::MatrixXd ForceProductsOnModels(
+    const std::vector<VmecModel *> &models,
+    const Eigen::Ref<const Eigen::MatrixXd> &vectors, bool exact,
+    double eps_rel) {
+  if (models.empty()) {
+    throw std::runtime_error("force_products_on_models requires a model");
+  }
+  const int num_cols = static_cast<int>(vectors.cols());
+  Eigen::MatrixXd products(vectors.rows(), vectors.cols());
+  RunOnWorkers(
+      static_cast<int>(models.size()), num_cols, [&](int worker_id, int col) {
+        products.col(col) =
+            models[worker_id]->ForceProduct(vectors.col(col), exact, eps_rel);
+      });
+  return products;
+}
+
+void EvaluateOnModels(const std::vector<VmecModel *> &models,
+                      const Eigen::VectorXd &state, bool precondition) {
+  const int num_models = static_cast<int>(models.size());
+  RunOnWorkers(num_models, num_models, [&](int /*worker_id*/, int index) {
+    models[index]->SetState(state);
+    models[index]->Evaluate(/*iter1=*/2, /*iter2=*/2, precondition);
+  });
+}
+
+// Central differences of the poloidal flux along each column of directions,
+// with a step of 1e-7 over the largest entry of the column, at least 1e-3.
+Eigen::MatrixXd PoloidalFluxAlongOnModels(
+    const std::vector<VmecModel *> &models, const Eigen::VectorXd &state,
+    const Eigen::Ref<const Eigen::MatrixXd> &directions) {
+  if (models.empty()) {
+    throw std::runtime_error("poloidal_flux_along_on_models requires a model");
+  }
+  const int num_cols = static_cast<int>(directions.cols());
+  std::vector<std::vector<double>> plus(num_cols);
+  std::vector<std::vector<double>> minus(num_cols);
+  std::vector<double> steps(num_cols);
+  RunOnWorkers(
+      static_cast<int>(models.size()), num_cols, [&](int worker_id, int col) {
+        VmecModel &model = *models[worker_id];
+        steps[col] =
+            1.0e-7 /
+            std::max(directions.col(col).cwiseAbs().maxCoeff(), 1.0e-3);
+        model.SetState(state + steps[col] * directions.col(col));
+        model.Evaluate(/*iter1=*/2, /*iter2=*/2, /*precondition=*/false);
+        plus[col] = model.GetGeometry().poloidal_flux;
+        model.SetState(state - steps[col] * directions.col(col));
+        model.Evaluate(/*iter1=*/2, /*iter2=*/2, /*precondition=*/false);
+        minus[col] = model.GetGeometry().poloidal_flux;
+      });
+  const int num_rows = num_cols > 0 ? static_cast<int>(plus[0].size()) : 0;
+  Eigen::MatrixXd result(num_rows, num_cols);
+  for (int col = 0; col < num_cols; ++col) {
+    for (int row = 0; row < num_rows; ++row) {
+      result(row, col) =
+          (plus[col][row] - minus[col][row]) / (2.0 * steps[col]);
+    }
+  }
+  return result;
+}
+
 class BlockTridiagonalFactors {
  public:
   BlockTridiagonalFactors(std::vector<Eigen::MatrixXd> lu,
@@ -2361,4 +2424,16 @@ PYBIND11_MODULE(_vmecpp, m) {
         py::arg("group_indices"), py::arg("row_offsets"), py::arg("row_gather"),
         py::arg("row_targets"), py::arg("blocks_flat"), py::arg("exact"),
         py::arg("eps_rel"));
+
+  m.def("force_products_on_models", &ForceProductsOnModels, py::arg("models"),
+        py::arg("vectors"), py::arg("exact"), py::arg("eps_rel"),
+        py::call_guard<py::gil_scoped_release>());
+
+  m.def("evaluate_on_models", &EvaluateOnModels, py::arg("models"),
+        py::arg("state"), py::arg("precondition"),
+        py::call_guard<py::gil_scoped_release>());
+
+  m.def("poloidal_flux_along_on_models", &PoloidalFluxAlongOnModels,
+        py::arg("models"), py::arg("state"), py::arg("directions"),
+        py::call_guard<py::gil_scoped_release>());
 }  // NOLINT(readability/fn_size)
