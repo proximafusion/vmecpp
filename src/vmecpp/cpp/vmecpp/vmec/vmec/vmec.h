@@ -178,6 +178,10 @@ absl::StatusOr<OutputQuantities> run(
     InterruptCallback interrupt_callback = nullptr,
     IterationCallback iteration_callback = nullptr);
 
+// Frees all device buffers, cuFFT plans, CUDA stream, and pinned host memory
+// owned by the calling thread. No-op in CPU builds.
+void ReleaseCudaThreadWorkspace();
+
 class Vmec {
  public:
   // Prefer using the FromIndata factory method, which handles both fixed-

@@ -383,6 +383,11 @@ class IdealMhdModel {
   // partial update of the Nestor free boundary force contribution is computed.
   int get_ivacskip() const;
 
+#ifdef VMECPP_USE_CUDA
+  // Copies device fields required by output derivation to host members.
+  void FlushForOutputCuda();
+#endif  // VMECPP_USE_CUDA
+
   /**********************************************/
 
   // R on full-grid
