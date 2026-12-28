@@ -49,6 +49,7 @@ simsopt = [
 test = [
   "pytest",
   "simsopt>=1.8.1",
+  "threadpoolctl",
 ]
 benchmark = [
   "pytest<9",
