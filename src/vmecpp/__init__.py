@@ -54,6 +54,7 @@ from vmecpp._pydantic_numpy import (
     NpOrJax,
     own_model_fields,
 )
+from vmecpp._radial_current import radial_current_drift
 from vmecpp._rescale import rescale
 from vmecpp.cpp import _vmecpp  # type: ignore # bindings to the C++ core
 
@@ -61,6 +62,8 @@ HotRestartMismatchError = _vmecpp.HotRestartMismatchError
 """Raised (a ValueError) when the ``restart_from`` state does not match the input."""
 
 logger = logging.getLogger(__name__)
+
+_LARGE_RADIAL_CURRENT = 0.01
 
 
 _ArrayType = typing.TypeVar("_ArrayType")
@@ -3328,9 +3331,22 @@ def run(
         raise TypeError(msg)
 
     wout = VmecWOut._from_cpp_wout(cpp_output_quantities.wout)
+    if wout.ier_flag == 0:
+        _warn_about_radial_current(wout)
     return VmecOutput(
         input=input, wout=wout, **_output_tables_from_cpp(cpp_output_quantities)
     )
+
+
+def _warn_about_radial_current(wout: VmecWOut) -> None:
+    drift = radial_current_drift(wout)
+    if drift > _LARGE_RADIAL_CURRENT:
+        logger.warning(
+            f"lambda leaves a radial current that changes the radial guiding-center "
+            f"drift by {100 * drift:.1f} % of the grad-B drift, which can change orbits "
+            "and particle losses. Increase mpol and ntor. mpol_geometry and "
+            "ntor_geometry can limit R and Z to the present modes."
+        )
 
 
 def has_exact_force_jacobian() -> bool:
