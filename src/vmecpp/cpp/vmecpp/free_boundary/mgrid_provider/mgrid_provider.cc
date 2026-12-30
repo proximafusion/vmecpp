@@ -341,6 +341,16 @@ absl::Status MGridProvider::LoadFields(
         "response table %d.",
         coil_currents.size(), magnetic_response_table.b_p.rows()));
   }
+  const Eigen::Index num_grid_points =
+      static_cast<Eigen::Index>(mgrid_params.number_of_phi_grid_points) *
+      mgrid_params.number_of_z_grid_points *
+      mgrid_params.number_of_r_grid_points;
+  if (magnetic_response_table.b_p.cols() != num_grid_points) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "The response table holds %d values per coil field, but its parameters "
+        "declare %d grid points.",
+        magnetic_response_table.b_p.cols(), num_grid_points));
+  }
 
   nfp = mgrid_params.number_of_field_periods;
 
