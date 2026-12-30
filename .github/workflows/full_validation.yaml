@@ -76,7 +76,8 @@ jobs:
           # Install everything except vmecpp itself: we build and install vmecpp
           # from this commit below instead of the version pinned in requirements.txt.
           grep -v '^vmecpp@' requirements.txt > requirements.no-vmecpp.txt
-          uv pip install --system -r requirements.no-vmecpp.txt
+          # compare_wout imports matplotlib, which is not listed in requirements.txt.
+          uv pip install --system -r requirements.no-vmecpp.txt "matplotlib==3.10.8"
 
       - name: Install VMEC++ from this commit
         run: uv pip install --system "./vmecpp" "numpy<2.1"
