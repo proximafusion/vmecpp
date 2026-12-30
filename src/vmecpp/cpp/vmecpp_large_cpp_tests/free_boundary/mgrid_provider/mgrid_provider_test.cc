@@ -499,6 +499,11 @@ TEST(MGridProviderValidation, LoadFieldsRejectsWrongNumberOfCurrents) {
   EXPECT_EQ(mgrid.LoadFields(response_table, Eigen::VectorXd::Ones(3)).code(),
             absl::StatusCode::kInvalidArgument);
   EXPECT_TRUE(mgrid.LoadFields(response_table, Eigen::VectorXd::Ones(2)).ok());
+
+  // the arrays must cover the grid the parameters declare
+  response_table.parameters.number_of_phi_grid_points = 3;
+  EXPECT_EQ(mgrid.LoadFields(response_table, Eigen::VectorXd::Ones(2)).code(),
+            absl::StatusCode::kInvalidArgument);
 }
 
 // The coil group names MAKEGRID writes into the mgrid file are what wout

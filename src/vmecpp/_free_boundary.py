@@ -140,12 +140,15 @@ class MagneticFieldResponseTable(BaseModelWithNumpy):
         avoiding a copy if possible."""
         # If vmecpp.MagneticFieldResponseTable was created from a C++ object, the
         # arrays are views to the memory of the C++ object. We don't need to create
-        # a new object and just return the underlying one.
-        underlying = self.b_r.base
+        # a new object and just return the underlying one. The parameters are not a
+        # view, so the underlying object is only current while they are equal.
+        underlying = typing.cast(typing.Any, self.b_r.base)
         if (
             isinstance(underlying, _vmecpp.MagneticFieldResponseTable)
             and underlying == self.b_p.base
             and underlying == self.b_z.base
+            and self.parameters
+            == MakegridParameters._from_cpp_makegrid_parameters(underlying.parameters)
         ):
             return underlying
         # Otherwise, create a new C++ object

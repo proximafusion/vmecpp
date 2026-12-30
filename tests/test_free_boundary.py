@@ -68,6 +68,59 @@ def test_run_free_boundary_from_response_table():
     )
 
 
+def test_response_table_parameters_changed_after_creation():
+    """A run uses the parameters its response table has when the run starts."""
+    makegrid_params = vmecpp.MakegridParameters.from_file(
+        TEST_DATA_DIR / "makegrid_parameters_cth_like.json"
+    )
+    makegrid_params.number_of_r_grid_points = 31
+    makegrid_params.number_of_phi_grid_points = 36
+    makegrid_params.number_of_z_grid_points = 20
+    response = vmecpp.MagneticFieldResponseTable.from_coils_file(
+        TEST_DATA_DIR / "coils.cth_like", makegrid_params
+    )
+    vmec_input = vmecpp.VmecInput.from_file(TEST_DATA_DIR / "cth_like_free_bdy.json")
+    reference = vmecpp.run(vmec_input, response, max_threads=2, verbose=False).wout
+
+    # Coils and coil currents scaled by the same factor give the same field at the
+    # scaled positions, so scaled grid limits describe the larger device. Its
+    # equilibrium is the original one scaled in size.
+    scale = 1.02
+    vmec_input.phiedge *= scale**2
+    vmec_input.curtor *= scale
+    vmec_input.rbc *= scale
+    vmec_input.zbs *= scale
+    vmec_input.raxis_c *= scale
+    vmec_input.zaxis_s *= scale
+    response.parameters.r_grid_minimum *= scale
+    response.parameters.r_grid_maximum *= scale
+    response.parameters.z_grid_minimum *= scale
+    response.parameters.z_grid_maximum *= scale
+    wout = vmecpp.run(vmec_input, response, max_threads=2, verbose=False).wout
+
+    assert wout.volume == pytest.approx(scale**3 * reference.volume, rel=1e-9)
+    np.testing.assert_allclose(wout.rmnc, scale * reference.rmnc, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(wout.zmns, scale * reference.zmns, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(wout.iotaf, reference.iotaf, rtol=1e-8)
+
+
+def test_raise_response_table_size_mismatch():
+    """The arrays of a response table must cover the grid its parameters declare."""
+    makegrid_params = vmecpp.MakegridParameters.from_file(
+        TEST_DATA_DIR / "makegrid_parameters_cth_like.json"
+    )
+    makegrid_params.number_of_r_grid_points = 3
+    makegrid_params.number_of_phi_grid_points = 36
+    makegrid_params.number_of_z_grid_points = 2
+    response = vmecpp.MagneticFieldResponseTable.from_coils_file(
+        TEST_DATA_DIR / "coils.cth_like", makegrid_params
+    )
+    response.parameters.number_of_r_grid_points = 4
+    vmec_input = vmecpp.VmecInput.from_file(TEST_DATA_DIR / "cth_like_free_bdy.json")
+    with pytest.raises(ValueError, match=r"216 values .* 288 grid points"):
+        vmecpp.run(vmec_input, response, verbose=False)
+
+
 def test_vacuum_potential_cutoffs():
     """The vacuum potential's cutoffs default to the plasma's, must not fall below them,
     and a run with larger ones converges on the same grid."""
