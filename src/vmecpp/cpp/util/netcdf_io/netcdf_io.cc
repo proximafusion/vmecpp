@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 #include "util/netcdf_io/netcdf_io.h"
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -349,5 +350,78 @@ NetcdfReadArray3D(int ncid, const std::string& variable_name) {
 
   return three_dimensional_data;
 }  // NetcdfReadArray3D
+
+absl::Status NetcdfCheckArray3DShape(int ncid, const std::string& variable_name,
+                                     int expected_dim0, int expected_dim1,
+                                     int expected_dim2) {
+  absl::StatusOr<int> variable_id = FindVariableId(ncid, variable_name);
+  if (!variable_id.ok()) {
+    return variable_id.status();
+  }
+
+  absl::StatusOr<int> rank = GetVariableRank(ncid, *variable_id, variable_name);
+  if (!rank.ok()) {
+    return rank.status();
+  }
+  if (*rank != 3) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Not a rank-3 array: %s", variable_name));
+  }
+
+  absl::StatusOr<std::vector<size_t> > dimensions =
+      GetVariableDimensions(ncid, *variable_id, *rank, variable_name);
+  if (!dimensions.ok()) {
+    return dimensions.status();
+  }
+
+  const std::array<int, 3> expected = {expected_dim0, expected_dim1,
+                                       expected_dim2};
+  for (int i = 0; i < 3; ++i) {
+    if ((*dimensions)[i] != static_cast<size_t>(expected[i])) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Variable '%s' has %d entries in dimension %d, expected %d.",
+          variable_name, static_cast<int>((*dimensions)[i]), i, expected[i]));
+    }
+  }
+
+  return absl::OkStatus();
+}  // NetcdfCheckArray3DShape
+
+absl::Status NetcdfReadArray3DSlab(int ncid, const std::string& variable_name,
+                                   int index0, int dim0, int dim1, int dim2,
+                                   double* m_slab) {
+  if (m_slab == nullptr) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "No slab buffer provided for variable '%s'.", variable_name));
+  }
+  if (index0 < 0 || index0 >= dim0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Slab index %d is outside dimension 0 of variable '%s' (length %d).",
+        index0, variable_name, dim0));
+  }
+
+  absl::Status shape_status =
+      NetcdfCheckArray3DShape(ncid, variable_name, dim0, dim1, dim2);
+  if (!shape_status.ok()) {
+    return shape_status;
+  }
+
+  absl::StatusOr<int> variable_id = FindVariableId(ncid, variable_name);
+  if (!variable_id.ok()) {
+    return variable_id.status();
+  }
+
+  const std::array<size_t, 3> read_start_indices = {static_cast<size_t>(index0),
+                                                    0, 0};
+  const std::array<size_t, 3> read_counts = {1, static_cast<size_t>(dim1),
+                                             static_cast<size_t>(dim2)};
+  if (nc_get_vara_double(ncid, *variable_id, read_start_indices.data(),
+                         read_counts.data(), m_slab) != NC_NOERR) {
+    return absl::InternalError(
+        absl::StrFormat("could not read variable '%s'", variable_name));
+  }
+
+  return absl::OkStatus();
+}  // NetcdfReadArray3DSlab
 
 }  // namespace netcdf_io

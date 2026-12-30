@@ -228,7 +228,7 @@ absl::StatusOr<std::unique_ptr<Vmec>> Vmec::FromIndata(
   if (indata.lfreeb) {
     absl::Status s{};
     if (magnetic_response_table == nullptr) {
-      s = v->mgrid_.LoadFile(indata.mgrid_file, indata.extcur);
+      s = v->mgrid_.LoadFile(indata.mgrid_file, indata.extcur, v->s_.nZeta);
     } else {
       s = v->mgrid_.LoadFields(*magnetic_response_table, indata.extcur);
     }
@@ -351,7 +351,8 @@ absl::StatusOr<bool> Vmec::run(const VmecCheckpoint& checkpoint,
     if (!mgrid_.IsLoaded()) {
       // Fallback: load mgrid from file if constructed directly via the public
       // constructor instead of the FromIndata factory method.
-      absl::Status status = mgrid_.LoadFile(indata_.mgrid_file, indata_.extcur);
+      absl::Status status =
+          mgrid_.LoadFile(indata_.mgrid_file, indata_.extcur, s_.nZeta);
       if (!status.ok()) {
         return status;
       }

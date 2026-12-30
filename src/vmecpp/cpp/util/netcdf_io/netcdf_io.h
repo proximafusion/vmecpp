@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 
 namespace netcdf_io {
@@ -50,6 +51,20 @@ absl::StatusOr<std::vector<std::vector<double> > > NetcdfReadArray2D(
 // `ncid`.
 absl::StatusOr<std::vector<std::vector<std::vector<double> > > >
 NetcdfReadArray3D(int ncid, const std::string& variable_name);
+
+// Check that `variable_name` is a rank-3 variable with exactly the given
+// dimensions, without reading its data.
+absl::Status NetcdfCheckArray3DShape(int ncid, const std::string& variable_name,
+                                     int expected_dim0, int expected_dim1,
+                                     int expected_dim2);
+
+// Read the `index0`-th slab `[1, dim1, dim2]` of the rank-3 `double` variable
+// `variable_name` into `m_slab`, which must hold `dim1 * dim2` doubles. The
+// slab is written in the same (dim1, dim2) row-major order as
+// NetcdfReadArray3D. The variable's shape is validated on every call.
+absl::Status NetcdfReadArray3DSlab(int ncid, const std::string& variable_name,
+                                   int index0, int dim0, int dim1, int dim2,
+                                   double* m_slab);
 
 }  // namespace netcdf_io
 
