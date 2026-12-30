@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798481440076,
+  "lastUpdate": 1798642975341,
   "repoUrl": "https://github.com/proximafusion/vmecpp",
   "entries": {
     "Benchmark": [
@@ -29559,6 +29559,86 @@ window.BENCHMARK_DATA = {
           {
             "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
             "value": 0.3120148660000268,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "fvmb4kqh7r@privaterelay.appleid.com",
+            "name": "zer00318",
+            "username": "zer00318"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ac40f18092e1695496b36196c4c595a469457293",
+          "message": "Use the current parameters of a response table in a run (#1126)\n\nA MagneticFieldResponseTable whose arrays are views of a C++ object was\npassed on as that object, with the grid parameters it was created with.\nChanged parameters were ignored. The object is now reused only while its\nparameters equal those of the table.\n\nLoadFields rejects arrays that do not cover the grid the parameters\ndeclare, instead of reading past their end.\n\nCo-authored-by: Venkata Sai Pranav Regulagedda <zer00318@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.6 <noreply@anthropic.com>",
+          "timestamp": "2026-12-30T14:39:09Z",
+          "tree_id": "2cd24e1851a5bc19c26f0f3b393cb41ceab99671",
+          "url": "https://github.com/proximafusion/vmecpp/commit/ac40f18092e1695496b36196c4c595a469457293"
+        },
+        "date": 1798642970100,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_cli_startup",
+            "value": 0.9703256783999905,
+            "range": "stddev: 0.013369650583220987",
+            "unit": "seconds",
+            "extra": "rounds: 5"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_w7x",
+            "value": 2.1981538163333503,
+            "range": "stddev: 0.0038735223007734837",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma",
+            "value": 0.89654649900001,
+            "range": "stddev: 0.0036208238440799127",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_fixed_boundary_cma_6x8",
+            "value": 1.34814414500003,
+            "range": "stddev: 0.015448128134438804",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_response_table_from_coils",
+            "value": 0.5437620679999782,
+            "range": "stddev: 0.007105155088251168",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_free_boundary",
+            "value": 5.916656680999988,
+            "range": "stddev: 0.016898777580891422",
+            "unit": "seconds",
+            "extra": "rounds: 3"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_adjoint_gradient",
+            "value": 2.5002458079999315,
+            "range": "stddev: 0",
+            "unit": "seconds",
+            "extra": "rounds: 1"
+          },
+          {
+            "name": "benchmarks/test_benchmarks.py::test_bench_simsopt_finite_difference_gradient",
+            "value": 0.31077172400000563,
             "range": "stddev: 0",
             "unit": "seconds",
             "extra": "rounds: 1"
