@@ -71,6 +71,7 @@ struct LocalForceComposition {
   // are differentiated; tcon needs ns and the ns-dependent scale
   // tcon_multiplier of constraintForceMultiplier.
   bool with_constraint = false;
+  bool zero_rcon0 = false;
   bool lasym = false;
   int ns = 0;
   int nsMaxF = 0;  // constraint RZ range upper bound
@@ -395,21 +396,33 @@ inline void ComputeLocalForceDensityWithProfiles(const double* geom,
       // The boundary surface carries half the weight of an interior one.
       tcon[c->ns - 1 - c->nsMinF] = 0.5 * tcon[c->ns - 2 - c->nsMinF];
     }
-    const double* rCon_lcfs =
-        c->lcfs_offset >= 0
-            ? geom + 16 * gS + c->lcfs_offset
-            : rCon + (c->nsMaxFIncludingLcfs - 1 - c->nsMinF) * nZnT;
-    const double* zCon_lcfs =
-        c->lcfs_offset >= 0
-            ? geom + 17 * gS + c->lcfs_offset
-            : zCon + (c->nsMaxFIncludingLcfs - 1 - c->nsMinF) * nZnT;
-    for (int jF = (c->nsMinF > 1 ? c->nsMinF : 1); jF < c->nsMaxFIncludingLcfs;
-         ++jF) {
-      const double sf = c->sqrtSF[jF - c->nsMinF1] * c->sqrtSF[jF - c->nsMinF1];
-      for (int kl = 0; kl < nZnT; ++kl) {
-        const int idx = (jF - c->nsMinF) * nZnT + kl;
-        rCon0[idx] = rCon_lcfs[kl] * sf;
-        zCon0[idx] = zCon_lcfs[kl] * sf;
+    if (c->zero_rcon0) {
+      for (int jF = (c->nsMinF > 1 ? c->nsMinF : 1);
+           jF < c->nsMaxFIncludingLcfs; ++jF) {
+        for (int kl = 0; kl < nZnT; ++kl) {
+          const int idx = (jF - c->nsMinF) * nZnT + kl;
+          rCon0[idx] = 0.0;
+          zCon0[idx] = 0.0;
+        }
+      }
+    } else {
+      const double* rCon_lcfs =
+          c->lcfs_offset >= 0
+              ? geom + 16 * gS + c->lcfs_offset
+              : rCon + (c->nsMaxFIncludingLcfs - 1 - c->nsMinF) * nZnT;
+      const double* zCon_lcfs =
+          c->lcfs_offset >= 0
+              ? geom + 17 * gS + c->lcfs_offset
+              : zCon + (c->nsMaxFIncludingLcfs - 1 - c->nsMinF) * nZnT;
+      for (int jF = (c->nsMinF > 1 ? c->nsMinF : 1);
+           jF < c->nsMaxFIncludingLcfs; ++jF) {
+        const double sf =
+            c->sqrtSF[jF - c->nsMinF1] * c->sqrtSF[jF - c->nsMinF1];
+        for (int kl = 0; kl < nZnT; ++kl) {
+          const int idx = (jF - c->nsMinF) * nZnT + kl;
+          rCon0[idx] = rCon_lcfs[kl] * sf;
+          zCon0[idx] = zCon_lcfs[kl] * sf;
+        }
       }
     }
     ComputeEffectiveConstraintForce(rCon, rCon0, zCon, zCon0, ruFull, zuFull,
