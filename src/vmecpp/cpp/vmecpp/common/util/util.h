@@ -292,6 +292,41 @@ int GrantedThreads(int requested_threads);
 // Must be called once, before any logging.
 void InitializeUserLogging();
 
+// Block-tridiagonal solver factored from both ends toward the middle surface so
+// top and bottom sweeps and panel updates run concurrently across C++ threads.
+// Fixed-width column panels keep multi-worker results bit-for-bit identical to
+// single-worker execution.
+class TwistedBlockFactors {
+ public:
+  TwistedBlockFactors(int ns, std::vector<Eigen::VectorXi> members,
+                      std::vector<Eigen::PartialPivLU<Eigen::MatrixXd>> lu,
+                      std::vector<Eigen::MatrixXd> lower,
+                      std::vector<Eigen::MatrixXd> upper,
+                      std::vector<Eigen::MatrixXd> u_hat,
+                      std::vector<Eigen::MatrixXd> l_hat);
+
+  static TwistedBlockFactors Factor(const double *flat, int ns, int width,
+                                    std::vector<Eigen::VectorXi> members,
+                                    int num_workers);
+
+  Eigen::VectorXd SolveVector(
+      const Eigen::Ref<const Eigen::VectorXd> &rhs) const;
+
+  Eigen::MatrixXd SolveMatrix(const Eigen::Ref<const Eigen::MatrixXd> &rhs,
+                              int num_workers) const;
+
+ private:
+  int ns_;
+  int mid_;
+  std::vector<int> offsets_;
+  std::vector<Eigen::VectorXi> members_;
+  std::vector<Eigen::PartialPivLU<Eigen::MatrixXd>> lu_;
+  std::vector<Eigen::MatrixXd> lower_;
+  std::vector<Eigen::MatrixXd> upper_;
+  std::vector<Eigen::MatrixXd> u_hat_;
+  std::vector<Eigen::MatrixXd> l_hat_;
+};
+
 }  // namespace vmecpp
 
 #endif  // VMECPP_COMMON_UTIL_UTIL_H_
