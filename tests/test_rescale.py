@@ -95,6 +95,33 @@ def test_equilibrium_rescale():
     )
 
 
+@pytest.mark.parametrize("scale_pressure", [True, False])
+@pytest.mark.parametrize("case_name", ["cth_like_fixed_bdy", "rfp_gamma"])
+def test_rescale_scales_the_pressure_of_a_mass_profile(case_name, scale_pressure):
+    """With gamma != 0, am prescribes the mass, and the pressure follows from it and the
+    flux."""
+    vmec_input = vmecpp.VmecInput.from_file(TEST_DATA_DIR / f"{case_name}.json")
+    if vmec_input.gamma == 0.0:
+        vmec_input.gamma = 5.0 / 3.0
+    oq_initial = vmecpp.run(vmec_input, verbose=False)
+    assert oq_initial.wout.presf[0] > 0.0
+
+    b_scale = 3.0
+    oq_rescaled = vmecpp.rescale(
+        oq_initial, b_scale=b_scale, r_scale=2.0, scale_pressure=scale_pressure
+    )
+
+    pressure_scale = b_scale**2 if scale_pressure else 1.0
+    np.testing.assert_allclose(
+        oq_rescaled.wout.pres, oq_initial.wout.pres * pressure_scale, rtol=1e-9
+    )
+    np.testing.assert_allclose(
+        oq_rescaled.wout.betatotal,
+        oq_initial.wout.betatotal * pressure_scale / b_scale**2,
+        rtol=1e-9,
+    )
+
+
 def test_rescale_free_boundary_scales_the_coil_currents(cth_like_free_boundary):
     """The vacuum field is produced by the coil currents, so B -> b_scale * B holds only
     if extcur scales with it; otherwise the rescaled state is not in force balance

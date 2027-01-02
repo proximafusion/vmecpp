@@ -49,6 +49,10 @@ def rescale(
 
     if scale_pressure:
         scaled_input.pres_scale *= b_scale**2
+    # With gamma != 0, am is a mass profile that the solver normalizes by
+    # (phi' * R_00)**gamma. The pressure at a fixed am therefore scales as
+    # B**gamma and does not depend on the size.
+    scaled_input.pres_scale *= abs(b_scale) ** -scaled_input.gamma
 
     scaled_input.curtor *= b_scale * r_scale
 
