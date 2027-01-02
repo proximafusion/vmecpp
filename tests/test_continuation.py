@@ -325,3 +325,22 @@ def test_fourier_continuation_hot_restarts_first_step_from_restart_from(
 
     assert int(continued.wout.mpol) == mpol_final
     assert _final_force_residual(continued) < 1e-5
+
+
+@pytest.mark.parametrize(("mpol", "ntor"), [([3, 5], [2, 6]), ([3, 5], 6), (5, [2, 6])])
+def test_from_file_reads_a_fourier_continuation_schedule(
+    cma_input: vmecpp.VmecInput, tmp_path: Path, mpol, ntor
+):
+    """An input with an mpol/ntor schedule survives save() and from_file()."""
+    saved = cma_input.model_copy(deep=True)
+    saved.resize(5, 6)
+    saved.mpol = mpol if isinstance(mpol, int) else np.asarray(mpol)
+    saved.ntor = ntor if isinstance(ntor, int) else np.asarray(ntor)
+    saved.save(tmp_path / "schedule.json")
+
+    loaded = vmecpp.VmecInput.from_file(tmp_path / "schedule.json")
+
+    for name in vmecpp.VmecInput.model_fields:
+        np.testing.assert_equal(
+            getattr(loaded, name), getattr(saved, name), err_msg=name
+        )

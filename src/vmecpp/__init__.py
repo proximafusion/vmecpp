@@ -127,6 +127,28 @@ def _final_resolution(value: int | np.ndarray) -> int:
     return value if isinstance(value, int) else int(value[-1])
 
 
+def _split_fourier_schedules(
+    input_file: Path,
+) -> tuple[dict[str, typing.Any], dict[str, list[int]]]:
+    """The content of a VMEC++ JSON input file at its final Fourier resolution, and the
+    ``mpol``/``ntor`` schedules in it.
+
+    ``VmecINDATA`` holds a single Fourier resolution.
+    """
+    try:
+        input_json = json.loads(input_file.read_bytes())
+    except ValueError:
+        # `VmecINDATA.from_file` reports malformed JSON.
+        return {}, {}
+    schedules = {
+        name: input_json[name]
+        for name in ("mpol", "ntor")
+        if isinstance(input_json.get(name), list)
+    }
+    final_resolution = {name: schedule[-1] for name, schedule in schedules.items()}
+    return input_json | final_resolution, schedules
+
+
 AuxFType = typing.Annotated[
     _ArrayType,
     pydantic.BeforeValidator(lambda x: _util.right_pad(x, ndfmax, 0.0)),
@@ -875,10 +897,17 @@ class VmecInput(BaseModelWithNumpy):
             with ensure_vmecpp_input(absolute_input_path) as vmecpp_input_file:
                 # `VmecINDATA` populates missing fields with default values, while `VmecInput` doesn't.
                 # Therefore we use `VmecINDATA` here to read the user input, before validating the model
-                vmecpp_indata = _vmecpp.VmecINDATA.from_file(vmecpp_input_file)
+                input_json, schedules = _split_fourier_schedules(vmecpp_input_file)
+                if schedules:
+                    vmecpp_indata = _vmecpp.VmecINDATA.from_json(json.dumps(input_json))
+                else:
+                    vmecpp_indata = _vmecpp.VmecINDATA.from_file(vmecpp_input_file)
         # At this point all required fields are populated with user defined or default values.
         # Passing missing or extra fields to `VmecInput.model_validate` will otherwise raise an error.
-        return VmecInput._from_cpp_vmecindata(vmecpp_indata)
+        vmec_input = VmecInput._from_cpp_vmecindata(vmecpp_indata)
+        for name, schedule in schedules.items():
+            setattr(vmec_input, name, _coerce_mpol_ntor(schedule))
+        return vmec_input
 
     @staticmethod
     def _from_cpp_vmecindata(
